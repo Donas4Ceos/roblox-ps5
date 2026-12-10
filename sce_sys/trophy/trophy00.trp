@@ -1,0 +1,163 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<trophyconf>
+  <trophy>
+    <trophyid>ROBLOX_PLAT_001</trophyid>
+    <trophytype>Platinum</trophytype>
+    <name>Roblox Legend</name>
+    <detail>Awarded all trophies.</detail>
+    <icon>trophy_platinum.png</icon>
+    <hidden>false</hidden>
+    <progression>0</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_GOLD_001</trophyid>
+    <trophytype>Gold</trophytype>
+    <name>Welcome to Roblox</name>
+    <detail>Create your first character.</detail>
+    <icon>trophy_gold.png</icon>
+    <hidden>false</hidden>
+    <progression>10</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_GOLD_002</trophyid>
+    <trophytype>Gold</trophytype>
+    <name>Adopt Me Master</name>
+    <detail>Complete all achievements in Adopt Me.</detail>
+    <icon>trophy_gold.png</icon>
+    <hidden>false</hidden>
+    <progression>20</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_GOLD_003</trophyid>
+    <trophytype>Gold</trophytype>
+    <name>Brookhaven Explorer</name>
+    <detail>Discover every location in Brookhaven.</detail>
+    <icon>trophy_gold.png</icon>
+    <hidden>false</hidden>
+    <progression>30</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_SILVER_001</trophyid>
+    <trophytype>Silver</trophytype>
+    <name>Tower Defense Sim</name>
+    <detail>Win a match in Tower Defense Simulator.</detail>
+    <icon>trophy_silver.png</icon>
+    <hidden>false</hidden>
+    <progression>40</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_SILVER_002</trophyid>
+    <trophytype>Silver</trophytype>
+    <name>Rblx Deathrun Pro</name>
+    <detail>Escape Deathrun 10 times.</detail>
+    <icon>trophy_silver.png</icon>
+    <hidden>false</hidden>
+    <progression>50</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_SILVER_003</trophyid>
+    <trophytype>Silver</trophytype>
+    <name>MeepCity Social</name>
+    <title>Hold a party in MeepCity.</title>
+    <icon>trophy_silver.png</icon>
+    <hidden>false</hidden>
+    <progression>60</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_SILVER_004</trophyid>
+    <trophytype>Silver</trophytype>
+    <name>Work at a Pizza Place</name>
+    <detail>Reach manager rank in Work at a Pizza Place.</detail>
+    <icon>trophy_silver.png</icon>
+    <hidden>false</hidden>
+    <progression>70</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_BRONZE_001</trophyid>
+    <trophytype>Bronze</trophytype>
+    <name>Blox Fruits Collector</name>
+    <detail>Obtain your first fruit in Blox Fruits.</detail>
+    <icon>trophy_bronze.png</icon>
+    <hidden>false</hidden>
+    <progression>75</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_BRONZE_002</trophyid>
+    <trophytype>Bronze</trophytype>
+    <name>Pet Simulator X</name>
+    <detail>Hatch your first pet in Pet Simulator X.</detail>
+    <icon>trophy_bronze.png</icon>
+    <hidden>false</hidden>
+    <progression>80</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_BRONZE_003</trophyid>
+    <trophytype>Bronze</trophytype>
+    <name>Doors Complete</name>
+    <detail>Beat all rooms in Doors.</detail>
+    <icon>trophy_bronze.png</icon>
+    <hidden>false</hidden>
+    <progression>85</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_BRONZE_004</trophyid>
+    <trophytype>Bronze</trophytype>
+    <name>Sweets Hotel</name>
+    <detail>Explore Sweets Hotel from front to back.</detail>
+    <icon>trophy_bronze.png</icon>
+    <hidden>false</hidden>
+    <progression>88</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_BRONZE_005</trophyid>
+    <trophytype>Bronze</trophytype>
+    <name>Murder Mystery 2 Fan</name>
+    <detail>Win 5 rounds as the Murderer in MM2.</detail>
+    <icon>trophy_bronze.png</icon>
+    <hidden>false</hidden>
+    <progression>90</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_BRONZE_006</trophyid>
+    <trophytype>Bronze</trophytype>
+    <name>Royal High Scholar</name>
+    <detail>Complete one semester at Royal High.</detail>
+    <icon>trophy_bronze.png</icon>
+    <hidden>false</hidden>
+    <progression>92</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_BRONZE_007</trophyid>
+    <trophytype>Bronze</trophytype>
+    <name>Lumber Tycoon 2</name>
+    <detail>Become a lumber tycoon in Lumber Tycoon 2.</detail>
+    <icon>trophy_bronze.png</icon>
+    <hidden>false</hidden>
+    <progression>95</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+  <trophy>
+    <trophyid>ROBLOX_BRONZE_008</trophyid>
+    <trophytype>Bronze</trophytype>
+    <name>Guest Zero</name>
+    <detail>Log into Roblox for the first time.</detail>
+    <icon>trophy_bronze.png</icon>
+    <hidden>true</hidden>
+    <progression>98</progression>
+    <progressionmax>100</progressionmax>
+  </trophy>
+</trophyconf>

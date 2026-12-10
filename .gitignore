@@ -1,0 +1,4 @@
+dist/
+release/
+__pycache__/
+*.o

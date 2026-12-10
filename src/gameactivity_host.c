@@ -1,0 +1,1523 @@
+// gameactivity_host.c — the Java side of a GameActivity game (Google's Android Game SDK), played
+// by us: what the game's Activity and com.google.androidgamesdk.GameActivity do on a phone.
+// GameActivity keeps its setup in the game's library: Java calls initializeNativeCode (it makes
+// the activity and starts the game's own android_main thread) and then the lifecycle natives
+// it registered (onStart, onResume, the surface, focus); the game draws on its thread.
+// King's engine (Candy Crush Saga) first makes its own native side: PlatformProxy
+// .createNativeInstance(activity), then NativeApplication.create(that, options, version, assets),
+// as CandyCrushSagaActivity / EngineActivity.onCreate do before GameActivity.onCreate.
+// Games in GAMEACTIVITY_GAMES only (a new engine path).
+#include <math.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "FalsoJNI.h"
+#include "android_shim.h"
+#include "arm_cpu.h"
+#include "game_settings.h"
+#include "gameactivity_host.h"
+#include "dpad_grid.h"
+#include "keymap.h"
+#include "java_layer.h"
+#include "jni_impl.h"
+#include "native_activity.h"
+
+#define GAMEACTIVITY_GAMES "com.king.candycrushsaga"
+#define GA "Java_com_google_androidgamesdk_GameActivity_"
+
+int sceKernelUsleep(uint32_t us);
+extern char game_dir[];
+
+static so_module *game;
+static void *env;
+
+#define RBX "Java_com_roblox_client_startup_MainGameActivity_"
+#include "apk.h"
+#include "https.h"
+int gameactivity_detect(so_module *mod) {
+    if (!so_sym(mod, GA "initializeNativeCode")) return 0;
+    return droid_game_in(GAMEACTIVITY_GAMES) || so_sym(mod, RBX "nativeSetAssetPath") != NULL; // (Roblox: by its own native)
+}
+
+// Roblox: the APK's assets/ unpacked into a folder (its Activity does: uk.c, getDir("assets")), once
+static char rbx_assets[400];
+// what the app gives the library as its asset path: getDir("assets")/content (uk.c: path.resolve("content").toRealPath()).
+// The library takes its parent as the folder of the whole unpacked assets/ (it looks for <parent>/android)
+static char rbx_content[420];
+static int rbx_files, rbx_failed;
+const char *gameactivity_rbx_assets(void) { return rbx_content; } // java_layer.c: PlatformParams.assetFolderPath
+// ---- ETC1 KTX -> BC1 KTX (the sky) -----------------------------------------------------------------------------
+static void rbx_etc1_block(const uint8_t *b, uint8_t px[16][3]) {
+    static const int mod[8][4] = { { 2, 8, -2, -8 }, { 5, 17, -5, -17 }, { 9, 29, -9, -29 }, { 13, 42, -13, -42 },
+                                   { 18, 60, -18, -60 }, { 24, 80, -24, -80 }, { 33, 106, -33, -106 }, { 47, 183, -47, -183 } };
+    const int flip = b[3] & 1, diff = (b[3] >> 1) & 1, t1 = (b[3] >> 5) & 7, t2 = (b[3] >> 2) & 7;
+    int c1[3], c2[3];
+    if (diff) {
+        for (int k = 0; k < 3; k++) {
+            int base = b[k] >> 3, d = b[k] & 7;
+            if (d > 3) d -= 8;
+            int other = base + d;
+            if (other < 0) other = 0;
+            if (other > 31) other = 31;
+            c1[k] = (base << 3) | (base >> 2);
+            c2[k] = (other << 3) | (other >> 2);
+        }
+    } else {
+        for (int k = 0; k < 3; k++) {
+            c1[k] = (b[k] >> 4) * 17;
+            c2[k] = (b[k] & 15) * 17;
+        }
+    }
+    const unsigned msb = (unsigned)(b[4] << 8 | b[5]), lsb = (unsigned)(b[6] << 8 | b[7]);
+    for (int x = 0; x < 4; x++)
+        for (int y = 0; y < 4; y++) {
+            const int i = x * 4 + y, idx = (int)((((msb >> i) & 1) << 1) | ((lsb >> i) & 1));
+            const int sub = flip ? (y >= 2) : (x >= 2);
+            const int *c = sub ? c2 : c1;
+            const int m = mod[sub ? t2 : t1][idx];
+            for (int k = 0; k < 3; k++) {
+                int v = c[k] + m;
+                px[y * 4 + x][k] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+            }
+        }
+}
+static uint16_t rbx_rgb565(const int c[3]) { return (uint16_t)(((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3)); }
+static void rbx_bc1_block(const uint8_t px[16][3], uint8_t *out) {
+    int mn[3] = { 255, 255, 255 }, mx[3] = { 0, 0, 0 };
+    for (int p = 0; p < 16; p++)
+        for (int k = 0; k < 3; k++) {
+            if (px[p][k] < mn[k]) mn[k] = px[p][k];
+            if (px[p][k] > mx[k]) mx[k] = px[p][k];
+        }
+    for (int k = 0; k < 3; k++) {
+        const int in = (mx[k] - mn[k]) >> 4;
+        mn[k] += in;
+        mx[k] -= in;
+    }
+    uint16_t c0 = rbx_rgb565(mx), c1 = rbx_rgb565(mn);
+    if (c0 < c1) { uint16_t t = c0; c0 = c1; c1 = t; }
+    if (c0 == c1) { if (c0 < 0xFFFF) c0++; else c1--; }
+    int pal[4][3];
+    const int e0[3] = { ((c0 >> 11) << 3) | (c0 >> 13), (((c0 >> 5) & 63) << 2) | ((c0 >> 9) & 3), ((c0 & 31) << 3) | ((c0 >> 2) & 7) };
+    const int e1[3] = { ((c1 >> 11) << 3) | (c1 >> 13), (((c1 >> 5) & 63) << 2) | ((c1 >> 9) & 3), ((c1 & 31) << 3) | ((c1 >> 2) & 7) };
+    for (int k = 0; k < 3; k++) {
+        pal[0][k] = e0[k];
+        pal[1][k] = e1[k];
+        pal[2][k] = (2 * e0[k] + e1[k]) / 3;
+        pal[3][k] = (e0[k] + 2 * e1[k]) / 3;
+    }
+    out[0] = (uint8_t)(c0 & 255), out[1] = (uint8_t)(c0 >> 8), out[2] = (uint8_t)(c1 & 255), out[3] = (uint8_t)(c1 >> 8);
+    for (int y = 0; y < 4; y++) {
+        uint8_t row = 0;
+        for (int x = 0; x < 4; x++) {
+            int best = 0, bd = 1 << 30;
+            for (int q = 0; q < 4; q++) {
+                int d = 0;
+                for (int k = 0; k < 3; k++) d += (px[y * 4 + x][k] - pal[q][k]) * (px[y * 4 + x][k] - pal[q][k]);
+                if (d < bd) bd = d, best = q;
+            }
+            row |= (uint8_t)(best << (2 * x));
+        }
+        out[4 + y] = row;
+    }
+}
+static void rbx_ktx_etc1_to_bc1(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    const long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *d = n > 80 && n < (64L << 20) ? malloc((size_t)n) : NULL;
+    if (!d || fread(d, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(d); return; }
+    fclose(f);
+    static const uint8_t magic[8] = { 0xAB, 'K', 'T', 'X', ' ', '1', '1', 0xBB };
+    uint32_t hdr[16];
+    memcpy(hdr, d + 12, sizeof(hdr[0]) * 13);
+    // hdr[0] endianness, [1] glType, [2] glTypeSize, [3] glFormat, [4] glInternalFormat, [5] glBaseInternalFormat, [6] w, [7] h,
+    // [8] depth, [9] array elements, [10] faces, [11] mip levels, [12] bytes of key/value data
+    if (memcmp(d, magic, 8) != 0 || hdr[0] != 0x04030201u || hdr[4] != 0x8D64u || hdr[3] != 0) { free(d); return; }
+    long at = 64 + (long)hdr[12];
+    const uint32_t faces = hdr[10] ? hdr[10] : 1;
+    uint32_t levels = hdr[11] ? hdr[11] : 1;
+    long blocks_done = 0;
+    for (uint32_t m = 0; m < levels; m++) {
+        if (at + 4 > n) break;
+        uint32_t size;
+        memcpy(&size, d + at, 4);
+        at += 4;
+        for (uint32_t fc = 0; fc < faces; fc++) {
+            if (at + (long)size > n) { levels = 0; break; }
+            for (uint32_t o = 0; o + 8 <= size; o += 8) {
+                uint8_t px[16][3];
+                rbx_etc1_block(d + at + o, px);
+                rbx_bc1_block((const uint8_t(*)[3])px, d + at + o);
+                blocks_done++;
+            }
+            at += (long)((size + 3) & ~3u);
+        }
+    }
+    const uint32_t bc1 = 0x83F0u;
+    memcpy(d + 28, &bc1, 4); // glInternalFormat
+    f = fopen(path, "wb");
+    if (f) {
+        fwrite(d, 1, (size_t)n, f);
+        fclose(f);
+        static int told;
+        if (told++ < 3) droid_log("roblox: %s: ETC1 -> BC1 (%ld blocks): the console's GPU has no ETC1", strrchr(path, '/') ? strrchr(path, '/') + 1 : path, blocks_done);
+    }
+    free(d);
+}
+static void rbx_unpack_one(const char *name, void *ctx) {
+    (void)ctx;
+    const size_t n = strlen(name);
+    if (n < 8 || name[n - 1] == '/') return; // (a folder's own entry)
+    char dest[900];
+    snprintf(dest, sizeof(dest), "%s/%s", rbx_assets, name + 7); // after "assets/"
+    for (char *p = dest + strlen(rbx_assets) + 1; *p; p++)
+        if (*p == '/') { *p = 0; mkdir(dest, 0777); *p = '/'; }
+    if (apk_extract_stream(name, dest) == 0) {
+        rbx_files++;
+        const size_t dl = strlen(dest);
+        extern int droid_tool(const char *name); // game_settings.c
+        if (dl > 4 && (!strcmp(dest + dl - 4, ".tex") || !strcmp(dest + dl - 4, ".ktx")) && strstr(dest, "/android/textures/") &&
+            !droid_tool("NoSkyBc1"))
+            rbx_ktx_etc1_to_bc1(dest);
+    } else {
+        rbx_failed++;
+    }
+}
+
+// an exported native (Java_...), callable from here
+static void *exported(const char *name) {
+    void *p = so_sym(game, name);
+    if (!p) droid_log("gameactivity: %s not exported", name);
+    return p && game->arm64 ? arm_callback((uint64_t)p) : p;
+}
+// a native the library registered (RegisterNatives), by its method name
+static void *registered(const char *name) {
+    void *p = jni_find_native(name);
+    if (!p) droid_log("gameactivity: native %s was not registered", name);
+    return p;
+}
+
+// the ARM address behind a registered native (our trampoline: mov r10, <guest>; mov r11, ...)
+static uint64_t guest_of(void *tramp) {
+    const uint8_t *p = tramp;
+    if (p && p[0] == 0x49 && p[1] == 0xBA) {
+        uint64_t g;
+        memcpy(&g, p + 2, 8);
+        return g;
+    }
+    return (uint64_t)(uintptr_t)tramp;
+}
+
+// ---- touches: the touchpad / the PC's mouse as the touchscreen (as unity_host.c) ----------------
+#define SLOTS (4 + KEYMAP_FINGERS) // 0-3 the touchpad / the cursor, then the keymap's (keymap.c)
+#define SCREEN_W ((float)droid_game_w) // the game's screen: 1920x1080, a phone's 1080x1920 in the phone view
+#define SCREEN_H ((float)droid_game_h)
+static struct { int down; float x, y; } slot[SLOTS];
+static int64_t touch_down_ms;
+static uint64_t touch_fn; // onTouchEventNative's ARM address
+// Roblox: NativeInputInterface natives (guest addresses; 0 until rbx_boot found them)
+static uint64_t rbx_in_touch_fn, rbx_in_mmove_fn, rbx_in_mbtn_fn;
+static void *rbx_in_cls;
+static float rbx_mx = -1, rbx_my = -1;
+static void rbx_call(uint64_t fn, const uint64_t *x, int nx, const float *f, int nf) {
+    int ok = 0;
+    arm_call_full(fn, x, nx, f, nf, NULL, 0, &ok);
+}
+// nativePassInput(int pointerId, float x, float y, int state (0 began, 1 moved, 2 ended), int viewW, int viewH):
+// uk/f.onTouch's call, with the screen's density 1 (x, y, w, h all in pixels)
+static void rbx_pass_touch(int id, float x, float y, int state) {
+    if (!rbx_in_touch_fn) return;
+    const uint64_t xr[6] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, (uint64_t)id, (uint64_t)state,
+                             (uint64_t)(int)((float)droid_game_w), (uint64_t)(int)((float)droid_game_h) };
+    const float fr[2] = { x, y };
+    rbx_call(rbx_in_touch_fn, xr, 6, fr, 2);
+    static int told;
+    if (told++ < 12) droid_log("roblox: nativePassInput(%d, %.0f, %.0f, state %d)", id, x, y, state);
+}
+// nativePassMouseMove(float x, float y, float dx, float dy): the cursor as a mouse (it keeps Roblox drawing frames)
+static void rbx_mouse_move(float x, float y, float dx, float dy) {
+    if (!rbx_in_mmove_fn) return;
+    const uint64_t xr[2] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls };
+    const float fr[4] = { x, y, dx, dy };
+    rbx_call(rbx_in_mmove_fn, xr, 2, fr, 4);
+    static int told;
+    if (told++ < 6) droid_log("roblox: nativePassMouseMove(%.0f, %.0f, %.0f, %.0f)", x, y, dx, dy);
+}
+static int rbx_gp_mode; // 1: the pad is a gamepad for Roblox, 0: the cursor / touchpad as touchscreen
+static void rbx_gp_tick(void);
+static void *ga_activity;
+static int64_t ga_handle;
+static int64_t now_ms_i(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+static void touch(int s, int down, float x, float y) {
+    const int was = slot[s].down;
+    if (!was && !down) return;
+    if (was && down && slot[s].x == x && slot[s].y == y) return;
+    const int64_t t = now_ms_i();
+    int others = 0;
+    for (int i = 0; i < SLOTS; i++) others += i != s && slot[i].down;
+    if (!was && !others) touch_down_ms = t;
+    slot[s].x = x;
+    slot[s].y = y;
+    slot[s].down = 1; // an UP event still lists the finger
+    int ids[SLOTS], index = 0, n = 0;
+    float xs[SLOTS], ys[SLOTS];
+    for (int i = 0; i < SLOTS; i++) {
+        if (!slot[i].down) continue;
+        if (i == s) index = n;
+        ids[n] = i;
+        xs[n] = slot[i].x;
+        ys[n] = slot[i].y;
+        n++;
+    }
+    int action;
+    if (!was) action = others ? 5 | (index << 8) : 0;       // POINTER_DOWN / DOWN
+    else if (!down) action = others ? 6 | (index << 8) : 1; // POINTER_UP / UP
+    else action = 2;                                         // MOVE
+    slot[s].down = down;
+    if (!touch_fn) return;
+    jobject ev = java_motion_event(action, 0x1002, 1, n, ids, xs, ys, NULL, t * 1000000, touch_down_ms * 1000000);
+    // onTouchEventNative(env, this, handle, event, pointerCount, historySize, deviceId, source | action,
+    // eventTime, downTime, flags, metaState, actionButton, buttonState, classification, edgeFlags | xPrecision, yPrecision)
+    const uint64_t x8[8] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)ga_activity, (uint64_t)ga_handle,
+                             (uint64_t)(uintptr_t)ev, (uint64_t)n, 0, 1, 0x1002 };
+    const uint64_t stk[9] = { (uint64_t)action, (uint64_t)t, (uint64_t)touch_down_ms, 0, 0, 0, 0, 0, 0 };
+    const float prec[2] = { 1.0f, 1.0f };
+    int ok = 0;
+    arm_call_full(touch_fn, x8, 8, prec, 2, stk, 9, &ok);
+    rbx_pass_touch(s, x, y, !was ? 0 : (!down ? 2 : 1));
+    static int told;
+    if (told++ < 6) droid_log("gameactivity: touch %d at %.0f,%.0f (action %#x, %d finger(s))", s, x, y, action, n);
+}
+// ---- the cursor (as unity_host.c's): a stick glides it, R2 touches there (held: drags); drawn
+// by gles_bridge.c from these while it's in use. The touchpad's fingers: slots 0-2, the cursor 3
+// the cursor's touch: finger 0, as a phone's first finger (on slot 3 the game saw a pointer id 3
+// with no 0-2: the console closed at its Play button; the PC's mouse, finger 0, played)
+#define CURSOR_SLOT 0
+extern float droid_cursor_x, droid_cursor_y; // unity_host.c
+extern volatile int droid_cursor_shown;
+static float cursor_sx, cursor_sy;
+static int cursor_pressing;
+static int64_t cursor_last_ms, cursor_used_ms;
+// ---- the D-pad: the cursor one tile that way (a candy), gliding onto its centre; with a finger
+// down (Cross held), a swipe of one tile (a swap). The tiles are found in the picture
+// (dpad_grid.c); none found: a step of DPAD_STEP. Held: again every DPAD_REPEAT.
+#define DPAD_STEP 80.0f
+#define DPAD_GLIDE_MS 90
+#define DPAD_REPEAT_MS 170
+static int dpad_dir_x, dpad_dir_y;     // the direction held
+static int64_t dpad_next_ms;           // its next step (held)
+static int dpad_pending;               // a step waiting for the board's answer
+static int64_t dpad_asked_ms;
+static float glide_from_x, glide_from_y, glide_to_x, glide_to_y;
+static int64_t glide_start_ms = -1;
+// the board finder's answer in the game's points (it reads the TV's picture: in the phone view the
+// game is smaller there, and in the middle)
+static int grid_get(dpad_grid *g) {
+    if (!dpad_grid_get(g)) return 0;
+    if (phone_view()) {
+        const float k = (float)droid_game_h / 1080; // TV pixels -> the game's
+        view_from_tv(g->cx, g->cy, &g->cx, &g->cy);
+        view_from_tv(g->x0, g->y0, &g->x0, &g->y0);
+        view_from_tv(g->x1, g->y1, &g->x1, &g->y1);
+        g->pitch_x *= k, g->pitch_y *= k;
+    }
+    return 1;
+}
+static void grid_request(float gx, float gy) { // around a point of the game's
+    float tx, ty;
+    view_to_tv(gx, gy, &tx, &ty);
+    dpad_grid_request(tx, ty);
+}
+static void dpad_step(int dx, int dy) {
+    dpad_grid g;
+    float step_x = DPAD_STEP, step_y = DPAD_STEP, x = droid_cursor_x, y = droid_cursor_y;
+    if (grid_get(&g) && g.ok) { // from the nearest tile's centre, one tile over
+        step_x = g.pitch_x, step_y = g.pitch_y;
+        x = g.cx + roundf((x - g.cx) / g.pitch_x) * g.pitch_x;
+        y = g.cy + roundf((y - g.cy) / g.pitch_y) * g.pitch_y;
+    }
+    glide_from_x = droid_cursor_x, glide_from_y = droid_cursor_y;
+    glide_to_x = x + dx * step_x, glide_to_y = y + dy * step_y;
+    if (glide_to_x < 0) glide_to_x = 0;
+    if (glide_to_y < 0) glide_to_y = 0;
+    if (glide_to_x > SCREEN_W - 1) glide_to_x = SCREEN_W - 1;
+    if (glide_to_y > SCREEN_H - 1) glide_to_y = SCREEN_H - 1;
+    glide_start_ms = now_ms_i();
+    static int told;
+    if (told++ < 20) droid_log("dpad: the cursor %.0f,%.0f -> %.0f,%.0f (a step %.0f x %.0f)", glide_from_x, glide_from_y,
+                               glide_to_x, glide_to_y, step_x, step_y);
+}
+static void dpad_press(int dx, int dy) {
+    dpad_dir_x = dx, dpad_dir_y = dy;
+    dpad_next_ms = now_ms_i() + 350;
+    dpad_grid g;
+    const int fresh = grid_get(&g) && g.ok && now_ms_i() / 1000.0 - g.at < 1.5 && droid_cursor_x > g.x0 + 60 &&
+                      droid_cursor_x < g.x1 - 60 && droid_cursor_y > g.y0 + 60 && droid_cursor_y < g.y1 - 60;
+    if (fresh) {
+        dpad_step(dx, dy);
+    } else { // the board first: at the next frame (or a plain step if none comes)
+        grid_request(droid_cursor_x, droid_cursor_y);
+        dpad_pending = 1;
+        dpad_asked_ms = now_ms_i();
+    }
+    cursor_used_ms = now_ms_i();
+}
+static void dpad_tick(int64_t t) {
+    if (dpad_pending) {
+        dpad_grid g;
+        if ((grid_get(&g) && g.at * 1000 >= dpad_asked_ms - 1) || t - dpad_asked_ms > 120) {
+            dpad_pending = 0;
+            dpad_step(dpad_dir_x, dpad_dir_y);
+        }
+    }
+    if ((dpad_dir_x || dpad_dir_y) && !dpad_pending && t >= dpad_next_ms) { // held: again
+        dpad_next_ms = t + DPAD_REPEAT_MS;
+        grid_request(droid_cursor_x + dpad_dir_x * 100, droid_cursor_y + dpad_dir_y * 100);
+        dpad_step(dpad_dir_x, dpad_dir_y);
+    }
+    if (glide_start_ms >= 0) {
+        float k = (float)(t - glide_start_ms) / DPAD_GLIDE_MS;
+        if (k >= 1) k = 1, glide_start_ms = -1;
+        k = k * k * (3 - 2 * k);
+        droid_cursor_x = glide_from_x + (glide_to_x - glide_from_x) * k;
+        droid_cursor_y = glide_from_y + (glide_to_y - glide_from_y) * k;
+        cursor_used_ms = t;
+        if (cursor_pressing) touch(CURSOR_SLOT, 1, droid_cursor_x, droid_cursor_y); // a swipe
+    }
+}
+
+static void ga_km_finger(int id, int down, float x, float y);
+static void rbx_remote_tick(void); // (below: RemoteInput)
+static void cursor_tick(void) {
+    if (rbx_in_touch_fn) rbx_remote_tick();
+    if (rbx_in_touch_fn) rbx_gp_tick();
+    if (!settings.cursor || rbx_gp_mode) {
+        droid_cursor_shown = 0;
+        return;
+    }
+    const int64_t t = now_ms_i();
+    double dt = cursor_last_ms ? (t - cursor_last_ms) / 1000.0 : 0;
+    if (dt > 0.05) dt = 0.05;
+    cursor_last_ms = t;
+    double m = sqrt(cursor_sx * cursor_sx + cursor_sy * cursor_sy);
+    if (m > 1) m = 1;
+    if (m > 0.14) {
+        const double speed = 1700.0 * pow((m - 0.14) / 0.86, 2.2) * dt; // px/s at full tilt, a curve
+        droid_cursor_x += (float)(cursor_sx / m * speed);
+        droid_cursor_y += (float)(cursor_sy / m * speed);
+        if (droid_cursor_x < 0) droid_cursor_x = 0;
+        if (droid_cursor_y < 0) droid_cursor_y = 0;
+        if (droid_cursor_x > SCREEN_W - 1) droid_cursor_x = SCREEN_W - 1;
+        if (droid_cursor_y > SCREEN_H - 1) droid_cursor_y = SCREEN_H - 1;
+        cursor_used_ms = t;
+        if (cursor_pressing) touch(CURSOR_SLOT, 1, droid_cursor_x, droid_cursor_y);
+    }
+    dpad_tick(t);
+    keymap_tick(ga_km_finger);
+    if (cursor_pressing) cursor_used_ms = t;
+    if (rbx_in_mmove_fn) {
+        if (cursor_pressing || rbx_mx < 0) {
+            rbx_mx = droid_cursor_x, rbx_my = droid_cursor_y;
+        } else if (droid_cursor_x != rbx_mx || droid_cursor_y != rbx_my) {
+            rbx_mouse_move(droid_cursor_x, droid_cursor_y, droid_cursor_x - rbx_mx, droid_cursor_y - rbx_my);
+            rbx_mx = droid_cursor_x, rbx_my = droid_cursor_y;
+        }
+    }
+    droid_cursor_shown = cursor_used_ms && t - cursor_used_ms < 3000;
+}
+static int ga_r2, ga_click, ga_cross; // what holds the cursor's finger: R2, the touchpad's click, Cross
+static void ga_cursor_hold(void) {
+    const int down = ga_r2 || ga_click || ga_cross;
+    if (settings.cursor && down != cursor_pressing) {
+        cursor_pressing = down;
+        cursor_used_ms = now_ms_i();
+        touch(CURSOR_SLOT, down, droid_cursor_x, droid_cursor_y);
+    }
+}
+static void ga_km_finger(int id, int down, float x, float y) { touch(4 + id, down, x, y); } // the keymap's
+
+// ---- Roblox's gamepad (see patch58): the same natives the app's Java calls for a real pad
+extern void droid_notice(const char *text); // app_main.c: a message on the console's screen
+#define RBX_GP_DEV 5
+#define RBX_GP_TYPE 2 // uk/f.x(name): "DualSense" / "PS5" -> 2
+static uint64_t rbx_gp_fn[6]; // 0 connect, 1 key supported, 2 motion supported, 3 button, 4 axis, 5 disconnect
+static int rbx_gp_up, rbx_gp_bad;
+static unsigned char rbx_gp_down[128];
+static float rbx_gp_last[8][3];
+static droid_input_event rbx_last_motion; // the last stick / trigger state seen in cursor mode
+static float rbx_stick_m;                 // the biggest stick tilt of it (0..1)
+static int64_t rbx_stick_since;           // since when a stick is at full tilt (0: not)
+static int rbx_l2_prev;
+static void rbx_gp_connect(void) {
+    if (rbx_gp_up || rbx_gp_bad) return;
+    static const char *names[6] = { "nativeGamepadConnectEventWithGamepadType", "nativeSetGamepadSupportedKeyWithGamepadType",
+        "nativeSetGamepadSupportedMotionWithGamepadType", "nativeGamepadButtonEvent", "nativeGamepadAxisEvent", "nativeGamepadDisconnectEvent" };
+    for (int i = 0; i < 6; i++) {
+        char sym[160];
+        snprintf(sym, sizeof(sym), "Java_com_roblox_engine_jni_NativeInputInterface_%s", names[i]);
+        rbx_gp_fn[i] = (uint64_t)(uintptr_t)so_sym(game, sym);
+        if (!rbx_gp_fn[i]) {
+            droid_log("roblox: gamepad native %s MISSING: the pad stays a cursor", names[i]);
+            rbx_gp_bad = 1;
+            rbx_gp_mode = 0;
+            return;
+        }
+    }
+    static const int keys[14] = { 96, 97, 99, 100, 19, 20, 21, 22, 103, 102, 106, 107, 109, 108 }; // uk/f.F: A B X Y, D-pad, R1 L1, L3 R3, Select Start
+    static const int axes[8] = { 0, 1, 11, 14, 17, 18, 15, 16 };                                      // X Y Z RZ LTRIGGER RTRIGGER HAT_X HAT_Y
+    for (int i = 0; i < 14; i++) {
+        const uint64_t xr[6] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, RBX_GP_DEV, (uint64_t)keys[i], 1, RBX_GP_TYPE };
+        rbx_call(rbx_gp_fn[1], xr, 6, NULL, 0);
+    }
+    for (int i = 0; i < 8; i++) {
+        const uint64_t xr[7] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, RBX_GP_DEV, (uint64_t)axes[i], (uint64_t)(uint32_t)-1, 1,
+                                 RBX_GP_TYPE };
+        rbx_call(rbx_gp_fn[2], xr, 7, NULL, 0);
+    }
+    const uint64_t xr[4] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, RBX_GP_DEV, RBX_GP_TYPE };
+    rbx_call(rbx_gp_fn[0], xr, 4, NULL, 0);
+    memset(rbx_gp_last, 0, sizeof(rbx_gp_last));
+    rbx_gp_up = 1;
+    droid_log("roblox: gamepad connected (id %d, type %d): 14 keys, 8 axes", RBX_GP_DEV, RBX_GP_TYPE);
+}
+static void rbx_gp_button(int key, int down) {
+    if (!rbx_gp_up || key < 0 || key > 127 || rbx_gp_down[key] == down) return;
+    rbx_gp_down[key] = (unsigned char)down;
+    const uint64_t xr[5] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, RBX_GP_DEV, (uint64_t)key, (uint64_t)down };
+    rbx_call(rbx_gp_fn[3], xr, 5, NULL, 0);
+    static int told;
+    if (told++ < 24) droid_log("roblox: gamepad button %d %s", key, down ? "down" : "up");
+}
+static void rbx_gp_axis(int idx, int axis, float x, float y, float z) {
+    float *l = rbx_gp_last[idx];
+    if (l[0] == x && l[1] == y && l[2] == z) return;
+    l[0] = x, l[1] = y, l[2] = z;
+    const uint64_t xr[4] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, RBX_GP_DEV, (uint64_t)axis };
+    const float fr[3] = { x, y, z };
+    rbx_call(rbx_gp_fn[4], xr, 4, fr, 3);
+    static int told;
+    if (told++ < 12) droid_log("roblox: gamepad axis %d (%.2f, %.2f, %.2f)", axis, x, y, z);
+}
+// uk/f$e.onGenericMotion: the left stick as axes 0 and 1 (x, -y), the right one (Z, RZ) as 11 and 14, the triggers 17 / 18, the hat 15 / 16
+static void rbx_gp_motion(const droid_input_event *e) {
+    const float a0 = e->axes[0], a1 = e->axes[1], a2 = e->axes[11], a3 = e->axes[14];
+    const float lt = e->axes[17] > e->axes[23] ? e->axes[17] : e->axes[23];
+    const float rt = e->axes[18] > e->axes[22] ? e->axes[18] : e->axes[22];
+    rbx_gp_axis(0, 0, a0, -a1, 0);
+    rbx_gp_axis(1, 1, a0, -a1, 0);
+    rbx_gp_axis(2, 11, a2, -a3, 0);
+    rbx_gp_axis(3, 14, a2, -a3, 0);
+    rbx_gp_axis(4, 17, 0, 0, lt);
+    rbx_gp_axis(5, 18, 0, 0, rt);
+    rbx_gp_axis(6, 15, 0, 0, e->axes[15]);
+    rbx_gp_axis(7, 16, 0, 0, -e->axes[16]);
+}
+static void rbx_gp_release_all(void) {
+    if (!rbx_gp_up) return;
+    for (int k = 0; k < 128; k++)
+        if (rbx_gp_down[k]) rbx_gp_button(k, 0);
+    droid_input_event z;
+    memset(&z, 0, sizeof(z));
+    rbx_gp_motion(&z);
+}
+static void rbx_gp_switch(int to_gamepad) {
+    if (to_gamepad) {
+        ga_click = ga_cross = ga_r2 = 0; // the cursor's finger lets go
+        ga_cursor_hold();
+        cursor_sx = cursor_sy = 0;
+        rbx_gp_mode = 1;
+        rbx_gp_connect();
+        rbx_stick_m = 0;
+        rbx_stick_since = 0;
+        droid_notice("Roblox: gamepad mode. Click the touchpad for the mouse cursor.");
+    } else {
+        rbx_l2_prev = rbx_gp_last[4][2] > 0.5f; // (L2 held now: not a press in cursor mode)
+        rbx_stick_m = 0;
+        rbx_stick_since = 0;
+        rbx_gp_release_all();
+        if (rbx_gp_up) {
+            const uint64_t xr[3] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, RBX_GP_DEV };
+            rbx_call(rbx_gp_fn[5], xr, 3, NULL, 0);
+            rbx_gp_up = 0;
+        }
+        rbx_gp_mode = 0;
+        cursor_used_ms = now_ms_i();
+        droid_notice("Roblox: mouse cursor mode. Press any other button for the gamepad.");
+    }
+    droid_log("roblox: the pad is now a %s", to_gamepad ? "gamepad" : "cursor");
+}
+// ---- RemoteInput (the debug tool, tools.txt "RemoteInput"): Roblox's pad driven from the PC -----
+// TCP port 9027, one line a command (each answered "ok"): "btn <Android keycode> <ms held>" (96 A,
+// 97 B, 99 X, 100 Y, 19-22 D-pad up/down/left/right, 102 L1, 103 R1, 108 Start, 109 Select),
+// "wait <ms>", "pad" (gamepad mode on). To measure inside games with nobody at the console. The
+// presses queue up here and are made on the game's input thread, as a real pad's are.
+#include <netinet/in.h>
+#include <sys/socket.h>
+#define RI_PORT 9027
+#define RI_MAX 512
+static struct { int key, down; float x, y; int64_t at; } ri_q[RI_MAX];
+static int ri_n;
+static int64_t ri_base; // when the next queued command starts
+static pthread_mutex_t ri_lock = PTHREAD_MUTEX_INITIALIZER;
+static void ri_push(int key, int down, int64_t at) { // (ri_lock held)
+    if (ri_n < RI_MAX) ri_q[ri_n].key = key, ri_q[ri_n].down = down, ri_q[ri_n].x = ri_q[ri_n].y = 0, ri_q[ri_n].at = at, ri_n++;
+}
+static void ri_command(const char *line) {
+    int key = 0, ms = 0;
+    float hx = 0, hy = 0;
+    pthread_mutex_lock(&ri_lock);
+    const int64_t t = now_ms_i();
+    if (ri_base < t) ri_base = t;
+    // "hat <x> <y> <ms>": the D-pad as a DualSense gives it on Android (the hat axes 15 / 16, as
+    // rbx_gp_motion sends them; down is y +1). Roblox's menus move on these, not on keys 19-22.
+    if (sscanf(line, "hat %f %f %d", &hx, &hy, &ms) == 3 && ms > 0 && ms < 10000 && ri_n + 2 <= RI_MAX) {
+        ri_push(-2, 1, ri_base);
+        ri_q[ri_n - 1].x = hx, ri_q[ri_n - 1].y = hy;
+        ri_push(-2, 0, ri_base + ms);
+        ri_base += ms + 150;
+    } else if (sscanf(line, "btn %d %d", &key, &ms) == 2 && key > 0 && key < 128 && ms > 0 && ms < 10000) {
+        ri_push(key, 1, ri_base);
+        ri_push(key, 0, ri_base + ms);
+        ri_base += ms + 150; // (a gap between two presses, as fingers leave one)
+    } else if (sscanf(line, "wait %d", &ms) == 1 && ms > 0 && ms < 600000) {
+        ri_base += ms;
+    } else if (!strncmp(line, "pad", 3)) {
+        ri_push(-1, 1, ri_base);
+    }
+    pthread_mutex_unlock(&ri_lock);
+}
+static void *ri_server(void *arg) {
+    (void)arg;
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    if (s >= 0) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(RI_PORT);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 1) != 0) {
+        droid_log("RemoteInput: port %d not open", RI_PORT);
+        if (s >= 0) close(s);
+        return NULL;
+    }
+    droid_log("RemoteInput: port %d open (btn <keycode> <ms> | wait <ms> | pad)", RI_PORT);
+    for (;;) {
+        int c = accept(s, NULL, NULL);
+        if (c < 0) {
+            usleep(200 * 1000);
+            continue;
+        }
+        char buf[512], line[128];
+        size_t ln = 0;
+        ssize_t r;
+        while ((r = recv(c, buf, sizeof(buf), 0)) > 0) {
+            for (ssize_t i = 0; i < r; i++) {
+                if (buf[i] == '\n' || buf[i] == '\r') {
+                    if (ln) {
+                        line[ln] = 0;
+                        ri_command(line);
+                        droid_log("RemoteInput: %s", line);
+                        (void)!send(c, "ok\n", 3, 0);
+                    }
+                    ln = 0;
+                } else if (ln < sizeof(line) - 1) {
+                    line[ln++] = buf[i];
+                }
+            }
+        }
+        close(c);
+    }
+    return NULL;
+}
+static void rbx_remote_tick(void) {
+    static int on = -1;
+    if (on < 0) {
+        extern int droid_tool(const char *name); // game_settings.c
+        on = droid_tool("RemoteInput") != 0;
+        if (on) {
+            pthread_t t;
+            if (pthread_create(&t, NULL, ri_server, NULL) == 0) pthread_detach(t);
+        }
+    }
+    if (!on) return;
+    struct { int key, down; float x, y; } due[RI_MAX];
+    int n = 0;
+    pthread_mutex_lock(&ri_lock);
+    const int64_t t = now_ms_i();
+    // (pushed in time order - ri_base only grows - so the due ones are at the front, in order:
+    // a press is always made before its release)
+    while (n < ri_n && ri_q[n].at <= t) {
+        due[n].key = ri_q[n].key, due[n].down = ri_q[n].down, due[n].x = ri_q[n].x, due[n].y = ri_q[n].y;
+        n++;
+    }
+    if (n) {
+        memmove(ri_q, ri_q + n, (size_t)(ri_n - n) * sizeof(ri_q[0]));
+        ri_n -= n;
+    }
+    pthread_mutex_unlock(&ri_lock);
+    for (int i = 0; i < n; i++) {
+        if (due[i].key == -1) {
+            rbx_gp_mode = 1;
+            rbx_gp_connect();
+        } else if (due[i].key == -2) { // the hat: set, or back to the middle
+            rbx_gp_axis(6, 15, 0, 0, due[i].down ? due[i].x : 0);
+            rbx_gp_axis(7, 16, 0, 0, due[i].down ? -due[i].y : 0);
+        } else {
+            rbx_gp_button(due[i].key, due[i].down);
+        }
+    }
+}
+
+static void rbx_gp_tick(void) {
+    static int off = -1;
+    if (off < 0) {
+        extern int droid_tool(const char *name); // game_settings.c
+        off = droid_tool("RbxNoStickSwitch");
+    }
+    if (rbx_gp_mode || off || rbx_gp_bad || rbx_stick_m < 0.95f) {
+        rbx_stick_since = 0;
+        return;
+    }
+    const int64_t t = now_ms_i();
+    if (!rbx_stick_since) {
+        rbx_stick_since = t;
+        return;
+    }
+    if (t - rbx_stick_since >= 1200) {
+        rbx_stick_since = 0;
+        rbx_gp_switch(1);
+        if (rbx_gp_mode) rbx_gp_motion(&rbx_last_motion);
+    }
+}
+// in gamepad mode: 1 = the event was Roblox's gamepad's
+static int rbx_gp_input(const droid_input_event *e) {
+    if (e->type == DROID_EVENT_TOUCH) return 1; // the touchpad's fingers are not a touchscreen while the pad is a gamepad
+    rbx_gp_connect();
+    if (!rbx_gp_mode) return 0; // (a missing native: back to the cursor)
+    if (e->type == 1) {
+        switch (e->keycode) {
+        case 96: case 97: case 99: case 100: case 102: case 103: case 106: case 107: case 108: case 19: case 20: case 21: case 22:
+            rbx_gp_button(e->keycode, e->action == 0);
+            break;
+        default:
+            break;
+        }
+        return 1;
+    }
+    if (e->type == 2) {
+        rbx_gp_motion(e);
+        return 1;
+    }
+    return 0;
+}
+static void rbx_open_signin_browser(void);
+static void ga_input(const droid_input_event *e) {
+    if (rbx_in_touch_fn) {
+        if (rbx_gp_mode) {
+            if (e->type == 1 && e->keycode == 109) { // the touchpad's click: the mouse cursor
+                if (e->action == 0) rbx_gp_switch(0);
+                return; // (its up too)
+            }
+        } else if (!rbx_gp_bad) { // cursor mode: any other button (not Cross: it clicks; not Triangle: the browser) or L2: the gamepad
+            int back = 0;
+            if (e->type == 1 && e->action == 0 && e->keycode != 109 && e->keycode != 96 && e->keycode != 100) back = 1;
+            if (e->type == 2) {
+                memcpy(&rbx_last_motion, e, sizeof(rbx_last_motion));
+                const float lm = hypotf(e->axes[0], e->axes[1]), rm = hypotf(e->axes[11], e->axes[14]);
+                rbx_stick_m = lm > rm ? lm : rm;
+                const int l2 = e->axes[17] > 0.5f;
+                if (l2 && !rbx_l2_prev) back = 1;
+                rbx_l2_prev = l2;
+            }
+            if (back) {
+                rbx_gp_switch(1);
+                if (rbx_gp_mode) {
+                    rbx_gp_input(e); // that press is the gamepad's
+                    return;
+                }
+            }
+        }
+    }
+    if (rbx_in_touch_fn && rbx_gp_mode && rbx_gp_input(e)) return;
+    if (rbx_in_touch_fn && e->type == 1 && e->keycode == 100 && e->action == 0) { // Triangle: Roblox's code page in the browser
+        rbx_open_signin_browser();
+        return;
+    }
+    keymap_sync(); // (the Quick menu's editor may have changed it)
+    if (e->type == 1 && keymap_key(e->keycode, e->action == 0, ga_km_finger)) return; // a mapped button: its spot
+    if (e->type == 1 && e->keycode == 109) { // the touchpad's click: a tap at the cursor (two quick ones: a double tap)
+        ga_click = e->action == 0;
+        ga_cursor_hold();
+        return;
+    }
+    if (e->type == 1 && e->keycode == 96 && settings.cursor) { // Cross: a tap at the cursor (held + the D-pad: a swipe)
+        ga_cross = e->action == 0;
+        ga_cursor_hold();
+        return;
+    }
+    if (e->type == 1 && e->keycode >= 19 && e->keycode <= 22 && settings.cursor) { // the D-pad: one tile
+        const int dx = e->keycode == 21 ? -1 : e->keycode == 22 ? 1 : 0, dy = e->keycode == 19 ? -1 : e->keycode == 20 ? 1 : 0;
+        if (e->action == 0) dpad_press(dx, dy);
+        else if (dx == dpad_dir_x && dy == dpad_dir_y) dpad_dir_x = dpad_dir_y = 0;
+        return;
+    }
+    if (e->type == DROID_EVENT_TOUCH) { // the touchpad is the touchscreen
+        const int n = (int)e->axes[0];
+        for (int f = 0; f < SLOTS; f++) {
+            if (f == CURSOR_SLOT && cursor_pressing) continue; // (the cursor holds it)
+            if (f < n) touch(f, 1, e->axes[1 + f * 3] * SCREEN_W, e->axes[2 + f * 3] * SCREEN_H);
+            else touch(f, 0, slot[f].x, slot[f].y);
+        }
+        return;
+    }
+    if (e->type == 2) { // the sticks (either one) glide the cursor, R2 touches at it
+        float lx = e->axes[0], ly = e->axes[1], rx = e->axes[11], ry = e->axes[14];
+        keymap_stick(lx, ly); // a keymap's joysticks: the left stick's, the right one's
+        keymap_stick2(rx, ry);
+        keymap_triggers(e->axes[17], e->axes[18], ga_km_finger); // L2 / R2 on their spots, if mapped
+        // the cursor: a stick no joystick took (the left one first, unless it has one)
+        const int left_used = !keymap_has_stick() && (keymap_has_stick2() || lx * lx + ly * ly >= rx * rx + ry * ry);
+        if (keymap_has_stick() && keymap_has_stick2()) rx = ry = 0;
+        cursor_sx = left_used ? lx : rx;
+        cursor_sy = left_used ? ly : ry;
+        ga_r2 = !keymap_has_key(KEY_R2) && e->axes[18] > 0.5f; // (R2 mapped: its spot, not the cursor)
+        ga_cursor_hold();
+    }
+}
+
+// ---- tap.txt (a test tool): "x y [ms]" lines put into the app folder over FTP are tapped one by
+// one as finger 0 (1920x1080, held ms, default 120), then the file goes; looked for 4 times a second.
+// A 4th number 1: every host call goes to the log from that tap's press to 2.5 s after it lets go
+// (the console's silent deaths)
+extern int droid_host_trace; // arm_cpu.cpp
+static int tap_x[16], tap_y[16], tap_ms[16], tap_tr[16], tap_n, tap_i;
+static int64_t tap_up_ms;    // when the held tap lets go (0: none down)
+static int64_t tap_trace_ms; // when the trace goes off
+static void tap_tick(int look) {
+    const int64_t t = now_ms_i();
+    if (tap_trace_ms && t >= tap_trace_ms) {
+        droid_host_trace = 0;
+        tap_trace_ms = 0;
+    }
+    if (tap_up_ms) {
+        if (t < tap_up_ms) return;
+        touch(0, 0, tap_x[tap_i], tap_y[tap_i]);
+        if (tap_tr[tap_i]) tap_trace_ms = t + 2500;
+        droid_log("tap.txt: up at %d,%d", tap_x[tap_i], tap_y[tap_i]);
+        tap_up_ms = 0;
+        tap_i++;
+        return;
+    }
+    if (tap_i < tap_n) {
+        if (tap_tr[tap_i]) droid_host_trace = 1;
+        touch(0, 1, tap_x[tap_i], tap_y[tap_i]);
+        droid_log("tap.txt: down at %d,%d for %d ms", tap_x[tap_i], tap_y[tap_i], tap_ms[tap_i]);
+        tap_up_ms = t + tap_ms[tap_i];
+        return;
+    }
+    if (!look) return;
+    FILE *f = fopen(APP0 "/tap.txt", "r");
+    if (!f) return;
+    char line[64];
+    tap_n = tap_i = 0;
+    while (tap_n < 16 && fgets(line, sizeof line, f)) {
+        int x, y, ms = 120, tr = 0;
+        if (sscanf(line, "%d %d %d %d", &x, &y, &ms, &tr) >= 2) {
+            tap_x[tap_n] = x, tap_y[tap_n] = y, tap_ms[tap_n] = ms > 0 ? ms : 120, tap_tr[tap_n] = tr;
+            tap_n++;
+        }
+    }
+    fclose(f);
+    unlink(APP0 "/tap.txt");
+    droid_log("tap.txt: %d tap(s)", tap_n);
+}
+
+
+// Roblox: what its Java side does after the activity is up (ei/f, "ASMA": the app shell), in the order it does it:
+// the client settings (the flags the app downloads: AndroidApp), nativeGameGlobalInit, the data model, then the
+// Lua app that is the home screen. Without these the library only polls its looper and draws nothing.
+static void *ga_surface_obj;
+void *gameactivity_surface_object(void) { return ga_surface_obj; } // java_layer.c: StartAppParams.surface()
+static char *rbx_client_settings(void) {
+    char cache[500];
+    snprintf(cache, sizeof(cache), "%s/client_settings.json", game_dir);
+    https_req rq;
+    memset(&rq, 0, sizeof(rq));
+    rq.method = "GET";
+    rq.url = "https://clientsettingscdn.roblox.com/v2/settings/application/AndroidApp";
+    rq.headers = "Accept: application/json\r\nUser-Agent: Roblox/AndroidApp\r\n";
+    https_resp rs;
+    memset(&rs, 0, sizeof(rs));
+    char *json = NULL;
+    if (https_request(&rq, &rs) && rs.status == 200 && rs.body && rs.len > 100) {
+        json = strdup(rs.body);
+        FILE *f = fopen(cache, "wb");
+        if (f) { fwrite(rs.body, 1, rs.len, f); fclose(f); }
+        droid_log("roblox: client settings downloaded (%zu bytes)", rs.len);
+    } else {
+        droid_log("roblox: client settings download failed (status %d)", rs.status);
+        FILE *f = fopen(cache, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long n = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            json = n > 0 ? malloc((size_t)n + 1) : NULL;
+            if (json && fread(json, 1, (size_t)n, f) == (size_t)n) { json[n] = 0; droid_log("roblox: client settings from the cache (%ld bytes)", n); }
+            else { free(json); json = NULL; }
+            fclose(f);
+        }
+    }
+    https_resp_free(&rs);
+    // tools.txt "RbxFLog": Roblox's own log categories on (FLog levels are fast flags: put them in the settings it gets)
+    extern int droid_tool(const char *name); // game_settings.c
+    if (json && droid_tool("RbxFLog")) {
+        static const char add[] = "\"FLogNativeDM\":\"7\",\"FLogAppBridge\":\"7\",\"FLogGraphics\":\"7\",\"FLogVulkan\":\"7\","
+                                  "\"FLogRender\":\"7\",\"FLogTaskScheduler\":\"7\",\"FLogAppShell\":\"7\",\"FLogNative\":\"7\","
+                                  "\"FLogLuaApp\":\"7\",\"FLogGameActivity\":\"7\",\"FLogSurface\":\"7\",\"FLogWindow\":\"7\","
+                                  "\"DFLogLargeReplicatorTrace\":\"6\",\"DFLogIntegrityCheckedProcessor\":\"6\",\"DFLogRbxStorage\":\"6\","
+                                  "\"DFLogRbxmFileManager\":\"6\",\"DFLogNetworkJoin\":\"6\",\"FLogNetwork\":\"7\",\"FLogNetworkJoin\":\"7\",";
+        const char *at = strstr(json, "\"applicationSettings\":{");
+        if (at) {
+            at += strlen("\"applicationSettings\":{");
+            const size_t head = (size_t)(at - json), n = strlen(json);
+            char *out = malloc(n + sizeof(add) + 1);
+            memcpy(out, json, head);
+            memcpy(out + head, add, sizeof(add) - 1);
+            memcpy(out + head + sizeof(add) - 1, json + head, n - head + 1);
+            free(json);
+            json = out;
+            // the flags that are in the settings already (a later duplicate wins in most parsers; replace the value in place too)
+            char *h = strstr(json, "\"DFLogHttpTraceLight\":\"0\"");
+            if (h) h[strlen("\"DFLogHttpTraceLight\":\"")] = '6';
+            h = strstr(json, "\"DFLogHttpTrace_PlaceFilter\":\"6;1341906631\"");
+            if (h) memcpy(h, "\"DFLogHttpTrace_PlaceFilter\":\"6;0000000000\"", 0); // (left as it is)
+            droid_log("roblox: FLog categories forced on (RbxFLog)");
+        }
+    }
+    return json;
+}
+// ---- Roblox's text boxes: the console's keyboard (ps5_keyboard.c) instead of Android's IME. The text is never logged
+// (a password): only its length.
+int droid_keyboard_ask(const char *title, const char *initial, int max_chars, char *out, size_t out_room);
+typedef struct { int64_t handle; char initial[512]; } rbx_kb_job;
+static volatile int rbx_kb_busy, rbx_kb_ready, rbx_kb_stale, rbx_kb_k;
+static int64_t rbx_kb_handle;
+static volatile long long rbx_kb_cur, rbx_kb_pend;
+static char rbx_kb_text[512], rbx_kb_pend_init[512];
+static void *rbx_kb_run(void *arg) {
+    rbx_kb_job *j = arg;
+    typedef void (*pass_fn)(void *, void *, int64_t, void *, int32_t, int32_t);
+    typedef void (*one_fn)(void *, void *, int64_t);
+    usleep(150000); // (the game has finished its show call)
+    char typed[512];
+    int k;
+    extern int droid_tool(const char *); // game_settings.c
+    if (droid_tool("RbxKbTest")) {
+        snprintf(typed, sizeof(typed), "test");
+        k = 1;
+    } else {
+        k = droid_keyboard_ask("Roblox", j->initial, 0, typed, sizeof(typed));
+    }
+    droid_log("keyboard: the dialog answered %d", k);
+    memcpy(rbx_kb_text, typed, sizeof(rbx_kb_text));
+    rbx_kb_handle = j->handle;
+    rbx_kb_k = k;
+    memset(typed, 0, sizeof(typed));
+    memset(j, 0, sizeof(*j));
+    free(j);
+    __sync_synchronize();
+    rbx_kb_ready = 1; // (rbx_kb_poll, on the main loop's thread, gives it to Roblox)
+    return NULL;
+}
+void rbx_keyboard_open(long long handle, const char *initial);
+// on the host's main loop thread: the answer to Roblox, as its Java keyboard does (RbxKeyboard.k + a + b)
+static void rbx_kb_poll(void) {
+    if (!rbx_kb_ready) return;
+    rbx_kb_ready = 0;
+    typedef void (*pass_fn)(void *, void *, int64_t, void *, int32_t, int32_t);
+    typedef void (*one_fn)(void *, void *, int64_t);
+    typedef void (*sync_fn)(void *, void *, void *, int32_t);
+    void *cenv = env;
+    void *cls = strdup("com/roblox/engine/jni/NativeGLInterface");
+    pass_fn pass = (pass_fn)exported("Java_com_roblox_engine_jni_NativeGLInterface_nativePassText");
+    one_fn ret = (one_fn)exported("Java_com_roblox_engine_jni_NativeGLInterface_nativeReturnPressedFromOnScreenKeyboard");
+    one_fn rel = (one_fn)exported("Java_com_roblox_engine_jni_NativeGLInterface_nativeReleaseFocus");
+    sync_fn sync = (sync_fn)exported("Java_com_roblox_engine_jni_NativeGLInterface_syncTextboxTextAndCursorPosition2");
+    if (rbx_kb_stale) {
+        droid_log("keyboard: the text box was gone (hideKeyboard): the answer dropped");
+    } else if (rbx_kb_k == 1 && pass) {
+        int chars = 0;
+        for (const unsigned char *p = (const unsigned char *)rbx_kb_text; *p; p++) chars += (*p & 0xC0) != 0x80;
+        void *s = jni->NewStringUTF(&jni, rbx_kb_text);
+        if (sync) sync(cenv, cls, s, chars);
+        pass(cenv, cls, rbx_kb_handle, s, 0, chars);   // as the user typed it
+        if (ret) ret(cenv, cls, rbx_kb_handle);         // Enter (RbxKeyboard$b.onEditorAction)
+        pass(cenv, cls, rbx_kb_handle, s, 1, chars);   // the final text
+        droid_log("keyboard: %d character(s) given to Roblox's text box", chars);
+    } else {
+        if (rel) rel(cenv, cls, rbx_kb_handle);         // cancelled: the box loses its focus
+        droid_log("keyboard: closed without text (%d)", rbx_kb_k);
+    }
+    memset(rbx_kb_text, 0, sizeof(rbx_kb_text));
+    rbx_kb_busy = 0;
+    if (rbx_kb_pend && !rbx_kb_stale) { // another text box asked while this one was answered: its keyboard now
+        const long long h = rbx_kb_pend;
+        rbx_kb_pend = 0;
+        rbx_keyboard_open(h, rbx_kb_pend_init);
+    }
+}
+void rbx_keyboard_hidden(void) { rbx_kb_stale = 1; rbx_kb_pend = 0; } // from java_layer.c: NativeGLJavaInterface.hideKeyboard
+void rbx_keyboard_open(long long handle, const char *initial) { // from java_layer.c: NativeGLJavaInterface.showKeyboard
+    if (__sync_lock_test_and_set(&rbx_kb_busy, 1)) { // one at a time (the engine shows it again at once)
+        if (handle != rbx_kb_cur) { // another text box: after this one
+            rbx_kb_pend = handle;
+            snprintf(rbx_kb_pend_init, sizeof(rbx_kb_pend_init), "%s", initial ? initial : "");
+        }
+        return;
+    }
+    rbx_kb_cur = handle;
+    rbx_kb_job *j = calloc(1, sizeof(*j));
+    pthread_t t;
+    if (!j) { rbx_kb_busy = 0; return; }
+    rbx_kb_stale = 0;
+    j->handle = handle;
+    snprintf(j->initial, sizeof(j->initial), "%s", initial ? initial : "");
+    droid_log("keyboard: Roblox shows its keyboard for a text box (%zu character(s) of text already there)", strlen(j->initial));
+    if (pthread_create(&t, NULL, rbx_kb_run, j) == 0) pthread_detach(t);
+    else { free(j); rbx_kb_busy = 0; }
+}
+
+// ---- sign-in without Android's WebView: the console's browser confirms Quick Sign-in's code -------------------
+static void *rbx_browser_run(void *arg) {
+    (void)arg;
+#ifndef DROID_PC
+    int sceSystemServiceLaunchWebBrowser(const char *uri, void *param);
+    extern int droid_import_missing(const char *name); // app_main.c
+    if (!droid_import_missing("sceSystemServiceLaunchWebBrowser")) {
+        const int rc = sceSystemServiceLaunchWebBrowser("https://www.roblox.com/crossdevicelogin/ConfirmCode", NULL);
+        droid_log("roblox: the console's browser opened on Roblox's code-confirmation page -> %#x", (unsigned)rc);
+    } else {
+        droid_log("roblox: no console browser here");
+    }
+#endif
+    return NULL;
+}
+static void rbx_open_signin_browser(void) {
+    static int64_t last;
+    const int64_t t = now_ms_i();
+    if (last && t - last < 8000) return; // (a double press)
+    last = t;
+    pthread_t th;
+    if (pthread_create(&th, NULL, rbx_browser_run, NULL) == 0) pthread_detach(th);
+}
+void rbx_signin_hint(int challenge) { // from android_shim.c: Roblox's own log said which page the app is on
+    static int64_t last;
+    const int64_t t = now_ms_i();
+    if (last && t - last < 25000) return;
+    last = t;
+    droid_show(challenge
+                   ? "Roblox asks for a captcha that this console cannot show here. Go back, choose Quick Sign-in, then press TRIANGLE: the console's browser opens Roblox's code page (password and captcha work there); type the code the TV shows"
+                   : "Roblox sign-in: choose Quick Sign-in, then press TRIANGLE to open Roblox's code page in the console's browser (log in there, captcha included) and type the code the TV shows");
+}
+
+// ---- the session (cookies) kept between launches ------------------------------------------------------------
+void rbx_user_snapshot(long long *id, char *name, size_t nl, char *disp, size_t dl); // java_layer.c
+void rbx_user_restore(long long id, const char *name, const char *disp);
+static int64_t rbx_session_at, rbx_session_last;
+static volatile int rbx_session_state; // 1: save soon, 2: forget
+void rbx_session_mark(int logged_in) { rbx_session_state = logged_in ? 1 : 2; }
+static void rbx_session_file(char *out, size_t n) { snprintf(out, n, "%s/rbx_session.dat", game_data_dir); }
+// the jar in Netscape format (nativeGetCookiesInNetscapeFormat): per cookie its name, domain, path, secure / subdomain flags,
+// expiry and the value's LENGTH to the log, never the value
+static void rbx_cookie_hosts(const char *when) {
+    typedef void *(*get_fn)(void *, void *, void *);
+    get_fn get = (get_fn)exported("Java_com_roblox_engine_jni_NativeSettingsInterface_nativeGetCookiesForDomain");
+    if (!get) return;
+    static const char *const hosts[] = { "users.roblox.com", "apis.roblox.com", "www.roblox.com", "roblox.com", ".roblox.com", "https://users.roblox.com/", NULL };
+    for (int h = 0; hosts[h]; h++) {
+        void *r = get(env, strdup("com/roblox/engine/jni/NativeSettingsInterface"), jni->NewStringUTF(&jni, hosts[h]));
+        const char *c = r ? jni->GetStringUTFChars(&jni, r, NULL) : NULL;
+        char names[400] = "";
+        int n = 0;
+        if (c) {
+            char *copy = strdup(c), *save = NULL;
+            for (char *line = strtok_r(copy, ";\n\r", &save); line; line = strtok_r(NULL, ";\n\r", &save)) {
+                while (*line == ' ') line++;
+                char *f[8] = { 0 };
+                int k = 0;
+                for (char *p = line; k < 7;) { // the name is the 6th column (Netscape entries)
+                    f[k++] = p;
+                    char *tb = strchr(p, '\t');
+                    if (!tb) break;
+                    *tb = 0;
+                    p = tb + 1;
+                }
+                const char *nm = k >= 6 ? f[5] : "(?)";
+                if (strlen(names) + strlen(nm) + 2 < sizeof(names)) { strcat(names, nm); strcat(names, " "); }
+                n++;
+            }
+            free(copy);
+        }
+        droid_log("roblox: cookies for %s (%s): %d, %zu characters, names: %s", hosts[h], when, n, c ? strlen(c) : (size_t)0, names);
+    }
+}
+// the jar's lines (domain, flag, path, secure, expiry, name, value) as the Java app hands them to the engine: "name=value; name=value"
+static void rbx_netscape_to_header(const char *in, char *out, size_t cap) {
+    out[0] = 0;
+    size_t len = 0;
+    char *copy = strdup(in), *save = NULL;
+    for (char *line = strtok_r(copy, ";\n\r", &save); line; line = strtok_r(NULL, ";\n\r", &save)) {
+        while (*line == ' ') line++;
+        char *f[8] = { 0 };
+        int k = 0;
+        for (char *p = line; k < 7;) {
+            f[k++] = p;
+            char *tb = strchr(p, '\t');
+            if (!tb) break;
+            *tb = 0;
+            p = tb + 1;
+        }
+        if (k < 7 || !f[5][0]) continue;
+        const int w = snprintf(out + len, cap - len, "%s%s=%s", len ? "; " : "", f[5], f[6]);
+        if (w < 0 || (size_t)w >= cap - len) break;
+        len += (size_t)w;
+    }
+    free(copy);
+}
+static void rbx_cookie_test(void) {
+    typedef void (*set_fn)(void *, void *, void *, void *);
+    set_fn set = (set_fn)exported("Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetMultipleCookies");
+    if (!set) return;
+    static const char *const forms[] = { "https://www.roblox.com/", "https://www.roblox.com", "https://roblox.com/", ".roblox.com", "www.roblox.com", NULL };
+    for (int f = 0; forms[f]; f++) {
+        char one[64];
+        snprintf(one, sizeof(one), "zdummy%d=v%d; zdummyb%d=w%d", f, f, f, f);
+        set(env, strdup("com/roblox/engine/jni/NativeSettingsInterface"), jni->NewStringUTF(&jni, forms[f]), jni->NewStringUTF(&jni, one));
+        droid_log("roblox: cookie test: set with the url form %d (%s)", f, forms[f]);
+    }
+    rbx_cookie_hosts("test");
+    typedef void *(*get_fn)(void *, void *, void *);
+    get_fn get = (get_fn)exported("Java_com_roblox_engine_jni_NativeSettingsInterface_nativeGetCookiesForDomain");
+    void *r = get ? get(env, strdup("com/roblox/engine/jni/NativeSettingsInterface"), jni->NewStringUTF(&jni, ".roblox.com")) : NULL;
+    const char *c = r ? jni->GetStringUTFChars(&jni, r, NULL) : NULL;
+    if (c) {
+        static char hdr[4096];
+        rbx_netscape_to_header(c, hdr, sizeof(hdr));
+        int pairs = hdr[0] != 0;
+        for (const char *q = hdr; *q; q++) pairs += *q == ';';
+        droid_log("roblox: cookie test: the jar's %zu characters became a header line of %zu characters, %d cookies", strlen(c), strlen(hdr), pairs);
+        for (char *q = hdr; *q; q++) // a renamed copy: zdummy -> ztrip
+            if (!strncmp(q, "zdummy", 6)) memcpy(q, "ztrip_", 6);
+        set(env, strdup("com/roblox/engine/jni/NativeSettingsInterface"), jni->NewStringUTF(&jni, "https://www.roblox.com/"), jni->NewStringUTF(&jni, hdr));
+        rbx_cookie_hosts("after the round trip");
+    }
+}
+static void rbx_cookie_report(const char *when) {
+    rbx_cookie_hosts(when);
+    typedef void *(*get_fn)(void *, void *, void *);
+    get_fn get = (get_fn)exported("Java_com_roblox_engine_jni_NativeSettingsInterface_nativeGetCookiesInNetscapeFormat");
+    if (!get) return;
+    void *r = get(env, strdup("com/roblox/engine/jni/NativeSettingsInterface"), jni->NewStringUTF(&jni, "https://www.roblox.com"));
+    const char *c = r ? jni->GetStringUTFChars(&jni, r, NULL) : NULL;
+    droid_log("roblox: cookie jar (%s): %zu characters", when, c ? strlen(c) : (size_t)0);
+    if (!c) return;
+    char *copy = strdup(c), *save = NULL;
+    int n = 0;
+    for (char *line = strtok_r(copy, "\n", &save); line && n < 24; line = strtok_r(NULL, "\n", &save), n++) {
+        char *f[8] = { 0 };
+        int k = 0;
+        for (char *p = line; k < 7; k++) {
+            f[k] = p;
+            char *t = strchr(p, '\t');
+            if (!t) break;
+            *t = 0;
+            p = t + 1;
+        }
+        if (k >= 6)
+            droid_log("roblox: cookie: name %s domain %s subdomains %s path %s secure %s expires %s value %zu chars", f[5], f[0], f[1], f[2], f[3],
+                      f[4], f[6] ? strlen(f[6]) : (size_t)0);
+        else
+            droid_log("roblox: cookie line of %zu characters in %d fields", strlen(line), k + 1);
+    }
+    free(copy);
+}
+static void rbx_session_save(void) {
+    rbx_cookie_report("before the save");
+    typedef void *(*get_fn)(void *, void *, void *);
+    get_fn get = (get_fn)exported("Java_com_roblox_engine_jni_NativeSettingsInterface_nativeGetCookiesForDomain");
+    if (!get) return;
+    void *cls = strdup("com/roblox/engine/jni/NativeSettingsInterface");
+    static const char *const doms[] = { ".roblox.com", "roblox.com", "www.roblox.com", "https://www.roblox.com", NULL };
+    static char best[12288];
+    char lens[96] = "";
+    best[0] = 0;
+    for (int d = 0; doms[d]; d++) {
+        void *r = get(env, cls, jni->NewStringUTF(&jni, doms[d]));
+        const char *c = r ? jni->GetStringUTFChars(&jni, r, NULL) : NULL;
+        const size_t l = c ? strlen(c) : 0;
+        char t[24];
+        snprintf(t, sizeof(t), " %zu", l);
+        strncat(lens, t, sizeof(lens) - strlen(lens) - 1);
+        if (c && l > strlen(best) && l < sizeof(best)) snprintf(best, sizeof(best), "%s", c);
+    }
+    long long id;
+    char name[96], disp[96], path[512];
+    rbx_user_snapshot(&id, name, sizeof(name), disp, sizeof(disp));
+    rbx_session_file(path, sizeof(path));
+    if (!best[0]) {
+        droid_log("roblox: session: no cookies to keep (lengths by domain:%s)", lens);
+        return;
+    }
+    static char header[12288];
+    rbx_netscape_to_header(best, header, sizeof(header));
+    snprintf(best, sizeof(best), "%s", header);
+    memset(header, 0, sizeof(header));
+    if (!best[0]) {
+        droid_log("roblox: session: the jar has no cookie lines to keep");
+        return;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        char head[400];
+        int hn = snprintf(head, sizeof(head), "%lld\n%s\n%s\n", id, name, disp);
+        if (write(fd, head, (size_t)hn) < 0 || write(fd, best, strlen(best)) < 0) droid_log("roblox: session: write failed");
+        close(fd);
+    }
+    droid_log("roblox: session kept: %zu characters of cookies (lengths by domain:%s)", strlen(best), lens);
+    memset(best, 0, sizeof(best));
+}
+static void rbx_session_restore(void) {
+    char path[512];
+    rbx_session_file(path, sizeof(path));
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    static char cookies[12288];
+    char l1[64] = "", name[96] = "", disp[96] = "";
+    if (fgets(l1, sizeof(l1), f) && fgets(name, sizeof(name), f) && fgets(disp, sizeof(disp), f) &&
+        fgets(cookies, sizeof(cookies), f)) {
+        name[strcspn(name, "\r\n")] = 0;
+        disp[strcspn(disp, "\r\n")] = 0;
+        cookies[strcspn(cookies, "\r\n")] = 0;
+        typedef void (*set_fn)(void *, void *, void *, void *);
+        set_fn set = (set_fn)exported("Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetMultipleCookies");
+        if (set && cookies[0]) {
+            // as the Java app: bh.b1.g() = "https://" + "www.roblox.com/", the WebView's "name=value; name=value"
+            set(env, strdup("com/roblox/engine/jni/NativeSettingsInterface"), jni->NewStringUTF(&jni, "https://www.roblox.com/"),
+                jni->NewStringUTF(&jni, cookies));
+            rbx_user_restore(strtoll(l1, NULL, 10), name, disp);
+            droid_log("roblox: session restored: %zu characters of cookies given to the engine", strlen(cookies));
+            rbx_cookie_report("after the restore");
+            {   // what the engine's jar holds now (its length only)
+                typedef void *(*get_fn)(void *, void *, void *);
+                get_fn get = (get_fn)exported("Java_com_roblox_engine_jni_NativeSettingsInterface_nativeGetCookiesForDomain");
+                void *r = get ? get(env, strdup("com/roblox/engine/jni/NativeSettingsInterface"), jni->NewStringUTF(&jni, ".roblox.com")) : NULL;
+                const char *c = r ? jni->GetStringUTFChars(&jni, r, NULL) : NULL;
+                droid_log("roblox: the engine's cookie jar holds %zu characters after the restore", c ? strlen(c) : (size_t)0);
+            }
+        }
+    }
+    memset(cookies, 0, sizeof(cookies));
+    fclose(f);
+}
+static void rbx_session_poll(void) {
+    const int64_t t = now_ms_i();
+    if (rbx_session_state == 1) {
+        rbx_session_state = 0;
+        rbx_session_at = t + 2500; // (the login's answer has set its cookies by then)
+    } else if (rbx_session_state == 2) {
+        char path[512];
+        rbx_session_state = 0;
+        rbx_session_at = rbx_session_last = 0;
+        rbx_session_file(path, sizeof(path));
+        unlink(path);
+        droid_log("roblox: session forgotten");
+    }
+    if (rbx_session_at && t >= rbx_session_at) {
+        rbx_session_at = 0;
+        rbx_session_last = t;
+        rbx_session_save();
+    } else if (rbx_session_last && t - rbx_session_last > 120000) { // (the cookies change: again every 2 minutes)
+        rbx_session_last = t;
+        rbx_session_save();
+    }
+}
+
+static void rbx_boot(void *env_, void *surface_, void *(*exp)(const char *)) {
+    typedef int32_t (*settings_fn)(void *, void *, void *, void *, void *);
+    typedef void (*v0_fn)(void *, void *);
+    typedef void (*v1_fn)(void *, void *, void *);
+    void *cls = strdup("com/roblox/engine/jni/NativeGLInterface");
+    ga_surface_obj = surface_;
+    rbx_in_cls = strdup("com/roblox/engine/jni/NativeInputInterface");
+    rbx_in_touch_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_engine_jni_NativeInputInterface_nativePassInput");
+    rbx_in_mmove_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_engine_jni_NativeInputInterface_nativePassMouseMove");
+    rbx_in_mbtn_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_engine_jni_NativeInputInterface_nativePassMouseButton");
+    droid_log("roblox: input natives nativePassInput %s, nativePassMouseMove %s", rbx_in_touch_fn ? "found" : "MISSING",
+              rbx_in_mmove_fn ? "found" : "MISSING");
+    char *json = rbx_client_settings();
+    settings_fn init_settings = (settings_fn)exp("Java_com_roblox_engine_jni_NativeGLInterface_nativeInitClientSettings");
+    if (json && init_settings) {
+        int32_t r = init_settings(env_, cls, jni->NewStringUTF(&jni, json), NULL, jni->NewStringUTF(&jni, "GoogleAndroidApp"));
+        droid_log("roblox: nativeInitClientSettings -> %d", r);
+    }
+    free(json);
+    {
+        void *java_rbx_empty_list(void);
+        v1_fn prev_exit = (v1_fn)exp("Java_com_roblox_engine_jni_NativeGLInterface_nativeSetAppPreviousExitReasons");
+        v1_fn post_settings = (v1_fn)exp("Java_com_roblox_engine_jni_NativeGLInterface_nativePostClientSettingsLoadedInitialization3");
+        if (prev_exit) prev_exit(env_, cls, java_rbx_empty_list());
+        droid_log("roblox: nativeSetAppPreviousExitReasons(empty) %s", prev_exit ? "done" : "MISSING");
+        if (post_settings) post_settings(env_, cls, java_rbx_empty_list());
+        droid_log("roblox: nativePostClientSettingsLoadedInitialization3(empty) %s", post_settings ? "done" : "MISSING");
+    }
+    v0_fn global_init = (v0_fn)exp("Java_com_roblox_engine_jni_NativeGLInterface_nativeGameGlobalInit");
+    v0_fn adapter_init = (v0_fn)exp("Java_com_roblox_engine_jni_NativeGLInterface_nativeUpdateAdapterInit");
+    v1_fn init_params = (v1_fn)exp("Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2InitWithParams");
+    v1_fn start_app = (v1_fn)exp("Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2StartAppWithParams");
+    v0_fn start_lua = (v0_fn)exp("Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeStartLuaAppDM");
+    if (global_init) global_init(env_, cls);
+    droid_log("roblox: nativeGameGlobalInit done");
+    if (adapter_init) adapter_init(env_, cls);
+    droid_log("roblox: nativeUpdateAdapterInit done");
+    if (init_params) init_params(env_, cls, strdup("com/roblox/engine/jni/autovalue/InitParams"));
+    droid_log("roblox: nativeAppBridgeV2InitWithParams done");
+    {   // NativeHelper.t0 / onDisplayChanged: the display's refresh rate (the engine paces its frames by it; 0 = never)
+        void *fn = so_sym(game, "Java_com_roblox_engine_jni_NativeGLInterface_nativePassCurrentDisplayRefreshRate");
+        if (fn) {
+            uint64_t x[2] = { (uint64_t)(uintptr_t)env_, (uint64_t)(uintptr_t)cls };
+            float f[1] = { 60.0f };
+            int ok = 0;
+            arm_call_full((uint64_t)(uintptr_t)fn, x, 2, f, 1, NULL, 0, &ok);
+            droid_log("roblox: nativePassCurrentDisplayRefreshRate(60) %s", ok ? "done" : "failed");
+        }
+    }
+    typedef void (*bg_fn)(void *, void *, int32_t, void *);
+    bg_fn set_bg = (bg_fn)exp("Java_com_roblox_engine_jni_NativeGLInterface_setTaskSchedulerBackgroundMode");
+    if (set_bg) set_bg(env_, cls, 0, jni->NewStringUTF(&jni, "ASMA.start")); // ei/f.z(): the engine's scheduler runs
+    droid_log("roblox: task scheduler out of background mode");
+    if (start_app) start_app(env_, cls, strdup("com/roblox/engine/jni/autovalue/StartAppParams"));
+    droid_log("roblox: nativeAppBridgeV2StartAppWithParams done");
+    if (start_lua) start_lua(env_, cls);
+    droid_log("roblox: nativeAppBridgeStartLuaAppDM done");
+    {   // ei/f.I: the window handle and its size (what GameActivity's surfaceChanged gives the app shell)
+        typedef void (*upd_fn)(void *, void *, void *, void *);
+        void *java_rbx_platform_params(void);
+        upd_fn upd = (upd_fn)exp("Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams");
+        if (upd) upd(env_, cls, surface_, java_rbx_platform_params());
+        droid_log("roblox: nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams done");
+    }
+}
+
+void gameactivity_run(so_module *mod, void (*poll)(void (*)(const droid_input_event *))) {
+    game = mod;
+    env = mod->arm64 ? arm_jni_env() : (void *)&jni;
+    void *vm = mod->arm64 ? arm_java_vm() : (void *)&jvm;
+    mkdir(APP0 "/data", 0777);
+    // System.loadLibrary: JNI_OnLoad first (GameActivity and King register their natives there)
+    void *onload = so_sym(mod, "JNI_OnLoad");
+    if (onload) {
+        typedef jint (*onload_fn)(void *, void *);
+        void *fn = mod->arm64 ? arm_callback((uint64_t)onload) : onload;
+        droid_log("gameactivity: JNI_OnLoad = %#x", ((onload_fn)fn)(vm, NULL));
+    }
+    const int roblox = so_sym(mod, RBX "nativeSetAssetPath") != NULL;
+    if (roblox) {
+        extern int droid_tool(const char *name); // game_settings.c
+        rbx_gp_mode = !droid_tool("RbxCursorPad");
+        droid_log("roblox: the pad starts as a %s (hold the touchpad click 0.6 s to switch)", rbx_gp_mode ? "gamepad" : "cursor");
+    }
+    void *activity = strdup(roblox ? "com/roblox/client/startup/MainGameActivity" : "com/king/candycrushsaga/CandyCrushSagaActivity");
+    if (roblox) {
+        // MainGameActivity before GameActivity.onCreate: the assets' folder, the flag cache switch, the
+        // start parameters (InitParams: its getters are answered by the Java layer; unknown ones 0 / null)
+        snprintf(rbx_assets, sizeof(rbx_assets), "%s/app_assets", game_dir);
+        mkdir(rbx_assets, 0777);
+        apk_each("assets/", rbx_unpack_one, NULL);
+        droid_log("roblox: assets in %s (%d files, %d failed)", rbx_assets, rbx_files, rbx_failed);
+        {   // Application.onCreate's native settings (bh/b1.X0 / U0 / V0 of the app's dex)
+            void *scls = strdup("com/roblox/engine/jni/NativeSettingsInterface");
+            typedef void (*s1_fn)(void *, void *, void *);
+            typedef void (*s2_fn)(void *, void *, void *, void *);
+            typedef void (*sl_fn)(void *, void *, void *, int64_t);
+            typedef void (*s0_fn)(void *, void *);
+            char cdir[420], fdir[420];
+            // (the data folder: out of the app's folder, which an update of the app replaces)
+            snprintf(cdir, sizeof(cdir), "%s/cache", game_data_dir);
+            snprintf(fdir, sizeof(fdir), "%s/files", game_data_dir);
+            mkdir(cdir, 0777);
+            mkdir(fdir, 0777);
+#define NS(name) exported("Java_com_roblox_engine_jni_NativeSettingsInterface_" name)
+            s1_fn f1;
+            s2_fn f2;
+            sl_fn fl;
+            s0_fn f0;
+            if ((f1 = (s1_fn)NS("nativeSetExceptionReasonFilename"))) f1(env, scls, jni->NewStringUTF(&jni, "exception_reason.txt"));
+            if ((f2 = (s2_fn)NS("nativeSetBaseUrl")))
+                f2(env, scls, jni->NewStringUTF(&jni, "https://www.roblox.com"), jni->NewStringUTF(&jni, "https://api.roblox.com"));
+            if ((f1 = (s1_fn)NS("nativeSetRobloxChannel"))) f1(env, scls, jni->NewStringUTF(&jni, ""));
+            if ((f1 = (s1_fn)NS("nativeOverrideChannelPlatformName"))) f1(env, scls, jni->NewStringUTF(&jni, "GoogleAndroidApp"));
+            if ((f1 = (s1_fn)NS("nativeSetCacheDirectory"))) f1(env, scls, jni->NewStringUTF(&jni, cdir));
+            if ((f1 = (s1_fn)NS("nativeSetFilesDirectory"))) f1(env, scls, jni->NewStringUTF(&jni, fdir));
+            if ((f1 = (s1_fn)NS("nativeSetExternalDirectory"))) f1(env, scls, jni->NewStringUTF(&jni, fdir));
+            if ((f2 = (s2_fn)NS("nativeSetBaseDataDirectories"))) f2(env, scls, jni->NewStringUTF(&jni, fdir), jni->NewStringUTF(&jni, ""));
+            if ((f0 = (s0_fn)NS("nativeInitFastLog"))) f0(env, scls);
+            { // the APK's own version (a player's file may be newer than the one this was made with)
+                extern const char *droid_version_name; // app_main.c: the APK's versionName
+                const char *v = droid_version_name && droid_version_name[0] ? droid_version_name : "2.748.1527";
+                if ((f1 = (s1_fn)NS("nativeSetRobloxVersion"))) f1(env, scls, jni->NewStringUTF(&jni, v));
+            }
+            if ((fl = (sl_fn)NS("nativeSetHttpClientProxy"))) fl(env, scls, jni->NewStringUTF(&jni, ""), 0); // (http.proxyHost "", port 0)
+#undef NS
+            rbx_session_restore();
+            droid_log("roblox: NativeSettingsInterface base url, channel, version, folders set (as Application.onCreate does)");
+        }
+        void *cls = strdup("com/roblox/client/startup/MainGameActivity");
+        typedef void (*str_fn)(void *, void *, void *);
+        typedef void (*bool_fn)(void *, void *, int32_t);
+        str_fn set_path = (str_fn)exported(RBX "nativeSetAssetPath");
+        bool_fn flag_cache = (bool_fn)exported(RBX "nativeEnableVersionBFlagCache");
+        str_fn init_params = (str_fn)exported(RBX "nativeAppBridgeSetInitParams");
+        snprintf(rbx_content, sizeof(rbx_content), "%s/content", rbx_assets);
+        mkdir(rbx_content, 0777);
+        if (set_path) set_path(env, cls, jni->NewStringUTF(&jni, rbx_content));
+        droid_log("roblox: nativeSetAssetPath done");
+        if (flag_cache) flag_cache(env, cls, 0);
+        droid_log("roblox: nativeEnableVersionBFlagCache(false) done");
+        {   // J2: the device's parameters first (memory, screen, build), then the InitParams
+            void *java_rbx_device_params(void);
+            void *ncls = strdup("com/roblox/engine/jni/NativeSettingsInterface");
+            str_fn set_device = (str_fn)exported("Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetDeviceInfo");
+            if (set_device) set_device(env, ncls, java_rbx_device_params());
+            droid_log("roblox: nativeSetDeviceInfo done");
+        }
+        if (init_params) init_params(env, cls, strdup("com/roblox/engine/jni/autovalue/InitParams"));
+        droid_log("roblox: nativeAppBridgeSetInitParams done");
+    }
+    void *assets = strdup("android/content/res/AssetManager");
+    void *options = strdup("com/king/core/GameView$InitializationOptions"); // its fields read as 0: false, false
+    void *native_app = strdup("com/king/core/gameactivity/NativeApplication");
+    void *config = strdup("android/content/res/Configuration");
+    void *surface = strdup("android/view/Surface");
+
+    // CandyCrushSagaActivity.onCreate: PlatformProxy.createNativeInstance(this)
+    typedef int64_t (*create_instance_fn)(void *, void *, void *);
+    create_instance_fn create_instance = roblox ? NULL : (create_instance_fn)exported("Java_com_king_candycrushsaga_PlatformProxy_createNativeInstance");
+    int64_t proxy = 0;
+    if (create_instance) {
+        proxy = create_instance(env, strdup("com/king/candycrushsaga/PlatformProxy"), activity);
+        droid_log("gameactivity: PlatformProxy.createNativeInstance -> %#llx", (unsigned long long)proxy);
+    }
+    // EngineActivity.onCreateImpl: new NativeApplication().create(proxy, options, version, assets)
+    typedef void (*app_create_fn)(void *, void *, int64_t, void *, void *, void *);
+    app_create_fn app_create = roblox ? NULL : (app_create_fn)exported("Java_com_king_core_gameactivity_NativeApplication_create");
+    if (app_create) {
+        extern const char *droid_version_name; // app_main.c: the APK's versionName
+        app_create(env, native_app, proxy, options, jni->NewStringUTF(&jni, droid_version_name ? droid_version_name : "1.0"),
+                   assets);
+        droid_log("gameactivity: NativeApplication.create done");
+    }
+    // GameActivity.onCreate: initializeNativeCode(filesDir, obbDir, externalFilesDir, assets, state, config)
+    typedef int64_t (*init_fn)(void *, void *, void *, void *, void *, void *, void *, void *);
+    init_fn init = (init_fn)exported(GA "initializeNativeCode");
+    if (!init) return;
+    char files[400];
+    snprintf(files, sizeof(files), "%s/files", game_data_dir);
+    mkdir(files, 0777);
+    void *jfiles = jni->NewStringUTF(&jni, files), *jdir = jni->NewStringUTF(&jni, game_dir);
+    extern int arm_big_stack_next; // arm_cpu.cpp: the app thread it starts draws (shader compiles)
+    arm_big_stack_next = 1;
+    const int64_t handle = init(env, activity, jfiles, jdir, jfiles, assets, NULL, config);
+    arm_big_stack_next = 0;
+    droid_log("gameactivity: initializeNativeCode -> %#llx", (unsigned long long)handle);
+    if (!handle) return;
+    // the lifecycle, as GameActivity's onStart / onResume / surfaceCreated / surfaceChanged /
+    // onWindowFocusChanged pass it on
+    typedef void (*h_fn)(void *, void *, int64_t);
+    typedef void (*h_obj_fn)(void *, void *, int64_t, void *);
+    typedef void (*h_changed_fn)(void *, void *, int64_t, void *, int32_t, int32_t, int32_t);
+    typedef void (*h_bool_fn)(void *, void *, int64_t, int32_t);
+    h_fn on_start = (h_fn)registered("onStartNative"), on_resume = (h_fn)registered("onResumeNative");
+    h_obj_fn on_surface = (h_obj_fn)registered("onSurfaceCreatedNative");
+    h_changed_fn on_changed = (h_changed_fn)registered("onSurfaceChangedNative");
+    h_bool_fn on_focus = (h_bool_fn)registered("onWindowFocusChangedNative");
+    if (on_start) on_start(env, activity, handle);
+    if (on_resume) on_resume(env, activity, handle);
+    droid_window *w = activity_window();
+    if (on_surface) on_surface(env, activity, handle, surface);
+    if (on_changed) on_changed(env, activity, handle, surface, 1, w ? w->width : 1920, w ? w->height : 1080); // RGBA_8888
+    if (on_focus) on_focus(env, activity, handle, 1);
+    droid_log("gameactivity: started, resumed, surface %dx%d, focus: the game's thread runs it",
+              w ? w->width : 1920, w ? w->height : 1080);
+    if (roblox) rbx_boot(env, surface, exported);
+    ga_activity = activity;
+    ga_handle = handle;
+    touch_fn = guest_of(registered("onTouchEventNative"));
+    // the touches, 120 times a second; every 20 s for the first 2 minutes: what every thread is doing
+    for (int s = 1;; s++) {
+        sceKernelUsleep(1000000 / 120);
+        if (poll) poll(ga_input);
+        cursor_tick();
+        tap_tick(s % 30 == 0);
+        if (roblox) rbx_kb_poll();
+        if (roblox) rbx_session_poll();
+        if (roblox && s > 120 * 20 && s < 120 * 30 && s % 4 == 0 && droid_tool("RbxJiggle")) { // does input make it draw?
+            static int ph;
+            ph ^= 1;
+            rbx_mouse_move(700.0f + 3 * ph, 700.0f, ph ? 3.0f : -3.0f, 0);
+        }
+        if (roblox && s == 120 * 14 && droid_tool("RbxCookieTest")) rbx_cookie_test();
+        if (roblox && droid_tool("RbxPadTest") && s >= 120 * 20 && s <= 120 * 30 + 1) {
+            droid_input_event t;
+            memset(&t, 0, sizeof(t));
+            if (s == 120 * 20) { t.type = 1; t.keycode = 96; t.action = 0; ga_input(&t); }
+            if (s == 120 * 20 + 24) { t.type = 1; t.keycode = 96; t.action = 1; ga_input(&t); }
+            if (s == 120 * 22) { t.type = 2; t.axes[0] = 0.8f; t.axes[1] = -0.5f; t.axes[18] = 1.0f; ga_input(&t); }
+            if (s == 120 * 24) { t.type = 2; ga_input(&t); }
+            if (s == 120 * 26) { t.type = 1; t.keycode = 109; t.action = 0; ga_input(&t); }
+            if (s == 120 * 26 + 12) { t.type = 1; t.keycode = 109; t.action = 1; ga_input(&t); }
+            if (s == 120 * 28) { t.type = 1; t.keycode = 97; t.action = 0; ga_input(&t); }
+            if (s == 120 * 28 + 12) { t.type = 1; t.keycode = 97; t.action = 1; ga_input(&t); }
+        }
+        if (roblox && s > 120 * 16 && s < 120 * 26 && droid_tool("RbxCursorSweep")) {
+            extern float droid_cursor_x, droid_cursor_y;
+            droid_cursor_x = 300.0f + (float)((s * 5) % 1200);
+            droid_cursor_y = 800.0f;
+            cursor_used_ms = now_ms_i();
+        }
+        if (roblox && droid_tool("RbxAutoTap")) { // a tap on "Sign In" (960,518) at 36 s in
+            if (s == 120 * 36) touch(0, 1, 960, 518);
+            if (s == 120 * 36 + 18) touch(0, 0, 960, 518);
+            if (s == 120 * 44) touch(0, 1, 960, 430);
+            if (s == 120 * 44 + 18) touch(0, 0, 960, 430);
+            if (droid_tool("RbxAutoTapQuick")) {
+                if (s == 120 * 48) touch(0, 1, 960, 648);
+                if (s == 120 * 48 + 18) touch(0, 0, 960, 648);
+            }
+        }
+        if (roblox && s == 120 * 25 && droid_tool("RbxResend")) { // 25 s in (extern int droid_tool: game_settings.c)
+            if (on_changed) on_changed(env, activity, handle, surface, 1, w ? w->width : 1920, w ? w->height : 1080);
+            if (on_focus) on_focus(env, activity, handle, 1);
+            if (on_resume) on_resume(env, activity, handle);
+            droid_log("roblox: window events sent again (RbxResend)");
+        }
+        if (s % 2400 == 0 && s <= 14400) {
+            droid_log("gameactivity: %d s in: what every thread is doing:", s / 120);
+            arm_threads_report();
+        }
+    }
+}

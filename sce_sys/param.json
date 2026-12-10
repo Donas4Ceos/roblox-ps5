@@ -1,0 +1,42 @@
+{
+    "ageLevel": {
+        "default": 0
+    },
+    "applicationCategoryType": 0,
+    "applicationDrmType": "free",
+    "attribute": 0,
+    "attribute2": 0,
+    "attribute3": 524352,
+    "conceptId": "26384",
+    "contentBadgeType": 1,
+    "contentId": "UP9000-PPSA26384_00-ROBLOX000000000",
+    "contentVersion": "01.001.000",
+    "downloadDataSize": 0,
+    "gameIntent": {
+        "permittedIntents": [
+            {
+                "intentType": "launchActivity"
+            }
+        ]
+    },
+    "localizedParameters": {
+        "defaultLanguage": "en-US",
+        "en-US": {
+            "titleName": "Roblox"
+        }
+    },
+    "masterVersion": "01.00",
+    "pubtools": {
+        "creationDate": "2026-10-22 00:00:00",
+        "loudnessSnd0": "-28.00",
+        "toolVersion": "2.00"
+    },
+    "requiredSystemSoftwareVersion": "0x0000000000000000",
+    "sdkVersion": "0x0000000000000000",
+    "titleId": "PPSA26384",
+    "versionFileUri": "",
+    "npCommunicationId": "NPCOMM-ID_NPXS26384_00",
+    "npServiceLabel": "NPXS26384",
+    "npCommunicationServiceLabel": "NPXS26384",
+    "trophyParamPath": "sce_sys/trophy/trophy00.trp"
+}

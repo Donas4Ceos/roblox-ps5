@@ -1,0 +1,5 @@
+Pon tu XAPK (o APK) de Roblox para Android, arm64, en /data/hydroid/games/ - no aqui:
+esta carpeta se reemplaza cuando la app se actualiza.
+
+Put your Android Roblox XAPK (or APK), arm64, in /data/hydroid/games/ - not here:
+this folder is replaced when the app is updated.
