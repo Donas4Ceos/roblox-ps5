@@ -66,6 +66,14 @@ static int vfmt(char *b, size_t n, const char *f, ...) {
     va_end(ap);
     return r;
 }
+static int key_a, dtor_runs;
+static void key_dtor(void *v) { if (v == (void *)0x5a) dtor_runs++; }
+static void *key_thread(void *arg) {
+    (void)arg;
+    if (x_pthread_getspecific(key_a) != NULL) return (void *)1; // a new thread starts with none
+    x_pthread_setspecific(key_a, (void *)0x5a);
+    return x_pthread_getspecific(key_a) == (void *)0x5a ? NULL : (void *)2;
+}
 static int report_frames, report_mine;
 static void report_line(const char *l, int n) {
     (void)n;
@@ -137,6 +145,17 @@ int main(void) {
         report_frames = report_mine = 0;
         x86_crash_report(0x10, fake, (uint64_t)(uintptr_t)fake, report_line);
         CHECK(report_frames == 2 && report_mine == 2, "crash report: 2 frames, this thread's 2 imports");
+    }
+    {   // our own thread keys: per thread, destructors at the end of a thread made through x_pthread_create
+        CHECK(x_pthread_key_create(&key_a, key_dtor) == 0, "pthread_key_create");
+        x_pthread_setspecific(key_a, (void *)0x77);
+        pthread_t th;
+        void *ret = (void *)9;
+        CHECK(x_pthread_create(&th, NULL, key_thread, NULL) == 0 && pthread_join(th, &ret) == 0 && ret == NULL,
+              "a key's value is per thread");
+        CHECK(dtor_runs == 1, "the key's destructor ran when the thread ended");
+        CHECK(x_pthread_getspecific(key_a) == (void *)0x77, "this thread's value kept");
+        CHECK(x_pthread_key_delete(key_a) == 0, "pthread_key_delete");
     }
     so_import_is_data = 1;
     CHECK(x86_import_traced("add3") == (void *)add3, "data imports are not wrapped");

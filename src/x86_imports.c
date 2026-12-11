@@ -150,20 +150,83 @@ static void *x_signal(int sig, void *handler) {
     return NULL; // SIG_DFL
 }
 static so_module *x86_mod; // the x86-64 library being loaded / run (X86Probe)
+// Thread keys: our own, as the ARM side's (arm_imports.c GUEST_KEYS). The console's own
+// pthread_setspecific read 0x70 in every thread the library made (stage 6's fourth run: all 8 RBX
+// Workers, at their first setspecific); its values live in Hydroid's TLS here, destructors run when
+// the thread's start function returns or it calls pthread_exit.
+#define X86_KEYS 256
+static void (*xk_dtor[X86_KEYS])(void *);
+static unsigned char xk_used[X86_KEYS];
+static pthread_mutex_t xk_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread void *xk_val[X86_KEYS];
+static int x_pthread_key_create(int *k, void (*dtor)(void *)) {
+    pthread_mutex_lock(&xk_lock);
+    for (int i = 0; i < X86_KEYS; i++)
+        if (!xk_used[i]) {
+            xk_used[i] = 1;
+            xk_dtor[i] = dtor;
+            pthread_mutex_unlock(&xk_lock);
+            *k = i;
+            return 0;
+        }
+    pthread_mutex_unlock(&xk_lock);
+    droid_log("x86: pthread_key_create: all %d keys in use", X86_KEYS);
+    return 11; // EAGAIN (Linux)
+}
+static int x_pthread_key_delete(int k) {
+    if (k < 0 || k >= X86_KEYS) return 22; // EINVAL
+    pthread_mutex_lock(&xk_lock);
+    xk_used[k] = 0;
+    xk_dtor[k] = NULL;
+    pthread_mutex_unlock(&xk_lock);
+    return 0;
+}
+static void *x_pthread_getspecific(int k) { return k >= 0 && k < X86_KEYS ? xk_val[k] : NULL; }
+static int x_pthread_setspecific(int k, const void *v) {
+    if (k < 0 || k >= X86_KEYS) return 22;
+    xk_val[k] = (void *)v;
+    return 0;
+}
+static void xk_thread_end(void) { // POSIX: values set again by a destructor get up to 4 rounds
+    for (int round = 0; round < 4; round++) {
+        int any = 0;
+        for (int i = 0; i < X86_KEYS; i++) {
+            void *v = xk_val[i];
+            void (*d)(void *) = xk_dtor[i];
+            if (!v || !d || !xk_used[i]) continue;
+            xk_val[i] = NULL;
+            d(v);
+            any = 1;
+        }
+        if (!any) break;
+    }
+}
+typedef struct { void *(*start)(void *); void *arg; } x_thread_start;
+static void *x_thread_entry(void *p) {
+    x_thread_start s = *(x_thread_start *)p;
+    free(p);
+    void *r = s.start(s.arg);
+    xk_thread_end();
+    return r;
+}
+static so_module *x86_mod; // the x86-64 library being loaded / run (X86Probe)
 static int x_pthread_create(pthread_t *t, const void *attr, void *(*start)(void *), void *arg) {
     // (linux_abi.c's pthread_attr_* keep the host's attribute at the start of the game's own)
-    const int r = pthread_create(t, (const pthread_attr_t *)attr, start, arg);
+    x_thread_start *s = malloc(sizeof *s);
+    if (!s) return 11;
+    s->start = start, s->arg = arg;
+    const int r = pthread_create(t, (const pthread_attr_t *)attr, x_thread_entry, s);
+    if (r) free(s);
     static int told;
     if (told++ < 64)
         droid_log("x86: thread %d: start libroblox+%#llx, arg %p, attr %p -> %d", told,
                   (unsigned long long)((uint64_t)(uintptr_t)start - (x86_mod ? x86_mod->bias : 0)), arg, attr, r);
     return r;
 }
-static void x_pthread_exit(void *v) { pthread_exit(v); }
-static int x_pthread_key_create(pthread_key_t *k, void (*dtor)(void *)) { return pthread_key_create(k, dtor); }
-static int x_pthread_key_delete(pthread_key_t k) { return pthread_key_delete(k); }
-static void *x_pthread_getspecific(pthread_key_t k) { return pthread_getspecific(k); }
-static int x_pthread_setspecific(pthread_key_t k, const void *v) { return pthread_setspecific(k, v); }
+static void x_pthread_exit(void *v) {
+    xk_thread_end();
+    pthread_exit(v);
+}
 static pthread_t x_pthread_self(void) { return pthread_self(); }
 static void x_qsort(void *b, size_t n, size_t s, int (*c)(const void *, const void *)) { qsort(b, n, s, c); }
 static void *x_bsearch(const void *k, const void *b, size_t n, size_t s, int (*c)(const void *, const void *)) {

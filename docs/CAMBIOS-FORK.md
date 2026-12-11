@@ -222,6 +222,12 @@ llamada y el CRASH lista las del hilo que falló (`CRASH x86 mine`), la cadena d
 (`CRASH x86 frame N: libroblox+...`), y el log dice dónde empieza cada hilo que crea la librería
 (`x86: thread N: start libroblox+...`).
 
+Cuarta prueba (ebdf481): llegó a la red real (getaddrinfo y connect a los servidores de Roblox).
+El diagnóstico por hilo mostró la causa de los 8 cierres: cada hilo nuevo de la librería se caía en
+su primer `pthread_setspecific`, que iba directo al de la consola. Ahora las claves de hilo de la
+librería x86 son propias, como en la ruta ARM: 256 claves, valores en TLS de Hydroid, y los
+destructores corren al terminar el hilo (`x_thread_entry`) o en `pthread_exit`.
+
 Argumentos opcionales: `X86Native notrace` quita el anillo de imports (más rápido, pero un CRASH ya
 no dice qué import se llamó al final); `X86Native /otra/ruta/libroblox.so` usa otro archivo.
 
