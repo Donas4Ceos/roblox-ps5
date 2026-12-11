@@ -370,3 +370,9 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 - El informe de futex muestra 26 hilos dormidos, ninguno con la palabra cambiada: no hay wakes perdidos. Hay unas 1500 esperas por segundo, y el hilo que presenta nunca duerme más de 1 s. Da vueltas esperando una condición que no se cumple.
 - Siguiente diagnóstico: cuentas por hilo y por palabra en cada ventana de 5 s (esperas, esperas que vuelven al instante por EAGAIN, wakes; las 16 más activas). El log también nombra el hilo que presenta, para ver en qué palabra gira y quién la toca.
 - Compilación: `build-title.sh` prefiere `clang-18`. Un clang más nuevo en el PATH de WSL rompía arm_imports.c (`__va_list_tag`).
+
+### Prueba 19 (943fec0): ¡dentro del juego a ~60 fps! Expulsión por "archivos dañados"
+
+- Roblox x86 entra a jugar: primer frame a los 5,5 s, entra a una place a los 30 s, conexión UDP correcta, teleport a los 75 s. Dentro del juego dibuja 285–300 frames cada 5 s (casi 60 fps). Hasta ~163 s no hubo `thread_resource_error`.
+- A los 137 s el servidor lo expulsó: "Roblox has detected missing or corrupted files". Justo antes, la librería abre `/proc/self/maps` y llama a `fstatfs` sobre ese fd con su propia instrucción `syscall` (x86-64 número 138). El mapa de números x86→arm64 no tenía 137/138, así que devolvía ENOSYS.
+- Arreglo: `statfs` (137) y `fstatfs` (138) pasan a los mismos `l_statfs`/`l_fstatfs` que ya usa el lado ARM (el FIX-304). La estructura `struct statfs` tiene el mismo formato en x86-64 y arm64.

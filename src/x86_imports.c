@@ -127,6 +127,7 @@ static const struct { short x86, arm; } sys_map[] = {
     { 104, 176 }, { 107, 175 }, { 108, 177 }, { 110, 173 }, { 157, 167 }, { 186, 178 }, { 200, 130 }, { 202, 98 },
     { 203, 122 }, { 204, 123 }, { 217, 61 },  { 228, 113 }, { 229, 114 }, { 230, 115 }, { 234, 131 }, { 257, 56 },
     { 262, 79 },  { 267, 78 },  { 283, 85 },  { 286, 86 },  { 287, 87 },  { 309, 168 }, { 318, 278 }, { 324, 283 }, { 60, 93 }, { 231, 94 }, { 62, 129 },
+    { 137, 43 },  { 138, 44 }, // statfs / fstatfs (struct statfs: the same layout on x86-64 and arm64)
 };
 static long x_syscall(long n, long a, long b, long c, long d, long e, long f) {
     if (n == 13 || n == 14) return 0; // rt_sigaction / rt_sigprocmask: see x_sigaction
