@@ -1552,6 +1552,11 @@ static void *x86_frame_watch(void *arg) {
         const uint32_t l = vk_last_cmd;
         droid_log("vulkan: no present for %.0f ms; last Vulkan command called: %s", gap * 1000,
                   l < (uint32_t)made_n ? made[l].name : "?");
+        { // the futex waits now (arm_imports.c): a changed word with its thread still asleep = a lost wake
+            void droid_futex_report(void);
+            static double fx_told;
+            if (now - fx_told >= 5.0) fx_told = now, droid_futex_report();
+        }
         static int dumped;
         if (!dumped++) { // where each x86 thread is, to trace.txt (STALL lines)
             void x86_dump_threads(pthread_t mark, void (*out)(const char *line, int n)); // x86_imports.c

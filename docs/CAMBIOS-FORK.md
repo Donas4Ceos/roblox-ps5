@@ -355,3 +355,11 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 - Ya no se cae: APP_READY del Home a los ~2 s, primer frame a los 5,2 s, más de 2,5 min abierto sin CRASH (1,6 GB, 45 hilos). El abort de FMOD no volvió.
 - Lo malo: 40 presents en 150 s. El vigilante de frames repite "no present for ~500 ms" con último comando `vkGetQueryPoolResults`; la GPU responde al probe.
 - Siguiente paso (diagnóstico con alivio): `vkGetQueryPoolResults` y `vkWaitForFences` pasan por funciones propias. Se registran las primeras 20 lecturas de queries (flags, resultado, ms). Si una espera con `VK_QUERY_RESULT_WAIT_BIT` tarda 100 ms o más, las siguientes se piden sin espera (`VK_NOT_READY`). En X86Native, Acquire, Present y WaitForFences avisan cuando tardan 30 ms o más.
+
+### Prueba 17 (6d2f968): Vulkan no es el freno; el render duerme en un futex. Cierre por hilos
+
+- `vkGetQueryPoolResults` nunca bloquea (20 llamadas, 0 ms) y no hay ninguna espera de Vulkan de 30 ms o más. 40 presents en los primeros ~17 s y luego ninguno.
+- En el volcado de los 30 s, el hilo que presenta y casi todos los workers esperan en `syscall(202 futex, FUTEX_WAIT_BITSET|PRIVATE)` (libroblox+0x2c38a21 / +0x2c389b5), el planificador de trabajos de Roblox. La GPU está ociosa: el render espera un trabajo o un aviso que no llega.
+- A los 147 s: `boost::thread_resource_error: Resource deadlock avoided`. Es `pthread_create` fallando con EAGAIN de la consola (35), que la librería lee como el 35 de Linux (EDEADLK). Con 8 MB de pila por hilo se agotaba hacia el hilo 65.
+- Arreglos: pila de 2 MB por hilo (o la pedida si es mayor), un segundo intento con 1 MB, y el error en número de Linux. `pthread_join` y `pthread_detach` también devuelven números de Linux. Cada fallo de creación se registra siempre.
+- Diagnóstico: un registro de las esperas de futex en X86Native. Cada 5 s sin frames, el log lista quién espera, cuánto tiempo y si la palabra cambió sin que llegara el wake (`futex: … CHANGED, no wake came`), más el total de esperas y wakes.

@@ -1794,7 +1794,56 @@ static void ts_add(struct timespec *t, const struct timespec *d) {
 
 static unsigned fx_bucket(const int *a) { return (unsigned)(((uintptr_t)a >> 2) % FX_BUCKETS); }
 
+// Who waits on what (X86Native, stage 22: the render thread and the workers asleep in futex waits,
+// no frame for minutes): each untimed wait's word, its value then, its thread. droid_futex_report
+// lists them; one whose word has changed while it still sleeps is a wake that never came.
+#define FX_SEEN 128
+static struct { const int *addr; int val; unsigned long thread; double since; } fx_seen[FX_SEEN];
+static pthread_mutex_t fx_seen_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long fx_wakes, fx_waits;
+static int fx_seen_put(const int *addr, int val) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    pthread_mutex_lock(&fx_seen_lock);
+    fx_waits++;
+    int k = -1;
+    for (int i = 0; i < FX_SEEN && k < 0; i++)
+        if (!fx_seen[i].addr) k = i;
+    if (k >= 0) {
+        fx_seen[k].addr = addr, fx_seen[k].val = val, fx_seen[k].thread = (unsigned long)(uintptr_t)pthread_self();
+        fx_seen[k].since = t.tv_sec + t.tv_nsec / 1e9;
+    }
+    pthread_mutex_unlock(&fx_seen_lock);
+    return k;
+}
+static void fx_seen_drop(int k) {
+    if (k < 0) return;
+    pthread_mutex_lock(&fx_seen_lock);
+    fx_seen[k].addr = NULL;
+    pthread_mutex_unlock(&fx_seen_lock);
+}
+void droid_futex_report(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    const double now = t.tv_sec + t.tv_nsec / 1e9;
+    pthread_mutex_lock(&fx_seen_lock);
+    int n = 0, lost = 0;
+    for (int i = 0; i < FX_SEEN; i++) {
+        if (!fx_seen[i].addr) continue;
+        n++;
+        const int word = __atomic_load_n(fx_seen[i].addr, __ATOMIC_SEQ_CST);
+        if (word != fx_seen[i].val) lost++;
+        if (word != fx_seen[i].val || now - fx_seen[i].since > 1.0)
+            droid_log("futex: thread %#lx waits on %p for %.1f s: word %d, was %d%s", fx_seen[i].thread,
+                      (void *)fx_seen[i].addr, now - fx_seen[i].since, word, fx_seen[i].val,
+                      word != fx_seen[i].val ? " - CHANGED, no wake came" : "");
+    }
+    droid_log("futex: %d waiting now (%d with a changed word); %lu waits, %lu wakes so far", n, lost, fx_waits, fx_wakes);
+    pthread_mutex_unlock(&fx_seen_lock);
+}
+
 static int fx_wake(unsigned b) {
+    __atomic_fetch_add(&fx_wakes, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&fx_lock[b]);
     int w = fx_waiters[b];
     if (w) pthread_cond_broadcast(&fx_cond[b]); // waiters re-check their word
@@ -1910,6 +1959,8 @@ static long arm_futex_real(int *uaddr, int op, int val, const struct timespec *t
         }
         fx_waiters[b]++;
         arm_sig_wait_futex((int)b);
+        extern int droid_x86_game;
+        const int seen = droid_x86_game ? fx_seen_put(uaddr, val) : -1;
         int rc;
         if (!ts && sig_first) { // (FUTEX_SIGNAL_FIRST_GAMES) in 100 ms slices: a GC's pause signal
             for (;;) {          // whose kick was missed is still seen within 100 ms
@@ -1947,6 +1998,7 @@ static long arm_futex_real(int *uaddr, int op, int val, const struct timespec *t
             rc = pthread_cond_timedwait(&fx_cond[b], &fx_lock[b], &abs);
         }
         fx_waiters[b]--;
+        fx_seen_drop(seen);
         arm_sig_wait_futex(-1);
         pthread_mutex_unlock(&fx_lock[b]);
         if (rc != ETIMEDOUT && arm_sig_waiting()) {

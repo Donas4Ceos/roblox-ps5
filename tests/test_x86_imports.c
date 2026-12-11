@@ -22,6 +22,7 @@ void *droid_resolve(const char *name) { (void)name; return NULL; }
 static int fake_wmemchr;
 void *wide32_resolve(const char *name) { return !strcmp(name, "wmemchr") ? (void *)&fake_wmemchr : NULL; }
 void droid_log_flush(void) {}
+int droid_linux_errno(int e) { return e == 35 ? 11 : e; }
 long arm_linux_syscall(long n, const uint64_t *a) { return n == 63 ? 2000 + (long)a[0] : -(long)n; }
 void *so_sym(so_module *m, const char *name) { (void)m, (void)name; return NULL; }
 static long add3(long a, long b, long c) { return a + b * 10 + c * 100; }

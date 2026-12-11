@@ -30,6 +30,7 @@ void droid_log(const char *fmt, ...);
 void *droid_resolve(const char *name);     // android_shim.c
 void *linux_abi_resolve(const char *name); // linux_abi.c
 long droid_arm64_syscall(long n, long a, long b, long c, long d, long e, long f); // arm_imports.c
+int droid_linux_errno(int e);                                                  // bionic_shim.c: the console's errno as Linux's
 
 // ---- struct stat: linux_abi.c's answer (arm64's layout) into x86-64's -------------------------
 // arm64 (generic): dev 0, ino 8, mode u32 16, nlink u32 20, uid 24, gid 28, rdev 32, size 48,
@@ -363,18 +364,33 @@ static int x_pthread_create(pthread_t *t, const void *attr, void *(*start)(void 
         pthread_attr_getstacksize((const pthread_attr_t *)attr, &want);
     }
     pthread_attr_setdetachstate(&a, detach);
-    const size_t stack = want > (8u << 20) ? (want + 0xFFFF) & ~(size_t)0xFFFF : 8u << 20;
+    // 2 MB at least (the asked size if more). 8 MB each ran out around the 65th thread (stage 22: the
+    // console's EAGAIN, 35, read by the library as Linux's 35, EDEADLK - boost::thread_resource_error
+    // "Resource deadlock avoided" and the end); refused, once more at 1 MB / the asked size.
+    size_t stack = want > (2u << 20) ? (want + 0xFFFF) & ~(size_t)0xFFFF : 2u << 20;
     pthread_attr_setstacksize(&a, stack);
-    const int r = pthread_create(t, &a, x_thread_entry, s);
+    int r = pthread_create(t, &a, x_thread_entry, s);
+    if (r) {
+        const size_t again = want > (1u << 20) ? (want + 0xFFFF) & ~(size_t)0xFFFF : 1u << 20;
+        if (again < stack) {
+            stack = again;
+            pthread_attr_setstacksize(&a, stack);
+            r = pthread_create(t, &a, x_thread_entry, s);
+        }
+    }
     pthread_attr_destroy(&a);
     if (r) free(s);
-    static int told;
-    if (told++ < 64)
-        droid_log("x86: thread %d: start libroblox+%#llx, arg %p, %s, stack %zu KB (asked %zu KB) -> %d", told,
+    static int told, made;
+    if (!r) made++;
+    if (told++ < 64 || r)
+        droid_log("x86: thread %d: start libroblox+%#llx, arg %p, %s, stack %zu KB (asked %zu KB) -> %d (%d made)", told,
                   (unsigned long long)((uint64_t)(uintptr_t)start - (x86_mod ? x86_mod->bias : 0)), arg,
-                  detach == PTHREAD_CREATE_DETACHED ? "detached" : "joinable", stack >> 10, want >> 10, r);
-    return r;
+                  detach == PTHREAD_CREATE_DETACHED ? "detached" : "joinable", stack >> 10, want >> 10, r, made);
+    return r ? droid_linux_errno(r) : 0; // (Linux's number: the console's 35 is EAGAIN, Linux's EDEADLK)
 }
+// the thread calls the console answers with its own error numbers: Linux's back
+static int x_pthread_join(pthread_t t, void **ret) { const int r = pthread_join(t, ret); return r ? droid_linux_errno(r) : 0; }
+static int x_pthread_detach(pthread_t t) { const int r = pthread_detach(t); return r ? droid_linux_errno(r) : 0; }
 static void x_pthread_exit(void *v) {
     xk_thread_end();
     pthread_exit(v);
@@ -653,7 +669,7 @@ static const struct { const char *name; void *fn; } x86_table[] = {
     X("epoll_ctl", x_epoll_ctl), X("epoll_wait", x_epoll_wait), X("epoll_pwait", x_epoll_pwait),
     X("syscall", x_syscall),
     X("sigaction", x_sigaction), X("signal", x_signal), X("bsd_signal", x_signal),
-    X("pthread_create", x_pthread_create), X("pthread_exit", x_pthread_exit),
+    X("pthread_create", x_pthread_create), X("pthread_join", x_pthread_join), X("pthread_detach", x_pthread_detach), X("pthread_exit", x_pthread_exit),
     X("pthread_key_create", x_pthread_key_create), X("pthread_key_delete", x_pthread_key_delete),
     X("pthread_getspecific", x_pthread_getspecific), X("pthread_setspecific", x_pthread_setspecific),
     X("pthread_self", x_pthread_self), X("abort", x_abort), X("exit", x_exit_named), X("_exit", x_exit_now),
