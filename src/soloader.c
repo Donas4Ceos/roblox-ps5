@@ -349,6 +349,14 @@ int so_load(const char *path, so_module *mod) {
                     continue;
                 }
                 found = so_import_resolver ? so_import_resolver(name) : NULL;
+                if (!found && (sym->st_info >> 4) == 2 /* STB_WEAK */) {
+                    // nobody defines it: 0, as the dynamic linker leaves it (Roblox x86-64 walks
+                    // __start_ls_rbx_dyninit1..__stop_ls_rbx_dyninit1 when they differ - two stubs did)
+                    static int told;
+                    if (told++ < 40) droid_log("weak import %s: not defined here, left 0", name);
+                    *where = 0;
+                    continue;
+                }
                 if (!found) {
                     if (so_missing_import) so_missing_import(name);
                     found = so_missing_stub ? so_missing_stub(name) : NULL; // (one that says its name when called)

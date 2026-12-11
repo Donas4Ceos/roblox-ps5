@@ -2020,6 +2020,8 @@ static unsigned long arm_getauxval(unsigned long type) {
 // game that hands it on had its request refused: Among Us's guest account
 // (EOS_Connect_CreateDeviceId with DeviceModel "": EOS_InvalidParameters, then "TempAccountError",
 // 2026-11-27). A name not here is still empty; the first ones asked are in the log.
+static int arm_system_property_get(const char *name, char *value);
+int droid_system_property_get(const char *name, char *value) { return arm_system_property_get(name, value); } // (x86_imports.c)
 static int arm_system_property_get(const char *name, char *value) {
     static const struct { const char *name, *value; } props[] = {
         // Xiaomi 24049RN28L - a real, well-known Android phone. EAC checks the device against known

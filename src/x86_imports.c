@@ -225,6 +225,53 @@ __asm__(".text\n"
         "  movq 48(%rdi), %rsp\n"
         "  jmpq *56(%rdi)\n");
 
+// getauxval: no auxiliary vector here; what libraries ask of it (the page size, no ARM-only
+// hardware bits, AT_RANDOM's 16 bytes). Without it Roblox read /proc/self/auxv (an ARM one).
+static unsigned long x_getauxval(unsigned long type) {
+    static uint8_t rnd[16];
+    static int rnd_set;
+    switch (type) {
+    case 6: return 4096;  // AT_PAGESZ
+    case 17: return 100;  // AT_CLKTCK
+    case 25:              // AT_RANDOM
+        if (!rnd_set) arc4random_buf(rnd, sizeof rnd), rnd_set = 1;
+        return (unsigned long)(uintptr_t)rnd;
+    case 16: case 26: return 0; // AT_HWCAP / AT_HWCAP2: (ARM bits) none
+    }
+    errno = ENOENT;
+    return 0;
+}
+int droid_system_property_get(const char *name, char *value); // arm_imports.c: the phone's properties
+static int x_system_property_get(const char *name, char *value) { return droid_system_property_get(name, value); }
+// __cxa_thread_atexit_impl (C++ thread_local destructors): kept per thread, run when it ends
+typedef struct x_tdtor { void (*fn)(void *); void *obj; struct x_tdtor *next; } x_tdtor;
+static pthread_key_t tdtor_key;
+static pthread_once_t tdtor_once = PTHREAD_ONCE_INIT;
+static void tdtor_run(void *head) {
+    for (x_tdtor *d = head, *n; d; d = n) {
+        n = d->next;
+        d->fn(d->obj);
+        free(d);
+    }
+}
+static void tdtor_init(void) { pthread_key_create(&tdtor_key, tdtor_run); }
+static int x_cxa_thread_atexit_impl(void (*fn)(void *), void *obj, void *dso) {
+    (void)dso;
+    pthread_once(&tdtor_once, tdtor_init);
+    x_tdtor *d = malloc(sizeof *d);
+    if (!d) return -1;
+    d->fn = fn, d->obj = obj, d->next = pthread_getspecific(tdtor_key);
+    pthread_setspecific(tdtor_key, d);
+    return 0;
+}
+// dladdr: the x86-64 library is not in the ARM modules' list - nothing found (0), as for an address
+// outside every library
+static int x_dladdr(const void *addr, void *info) {
+    (void)addr;
+    if (info) memset(info, 0, 32);
+    return 0;
+}
+
 #define X(n, f) { n, (void *)(f) }
 static const struct { const char *name; void *fn; } x86_table[] = {
     X("stat", x_stat), X("stat64", x_stat), X("lstat", x_lstat), X("lstat64", x_lstat),
@@ -242,6 +289,8 @@ static const struct { const char *name; void *fn; } x86_table[] = {
     X("sscanf", x_sscanf), X("snprintf", x_snprintf), X("sprintf", x_sprintf),
     X("setjmp", x86_setjmp), X("_setjmp", x86_setjmp), X("sigsetjmp", x86_setjmp),
     X("longjmp", x86_longjmp), X("_longjmp", x86_longjmp), X("siglongjmp", x86_longjmp),
+    X("getauxval", x_getauxval), X("__system_property_get", x_system_property_get),
+    X("__cxa_thread_atexit_impl", x_cxa_thread_atexit_impl), X("dladdr", x_dladdr),
 };
 
 void *x86_import(const char *name) {

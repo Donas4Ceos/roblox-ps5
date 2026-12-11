@@ -20,6 +20,7 @@ void droid_log(const char *fmt, ...) {
 }
 void *droid_resolve(const char *name) { (void)name; return NULL; }
 void *linux_abi_resolve(const char *name) { (void)name; return NULL; }
+int droid_system_property_get(const char *n, char *v) { (void)n; v[0] = 0; return 0; }
 long droid_arm64_syscall(long n, long a, long b, long c, long d, long e, long f) { (void)a, (void)b, (void)c, (void)d, (void)e, (void)f; return 1000 + n; }
 int droid_epoll_ctl(int epfd, int op, int fd, const void *ev) { (void)epfd, (void)op, (void)fd, (void)ev; return 0; }
 int droid_epoll_wait(int epfd, void *out, int max, int timeout_ms) { (void)epfd, (void)out, (void)max, (void)timeout_ms; return 0; }
