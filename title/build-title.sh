@@ -59,7 +59,7 @@ cc "${cflags[@]}" -c "$repo/src/app_main.c" -o "$work/obj/app_main.o"
 cc "${cflags[@]}" -c "$repo/src/soloader.c" -o "$work/obj/soloader.o"
 vk_include=$vk/.deps/native/radv-release/include
 for f in android_shim wide32 ipa_install vfile imangi_xls texspy phone_gl https game_backup firebase_rc mediandk video_tex video_player gameactivity_host write_behind guest_heap big_files thread_place libc_extra gtasa_host cocos_host mortar_host blast_host ps5_keyboard epoll_kqueue hoyo_login web_check qr bionic_shim native_activity display opensl arm_imports linux_abi apk godot_host \
-    arm_modules unity_host java_layer vulkan_bridge overlay_stats quick_menu ui_icons sensors dpad_grid keymap vk_ps5 overlay_art game_settings ui_gl ui_font ui_sound game_file net_shim libc_missing unity_patch apk_sign arm_trace apk_verify game_update; do
+    arm_modules unity_host java_layer vulkan_bridge overlay_stats quick_menu ui_icons sensors dpad_grid keymap vk_ps5 overlay_art game_settings ui_gl ui_font ui_sound game_file net_shim libc_missing unity_patch apk_sign arm_trace apk_verify game_update droid_locale; do
     cc "${cflags[@]}" -I"$zlib" -I"$vk_include" -I"$gl_sdk/include" -I"$repo/third_party/stb" -c "$repo/src/$f.c" -o "$work/obj/$f.o"
 done
 gl_inputs=()

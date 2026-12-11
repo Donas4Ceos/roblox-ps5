@@ -35,3 +35,6 @@ build test_apk_verify "$repo/tests/test_apk_verify.c" "$repo/src/apk_verify.c"
 cert=$(python3 -I "$repo/tests/update_fixtures.py" "$work/update")
 build test_game_update "$repo/tests/test_game_update.c" "$repo/src/game_update.c" "$repo/src/game_file.c" "$repo/src/apk_verify.c"
 "$work/test_game_update" "$work/update" "$cert"
+
+build test_droid_locale -DDROID_PC "$repo/tests/test_droid_locale.c" "$repo/src/droid_locale.c"
+"$work/test_droid_locale"

@@ -27,6 +27,7 @@
 #include <pthread.h>
 
 #include "FalsoJNI.h"
+#include "droid_locale.h"
 #include "game_settings.h"
 #include "quick_menu.h"
 #include "version.h"
@@ -1066,7 +1067,8 @@ static void ue_after_create(void) {
         jobject j_ver = java_new_string(apk_vname);
         jobject j_rel = java_new_string("11"), j_man = java_new_string("Google");
         jobject j_model = java_new_string("Pixel 5"), j_disp = java_new_string("RP1A");
-        jobject j_loc = java_new_string("en_US"), j_lang = java_new_string("en"), j_country = java_new_string("US");
+        jobject j_loc = java_new_string(droid_locale_id()), j_lang = java_new_string(droid_lang()),
+                j_country = java_new_string(droid_country());
         struct { const char *name; jfn fn; } table[] = {
             { "nativeSetObbFilePaths", NULL },
             { "nativeSetGlobalActivity", NULL },
@@ -2198,6 +2200,7 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN); // a closed connection: an error from send(), not the app's end
     check_imports();
     thread_place_init(); // thread_place.c: the main and render threads' own cores
+    droid_locale_init(); // droid_locale.c: the console's language for every Android answer (after check_imports)
     sceSystemServiceHideSplashScreen();
     int rc;
     if (!native_game) {

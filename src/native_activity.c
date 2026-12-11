@@ -4,6 +4,7 @@
 // feeds, and AConfiguration.
 
 #include "native_activity.h"
+#include "droid_locale.h"
 #include "arm_cpu.h"
 
 #include <fcntl.h>
@@ -574,8 +575,12 @@ static int32_t AConfiguration_getScreenSize(droid_config *c) { (void)c; return 4
 static int32_t AConfiguration_getSdkVersion(droid_config *c) { (void)c; return 30; }
 static int32_t AConfiguration_getUiModeType(droid_config *c) { (void)c; return 4; } // TV
 static int32_t AConfiguration_getTouchscreen(droid_config *c) { (void)c; return 1; } // none
-static void AConfiguration_getLanguage(droid_config *c, char *out) { (void)c; out[0] = 'e'; out[1] = 'n'; }
-static void AConfiguration_getCountry(droid_config *c, char *out) { (void)c; out[0] = 'U'; out[1] = 'S'; }
+static void AConfiguration_getLanguage(droid_config *c, char *out) { (void)c; out[0] = droid_lang()[0]; out[1] = droid_lang()[1]; }
+static void AConfiguration_getCountry(droid_config *c, char *out) { // (two letters: "419" has none - US)
+    (void)c;
+    const char *k = strlen(droid_country()) == 2 ? droid_country() : "US";
+    out[0] = k[0], out[1] = k[1];
+}
 
 // ---- the activity --------------------------------------------------------
 

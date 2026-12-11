@@ -15,6 +15,7 @@
 #include <time.h>
 
 #include "FalsoJNI.h"
+#include "droid_locale.h"
 #include "java_layer.h"
 
 #include "android_shim.h"
@@ -2070,6 +2071,8 @@ static int arm_system_property_get(const char *name, char *value) {
     const char *found = NULL;
     for (size_t i = 0; name && i < sizeof(props) / sizeof(props[0]) && !found; i++)
         if (!strcmp(props[i].name, name)) found = props[i].value;
+    // the language: the console's (droid_locale.c), not the table's English
+    if (name && (!strcmp(name, "ro.product.locale") || !strcmp(name, "persist.sys.locale"))) found = droid_locale_tag();
     // Android's own switch for Swappy (Android's frame pacing library) on, for Unreal games: Swappy's
     // pacing on our vsync made Fortnite wait in it each frame - 4 fps; without it 25-30 fps, the game
     // thread at work instead of waiting (2026-11-29). The game swaps by itself, as with Swappy off on a
