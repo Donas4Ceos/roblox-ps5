@@ -20,7 +20,25 @@ void droid_log(const char *fmt, ...) {
 }
 void *droid_resolve(const char *name) { (void)name; return NULL; }
 void *so_sym(so_module *m, const char *name) { (void)m, (void)name; return NULL; }
-void *linux_abi_resolve(const char *name) { (void)name; return NULL; }
+static long add3(long a, long b, long c) { return a + b * 10 + c * 100; }
+static int sum_va(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    int t = 0;
+    for (int i = 0; i < n; i++) t += va_arg(ap, int);
+    va_end(ap);
+    return t;
+}
+void *linux_abi_resolve(const char *name) {
+    if (!strcmp(name, "add3")) return (void *)add3;
+    if (!strcmp(name, "sum_va")) return (void *)sum_va;
+    return NULL;
+}
+void *droid_jit_alloc(size_t size) {
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+int so_import_is_data;
 int droid_system_property_get(const char *n, char *v) { (void)n; v[0] = 0; return 0; }
 long droid_arm64_syscall(long n, long a, long b, long c, long d, long e, long f) { (void)a, (void)b, (void)c, (void)d, (void)e, (void)f; return 1000 + n; }
 int droid_epoll_ctl(int epfd, int op, int fd, const void *ev) { (void)epfd, (void)op, (void)fd, (void)ev; return 0; }
@@ -74,6 +92,16 @@ int main(void) {
     memcpy(&xn, x + 16, 8), memcpy(&xm, x + 24, 4), memcpy(&xs, x + 48, 8), memcpy(&xb, x + 56, 8), memcpy(&xr, x + 40, 8);
     CHECK(xn == 3 && xm == 0100644 && xs == 12345 && xb == 4096 && xr == 7 && x[88] == 0x55, "struct stat fields in x86-64's places");
     CHECK(x_syscall(186, 0, 0, 0, 0, 0, 0) == 1000 + 178, "syscall(186) is arm64's 178");
+
+    // imports through the tracing stub: arguments (and a vararg call's %al) kept, the call noted
+    long (*f_add)(long, long, long) = (long (*)(long, long, long))x86_import_traced("add3");
+    int (*f_sum)(int, ...) = (int (*)(int, ...))x86_import_traced("sum_va");
+    CHECK(f_add != (void *)add3 && f_add(1, 2, 3) == 321, "a traced import keeps its arguments");
+    CHECK(f_sum(3, 4, 5, 6) == 15, "a traced vararg import works");
+    CHECK(ring_pos == 2 && !strcmp(traced_name[ring[0]], "add3") && !strcmp(traced_name[ring[1]], "sum_va"), "the ring notes the calls");
+    so_import_is_data = 1;
+    CHECK(x86_import_traced("add3") == (void *)add3, "data imports are not wrapped");
+    so_import_is_data = 0;
     if (fails) return 1;
     printf("test_x86_imports: all checks passed\n");
     return 0;

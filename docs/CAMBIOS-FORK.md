@@ -166,6 +166,12 @@ Etapa 1 (`src/x86_imports.c`, usado solo por X86Probe):
 - `tests/test_x86_imports.c` prueba setjmp/longjmp, el parche de las llamadas al kernel y la
   conversión de struct stat en la PC.
 
+Diagnóstico de cierres (etapa 4): cada función que importa la librería x86 pasa por un stub que
+anota la llamada en un anillo de 32. Si hay un CRASH, `trace.txt` (junto a `android.log`) lleva
+líneas `CRASH x86 import call N: nombre` (las últimas llamadas, de cualquier hilo),
+`CRASH x86 rip ... = función+offset` (la función importada más cercana por debajo) y
+`CRASH x86 sp[i] libroblox+offset` (los retornos de la librería en la pila).
+
 Lo que falta después, si la prueba pasa: que el resto de Hydroid (Java simulado, control, pantalla,
 audio, hilos) llame a la librería nativa en vez de a la ARM, y parchear sus llamadas al kernel.
 

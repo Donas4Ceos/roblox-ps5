@@ -1984,6 +1984,10 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
                 droid_trace_write(l, k);
             }
         }
+        { // an x86-64 library run natively (X86Probe): its last imports, where rip is, its frames
+            void x86_crash_report(uint64_t rip, const uint64_t *sp, void (*out)(const char *line, int n));
+            x86_crash_report(rip, (const uint64_t *)UC_RSP(uc), droid_trace_write);
+        }
         // return addresses on the stack: values inside our own code (eboot+...), the JIT's, or the
         // console's libraries (0x8000...); the callers of abort()
         const uint64_t *sp = (const uint64_t *)UC_RSP(uc);

@@ -35,6 +35,7 @@ int sceKernelMprotect(const void *addr, size_t len, int prot);
 void *(*so_import_resolver)(const char *name);
 void (*so_missing_import)(const char *name);
 void *(*so_missing_stub)(const char *name);
+int so_import_is_data;
 void (*so_x86_fixup)(uint8_t *base, uint64_t lo, const void *phdr, int phnum, uint8_t *slack, size_t slack_len);
 void *(*so_arm_import_resolver)(const char *name, int is_data);
 int so_arm_import_missed; // set by the resolver: it had nothing real for the last name (arm_imports.c)
@@ -348,7 +349,9 @@ int so_load(const char *path, so_module *mod) {
                     *where = value + (type == R_X86_64_64 ? (uint64_t)r->r_addend : 0);
                     continue;
                 }
+                so_import_is_data = ELF64_ST_TYPE(sym->st_info) == STT_OBJECT || ELF64_ST_TYPE(sym->st_info) == STT_TLS;
                 found = so_import_resolver ? so_import_resolver(name) : NULL;
+                so_import_is_data = 0;
                 if (!found && (sym->st_info >> 4) == 2 /* STB_WEAK */) {
                     // nobody defines it: 0, as the dynamic linker leaves it (Roblox x86-64 walks
                     // __start_ls_rbx_dyninit1..__stop_ls_rbx_dyninit1 when they differ - two stubs did)

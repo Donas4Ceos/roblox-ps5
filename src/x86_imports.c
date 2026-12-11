@@ -395,12 +395,86 @@ static void x86_fixup(uint8_t *base, uint64_t lo, const void *phdrs, int phnum, 
     droid_log("x86: %d of its own system calls (gettid / getpid) turned into calls, %d others left", fixed, left);
 }
 
+// ---- crash diagnosis: every function import through a stub that notes it in a ring -------------
+// stub: mov r11, &pos; mov r10d, 1; lock xadd [r11], r10d; and r10d, 31; mov r11, ring;
+//       mov dword [r11 + r10*4], idx; mov r11, target; jmp r11   (r10 / r11: free at a call)
+#define X86_RING 32
+#define X86_TRACED 2048
+static volatile uint32_t ring_pos, ring[X86_RING];
+static const char *traced_name[X86_TRACED];
+static uint64_t traced_fn[X86_TRACED];
+static int traced_n;
+void *droid_jit_alloc(size_t size); // arm_cpu.cpp
+static void *trace_stub(const char *name, void *target) {
+    static uint8_t *page;
+    static size_t used;
+    if (traced_n >= X86_TRACED) return target;
+    if (!page || used + 64 > 0x10000) {
+        page = droid_jit_alloc(0x10000);
+        used = 0;
+        if (!page) return target;
+    }
+    const uint32_t idx = (uint32_t)traced_n;
+    traced_name[idx] = name;
+    traced_fn[idx] = (uint64_t)(uintptr_t)target;
+    traced_n++;
+    uint8_t *p = page + used, *q = p;
+    used += 64;
+    const uint64_t pos = (uint64_t)(uintptr_t)&ring_pos, rg = (uint64_t)(uintptr_t)ring, t = (uint64_t)(uintptr_t)target;
+    *q++ = 0x49, *q++ = 0xBB, memcpy(q, &pos, 8), q += 8;                 // mov r11, &ring_pos
+    *q++ = 0x41, *q++ = 0xBA, *q++ = 1, *q++ = 0, *q++ = 0, *q++ = 0;     // mov r10d, 1
+    *q++ = 0xF0, *q++ = 0x45, *q++ = 0x0F, *q++ = 0xC1, *q++ = 0x13;      // lock xadd [r11], r10d
+    *q++ = 0x41, *q++ = 0x83, *q++ = 0xE2, *q++ = X86_RING - 1;           // and r10d, 31
+    *q++ = 0x49, *q++ = 0xBB, memcpy(q, &rg, 8), q += 8;                  // mov r11, ring
+    *q++ = 0x43, *q++ = 0xC7, *q++ = 0x04, *q++ = 0x93, memcpy(q, &idx, 4), q += 4; // mov [r11+r10*4], idx
+    *q++ = 0x49, *q++ = 0xBB, memcpy(q, &t, 8), q += 8;                   // mov r11, target
+    *q++ = 0x41, *q++ = 0xFF, *q++ = 0xE3;                                // jmp r11
+    return p;
+}
+static void *x86_import_traced(const char *name) {
+    void *p = x86_import(name);
+    if (!p || so_import_is_data) return p;
+    const char *kept = strdup(name);
+    return kept ? trace_stub(kept, p) : p;
+}
+// From the crash handler (app_main.c), with a bare writer: the last imports called (any thread,
+// oldest first), the import the faulting address is nearest above, the x86-64 library's return
+// addresses on the stack (library+offset)
+void x86_crash_report(uint64_t rip, const uint64_t *sp, void (*out)(const char *line, int n)) {
+    if (!traced_n) return;
+    char l[200];
+    int k;
+    const uint32_t end = ring_pos;
+    for (uint32_t i = end > X86_RING ? end - X86_RING : 0; i < end; i++) {
+        const uint32_t idx = ring[i % X86_RING];
+        k = snprintf(l, sizeof l, "CRASH x86 import call %u: %s\n", i, idx < (uint32_t)traced_n ? traced_name[idx] : "?");
+        out(l, k);
+    }
+    int best = -1;
+    for (int i = 0; i < traced_n; i++)
+        if (traced_fn[i] <= rip && (best < 0 || traced_fn[i] > traced_fn[best])) best = i;
+    if (best >= 0) {
+        k = snprintf(l, sizeof l, "CRASH x86 rip %#llx = %s+%#llx (nearest import below)\n", (unsigned long long)rip,
+                     traced_name[best], (unsigned long long)(rip - traced_fn[best]));
+        out(l, k);
+    }
+    if (x86_mod && x86_mod->base) {
+        const uint64_t lo = (uint64_t)(uintptr_t)x86_mod->base, hi = lo + x86_mod->size;
+        for (int i = 0, shown = 0; i < 1024 && shown < 24; i++)
+            if (sp[i] >= lo && sp[i] < hi) {
+                k = snprintf(l, sizeof l, "CRASH x86 sp[%d] libroblox+%#llx\n", i, (unsigned long long)(sp[i] - x86_mod->bias));
+                out(l, k);
+                shown++;
+            }
+    }
+}
+
 // X86Probe's loading: this resolver and the fixup in, then the loader's own back
 void x86_imports_use(int on) {
     static void *(*was)(const char *);
     if (on) {
         was = so_import_resolver;
-        so_import_resolver = x86_import;
+        so_import_resolver = x86_import_traced;
         so_x86_fixup = x86_fixup;
     } else {
         so_import_resolver = was;
