@@ -1139,6 +1139,36 @@ static void *pc_fill(void *arg) {
     return NULL;
 }
 
+// Pure in-memory copy of the small, frequently-polled /proc files (Roblox opens /proc/self/status
+// and /proc/self/stat ~1,680 times every 10 s). Returning 1 skips creating/opening a disk file and
+// avoids PS5 libc's fdopen() global stdio lock. 0: fall back to droid_proc_open().
+int droid_proc_mem(const char *path, char *out, size_t cap, size_t *len) {
+    if (!path || !out || cap < 2 || !len || strncmp(path, "/proc/", 6) != 0 || getenv("DROID_PC_PROC")) return 0;
+    const char *f = path + 6;
+    if (strncmp(f, "self/", 5) == 0) f += 5;
+    else if (strcmp(path, "/proc/meminfo") != 0) {
+        char *end;
+        long pid = strtol(f, &end, 10);
+        if (end != f && *end == '/' && pid == getpid()) f = end + 1;
+        else return 0;
+    }
+    size_t (*make)(char *, size_t) = NULL;
+    if (strcmp(path, "/proc/meminfo") == 0) make = proc_meminfo, f = "meminfo";
+    else if (strcmp(f, "status") == 0) make = proc_status;
+    else if (strcmp(f, "stat") == 0) make = proc_stat_line;
+    else if (strcmp(f, "statm") == 0) make = proc_statm;
+    else return 0;
+    size_t n = 0;
+    if (!proc_cache_copy(f, out, cap - 1, &n)) {
+        n = make(out, cap - 1);
+        if (n >= cap) n = cap - 1;
+        proc_cache_put(f, out, n);
+    }
+    out[n] = 0;
+    *len = n;
+    return 1;
+}
+
 int droid_proc_open(const char *path) {
     int is_sys = strncmp(path, "/sys/", 5) == 0;
     if (strncmp(path, "/proc/", 6) != 0 && !is_sys) {

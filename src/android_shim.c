@@ -429,8 +429,9 @@ int32_t AAudioStream_requestStart(aaudio_stream *s) {
     return AAUDIO_OK;
 }
 int32_t AAudioStream_requestStop(aaudio_stream *s) {
-    droid_log("AAudio: port %#x stopped by the game", s->port);
+    if (!s) return AAUDIO_OK;
     if (s->state == AAUDIO_STREAM_STATE_STARTED) {
+        droid_log("AAudio: port %#x stopped by the game", s->port);
         s->state = AAUDIO_STREAM_STATE_STOPPED;
         if (s->has_thread) pthread_join(s->thread, NULL);
         s->has_thread = 0;
@@ -482,7 +483,12 @@ int32_t AAudioStream_write(aaudio_stream *s, const void *buffer, int32_t frames,
 }
 int32_t AAudioStream_requestPause(aaudio_stream *s) { return AAudioStream_requestStop(s); }
 int32_t AAudioStream_close(aaudio_stream *s) {
+    if (!s) return AAUDIO_OK;
     AAudioStream_requestStop(s);
+    if (s->port >= 0) {
+        sceAudioOutClose(s->port);
+        s->port = -1;
+    }
     free(s);
     return AAUDIO_OK;
 }
@@ -535,9 +541,12 @@ static int log_min_prio(void) {
 void rbx_signin_hint(int challenge); // gameactivity_host.c
 void rbx_gp_rejoin(void);            // gameactivity_host.c: a teleport / new server, announce the pad again
 void rbx_gp_home_return(void);       // gameactivity_host.c: leaving a game back to LuaApp (suppress Client:Disconnect resync)
+void rbx_haptics_on_game(void);      // gameactivity_host.c: push DualSense haptics state once a game DataModel loads
 int __android_log_write(int prio, const char *tag, const char *text) {
     if (text && (strstr(text, "returnToLuaApp: (stage:UGCGame)") || strstr(text, "leaveUGCGameInternal") || strstr(text, "onLuaAppDidReturn")))
         rbx_gp_home_return();
+    if (text && strstr(text, "onGameLoaded: placeId:") && !strstr(text, "placeId:0."))
+        rbx_haptics_on_game();
     if (text && (strstr(text, "doTeleport") || strstr(text, "Teleported") || strstr(text, "Client:Disconnect"))) rbx_gp_rejoin();
     if (tag && text && tag[0] == 'R' && !strcmp(tag, "Roblox") && strstr(text, "type(APP_READY")) { // (Roblox's own log line)
         if (strstr(text, "data(ChallengeHybridWebView)")) rbx_signin_hint(1);

@@ -142,6 +142,88 @@ static int mc_owns(const void *f) {
     return mc_block && (const char *)f >= (const char *)mc_block &&
            (const char *)f < (const char *)(mc_block + MC_MAX);
 }
+
+// Pure in-memory FILE* for hot /proc reads (/proc/self/status, stat, statm, /proc/meminfo):
+// zero open(), zero fdopen(), zero close(), zero PS5 libc stdio lock contention.
+int droid_proc_mem(const char *path, char *out, size_t cap, size_t *len); // linux_abi.c
+int droid_proc_open(const char *path);                                    // linux_abi.c
+#define PROCFILE_MAX 64
+typedef struct {
+    int used;
+    char path[64];
+    char buf[4096];
+    size_t len, pos;
+    int eof, err, ungot;
+    int fd1; // real fd + 1 only if fileno() is ever called
+} procfile;
+static procfile pf_pool[PROCFILE_MAX];
+static pthread_mutex_t pf_lock = PTHREAD_MUTEX_INITIALIZER;
+static int pf_owns(const void *f) {
+    return (const char *)f >= (const char *)pf_pool &&
+           (const char *)f < (const char *)(pf_pool + PROCFILE_MAX);
+}
+static FILE *pf_open(const char *path, const char *mode) {
+    if (!path || !mode || mode[0] != 'r' || strchr(mode, '+')) return NULL;
+    if (strncmp(path, "/proc/", 6) != 0) return NULL;
+    pthread_mutex_lock(&pf_lock);
+    procfile *p = NULL;
+    for (int i = 0; i < PROCFILE_MAX; i++)
+        if (!pf_pool[i].used) { p = &pf_pool[i]; p->used = 1; break; }
+    pthread_mutex_unlock(&pf_lock);
+    if (!p) return NULL;
+    size_t n = 0;
+    if (!droid_proc_mem(path, p->buf, sizeof(p->buf), &n)) {
+        pthread_mutex_lock(&pf_lock);
+        p->used = 0;
+        pthread_mutex_unlock(&pf_lock);
+        return NULL;
+    }
+    snprintf(p->path, sizeof(p->path), "%s", path);
+    p->len = n;
+    p->pos = 0;
+    p->eof = p->err = 0;
+    p->ungot = -1;
+    p->fd1 = 0;
+    return (FILE *)p;
+}
+static int pf_getc_one(procfile *p) {
+    if (p->ungot >= 0) {
+        int c = p->ungot;
+        p->ungot = -1;
+        return c;
+    }
+    if (p->pos >= p->len) {
+        p->eof = 1;
+        return EOF;
+    }
+    return (unsigned char)p->buf[p->pos++];
+}
+static size_t pf_read_bytes(procfile *p, void *dst, size_t want) {
+    size_t got = 0;
+    unsigned char *out = (unsigned char *)dst;
+    if (want && p->ungot >= 0) {
+        out[got++] = (unsigned char)p->ungot;
+        p->ungot = -1;
+    }
+    if (got < want && p->pos < p->len) {
+        size_t take = p->len - p->pos < want - got ? p->len - p->pos : want - got;
+        memcpy(out + got, p->buf + p->pos, take);
+        p->pos += take;
+        got += take;
+    }
+    if (got < want) p->eof = 1;
+    return got;
+}
+static int pf_close(procfile *p) {
+    if (p->fd1) {
+        close(p->fd1 - 1);
+        p->fd1 = 0;
+    }
+    pthread_mutex_lock(&pf_lock);
+    p->used = 0;
+    pthread_mutex_unlock(&pf_lock);
+    return 0;
+}
 static memfile *mc_of(const void *f) {
     return mc_owns(f) ? &mc_block[((memfile *)f) - mc_block] : NULL;
 }
@@ -328,15 +410,21 @@ static void *mc_writer(void *arg) {
         }
         if (len) memcpy(data, m->buf, len);
         pthread_mutex_unlock(&mc_lock);
-        FILE *f = fopen(name, "wb");
-        if (!f && errno == ENOENT) {
+        int wfd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (wfd < 0 && errno == ENOENT) {
             mkdirs_for(name);
-            f = fopen(name, "wb");
+            wfd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0666);
         }
         int ok = 0;
-        if (f) {
-            ok = fwrite(data, 1, len, f) == len;
-            ok = fclose(f) == 0 && ok;
+        if (wfd >= 0) {
+            size_t off = 0;
+            while (off < len) {
+                ssize_t w = write(wfd, data + off, len - off);
+                if (w <= 0) break;
+                off += (size_t)w;
+            }
+            ok = (off == len);
+            ok = (close(wfd) == 0) && ok;
         }
         free(data);
         pthread_mutex_lock(&mc_lock);
@@ -687,6 +775,16 @@ static int64_t vf_tell(vfile_ro *v) {
 }
 
 static int b_fseek(FILE *f, long off, int whence) {
+    if (pf_owns(f)) {
+        procfile *p = (procfile *)f;
+        const long at = whence == SEEK_SET ? off : whence == SEEK_CUR ? (long)p->pos + off
+                        : whence == SEEK_END ? (long)p->len + off : -1;
+        if (at < 0) { errno = EINVAL; return -1; }
+        p->pos = (size_t)at;
+        p->eof = 0;
+        p->ungot = -1;
+        return 0;
+    }
     if (mc_owns(f)) {
         memfile *m = mc_of(f);
         const long at = whence == SEEK_SET ? off : whence == SEEK_CUR ? (long)m->pos + off
@@ -704,10 +802,18 @@ static int b_fseek(FILE *f, long off, int whence) {
 }
 static int b_fseeko(FILE *f, off_t off, int whence) { return b_fseek(f, (long)off, whence); }
 static long b_ftell(FILE *f) {
-    return mc_owns(f) ? (long)mc_of(f)->pos : vf_owns(f) ? (long)vf_tell((vfile_ro *)f) : ftell(f);
+    return pf_owns(f) ? (long)((procfile *)f)->pos : mc_owns(f) ? (long)mc_of(f)->pos
+           : vf_owns(f) ? (long)vf_tell((vfile_ro *)f) : ftell(f);
 }
 static off_t b_ftello(FILE *f) { return (off_t)b_ftell(f); }
 static void b_rewind(FILE *f) {
+    if (pf_owns(f)) {
+        procfile *p = (procfile *)f;
+        p->pos = 0;
+        p->eof = p->err = 0;
+        p->ungot = -1;
+        return;
+    }
     if (mc_owns(f)) {
         memfile *m = mc_of(f);
         m->pos = 0;
@@ -724,6 +830,7 @@ static void b_rewind(FILE *f) {
     v->err = 0;
 }
 static int b_feof(FILE *f) {
+    if (pf_owns(f)) return ((const procfile *)f)->eof;
     if (mc_owns(f)) {
         const memfile *m = mc_of(f);
         return m->pos >= m->len;
@@ -731,9 +838,11 @@ static int b_feof(FILE *f) {
     return vf_owns(f) ? ((vfile_ro *)f)->eof : feof(f);
 }
 static int b_ferror(FILE *f) {
-    return mc_owns(f) ? mc_of(f)->err : vf_owns(f) ? ((vfile_ro *)f)->err : ferror(f);
+    return pf_owns(f) ? ((const procfile *)f)->err : mc_owns(f) ? mc_of(f)->err
+           : vf_owns(f) ? ((vfile_ro *)f)->err : ferror(f);
 }
 static int b_fgetc(FILE *f) {
+    if (pf_owns(f)) return pf_getc_one((procfile *)f);
     if (mc_owns(f)) {
         memfile *m = mc_of(f);
         if (m->ungot >= 0) {
@@ -753,6 +862,13 @@ static int b_fgetc(FILE *f) {
     return r == 1 ? c : EOF;
 }
 static int b_ungetc(int c, FILE *f) {
+    if (pf_owns(f)) {
+        procfile *p = (procfile *)f;
+        if (c == EOF) return EOF;
+        p->ungot = (unsigned char)c;
+        p->eof = 0;
+        return (unsigned char)c;
+    }
     if (mc_owns(f)) {
         memfile *m = mc_of(f);
         if (c == EOF || m->pos <= 0) return EOF;
@@ -772,6 +888,20 @@ static int b_ungetc(int c, FILE *f) {
     return (unsigned char)c;
 }
 static char *b_fgets(char *s, int n, FILE *f) {
+    if (pf_owns(f)) {
+        procfile *p = (procfile *)f;
+        if (n <= 0) return NULL;
+        int i = 0;
+        while (i < n - 1) {
+            int c = pf_getc_one(p);
+            if (c == EOF) break;
+            s[i++] = (char)c;
+            if (c == '\n') break;
+        }
+        if (!i) return NULL;
+        s[i] = 0;
+        return s;
+    }
     if (mc_owns(f)) {
         memfile *m = mc_of(f); // (pos and eof move: not const)
         if (n <= 0) return NULL;
@@ -880,7 +1010,7 @@ static size_t b_fwrite(const void *p, size_t size, size_t n, FILE *f) {
 }
 
 static int b_fflush(FILE *f) {
-    if (!f || is_std(f) || vf_owns(f) || mc_owns(f)) return 0; // (ya esta escrito: en memoria)
+    if (!f || is_std(f) || pf_owns(f) || vf_owns(f) || mc_owns(f)) return 0; // (ya esta escrito: en memoria)
     return fflush(f);
 }
 
@@ -888,23 +1018,46 @@ static int b_fflush(FILE *f) {
 // FreeBSD's refills one byte at a time - a system call per byte (Unity: 0.4 MB/s).
 // So files always get a 64 KB buffer; only the game's own big buffers are kept.
 static int b_setvbuf(FILE *f, char *buf, int mode, size_t size) {
-    if (is_std(f) || vf_owns(f) || mc_owns(f)) return 0;
+    if (is_std(f) || pf_owns(f) || vf_owns(f) || mc_owns(f)) return 0;
     static int logged;
     if (logged++ < 8) droid_log("setvbuf(mode %d, %zu bytes%s)", mode, size, buf ? ", its buffer" : "");
     if (mode == _IONBF || size < 4096) return setvbuf(f, NULL, _IOFBF, 64 * 1024);
     return setvbuf(f, buf, mode, size);
 }
 static void b_setbuf(FILE *f, char *buf) {
-    if (!is_std(f) && !vf_owns(f) && !mc_owns(f))
+    if (!is_std(f) && !pf_owns(f) && !vf_owns(f) && !mc_owns(f))
         b_setvbuf(f, buf, buf ? _IOFBF : _IONBF, buf ? BUFSIZ : 0);
 }
 static void b_clearerr(FILE *f) {
-    if (vf_owns(f)) ((vfile_ro *)f)->err = ((vfile_ro *)f)->eof = 0;
+    if (pf_owns(f)) ((procfile *)f)->err = ((procfile *)f)->eof = 0;
+    else if (mc_owns(f)) mc_of(f)->err = mc_of(f)->eof = 0;
+    else if (vf_owns(f)) ((vfile_ro *)f)->err = ((vfile_ro *)f)->eof = 0;
     else if (!is_std(f)) clearerr(f);
 }
 
 // the rest of stdio that takes a FILE: ours answered here, the console's passed on
 static ssize_t b_getdelim(char **line, size_t *cap, int delim, FILE *f) {
+    if (pf_owns(f)) {
+        procfile *p = (procfile *)f;
+        if (!line || !cap) { errno = EINVAL; return -1; }
+        size_t n = 0;
+        for (;;) {
+            int c = pf_getc_one(p);
+            if (c == EOF) break;
+            if (n + 2 > *cap) {
+                const size_t want = *cap ? *cap * 2 : 128;
+                char *grown = realloc(*line, want);
+                if (!grown) { errno = ENOMEM; return -1; }
+                *line = grown;
+                *cap = want;
+            }
+            (*line)[n++] = (char)c;
+            if (c == (unsigned char)delim) break;
+        }
+        if (!n) return -1;
+        (*line)[n] = 0;
+        return (ssize_t)n;
+    }
     if (!vf_owns(f)) return getdelim(line, cap, delim, f);
     vfile_ro *v = (vfile_ro *)f;
     if (!line || !cap) {
@@ -937,12 +1090,20 @@ static ssize_t b_getdelim(char **line, size_t *cap, int delim, FILE *f) {
 }
 static ssize_t b_getline(char **line, size_t *cap, FILE *f) { return b_getdelim(line, cap, '\n', f); }
 static void b_flockfile(FILE *f) {
-    if (!vf_owns(f) && !is_std(f)) flockfile(f);
+    if (!pf_owns(f) && !mc_owns(f) && !vf_owns(f) && !is_std(f)) flockfile(f);
 }
 static void b_funlockfile(FILE *f) {
-    if (!vf_owns(f) && !is_std(f)) funlockfile(f);
+    if (!pf_owns(f) && !mc_owns(f) && !vf_owns(f) && !is_std(f)) funlockfile(f);
 }
 static int b_fileno(FILE *f) {
+    if (pf_owns(f)) {
+        procfile *p = (procfile *)f;
+        if (!p->fd1) {
+            int fd = droid_proc_open(p->path);
+            if (fd >= 0) p->fd1 = fd + 1;
+        }
+        return p->fd1 ? p->fd1 - 1 : -1;
+    }
     if (mc_owns(f)) return mc_fd_make(mc_of(f)); // (sus bytes, en un temporal: el juego lee por el)
     if (vf_owns(f)) { // a descriptor of its own from now on (the game may map or read it)
         vfile_ro *v = (vfile_ro *)f;
@@ -1020,6 +1181,7 @@ static void files_report(const char *why) {
 
 static int b_fclose(FILE *f) {
     if (is_std(f)) return 0;
+    if (pf_owns(f)) return pf_close((procfile *)f);
     if (mc_owns(f)) { // (los bytes se quedan en la tabla: un "rb" posterior los lee)
         memfile *m = mc_of(f);
         pthread_mutex_lock(&mc_lock);
@@ -1061,6 +1223,18 @@ static int b_fclose(FILE *f) {
 
 static int b_fscanf(FILE *f, const char *fmt, ...) {
     if (is_std(f)) return EOF;
+    if (pf_owns(f)) {
+        procfile *p = (procfile *)f;
+        if (p->pos >= p->len) { p->eof = 1; return EOF; }
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsscanf(p->buf + p->pos, fmt, ap);
+        va_end(ap);
+        const char *nl = strchr(p->buf + p->pos, '\n');
+        p->pos = nl ? (size_t)(nl - p->buf) + 1 : p->len;
+        if (p->pos >= p->len) p->eof = 1;
+        return n;
+    }
     if (mc_owns(f)) { // (sus bytes estan en el monticulo: no hay scanf que hacer)
         static int told;
         if (told++ < 3) droid_log("fscanf on %s: not read (esta en memoria)", mc_of(f)->name);
@@ -1138,6 +1312,11 @@ static FILE *b_fopen_timed(const char *path, const char *mode) {
     char buf[512];
     const char *real = map_path(path, buf, sizeof(buf));
     tb = fo_now(), fo_ms[0] += tb - ta, ta = tb;
+    FILE *pf = pf_open(path, mode);
+    if (pf) {
+        tb = fo_now(), fo_ms[1] += tb - ta;
+        return pf;
+    }
     int proc = droid_proc_open(path); // the PS5 has no /proc: made by us (linux_abi.c)
     tb = fo_now(), fo_ms[1] += tb - ta, ta = tb;
     if (proc != -2) return proc >= 0 ? fdopen(proc, "r") : NULL;
@@ -2167,6 +2346,10 @@ static size_t b_fread(void *buf, size_t size, size_t n, FILE *f) {
     return b_fread_plain(buf, size, n, f);
 }
 static size_t b_fread_plain(void *buf, size_t size, size_t n, FILE *f) {
+    if (pf_owns(f)) {
+        if (!size || !n) return 0;
+        return pf_read_bytes((procfile *)f, buf, size * n) / size;
+    }
     if (mc_owns(f)) {
         if (!size || !n) return 0;
         memfile *m = mc_of(f); // (pos and eof move: not const)

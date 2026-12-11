@@ -23,6 +23,7 @@
 #include <execinfo.h>
 #endif
 #include <time.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
 
@@ -84,7 +85,7 @@ void droid_bench(const char *file);     // linux_abi.c
 void droid_readahead(const char *path); // linux_abi.c
 void droid_log_managed_exceptions(void); // bionic_shim.c
 
-static FILE *log_file;
+static int log_fd = -1;
 
 static void notify(const char *msg) {
     struct notification_request n;
@@ -219,11 +220,16 @@ static void log_flush_now(void) {
         log_tail += n;
         pthread_mutex_unlock(&log_lock);
         if (!n) break;
-        if (log_file) fwrite(out, 1, n, log_file);
+        if (log_fd >= 0) {
+            for (size_t off = 0; off < n;) {
+                ssize_t w = write(log_fd, out + off, n - off);
+                if (w <= 0) break;
+                off += (size_t)w;
+            }
+        }
         fwrite(out, 1, n, stderr);
         net_put(out, n); // the live log's reader (log_server)
     }
-    if (log_file) fflush(log_file);
     fflush(stderr);
     pthread_mutex_unlock(&out_lock);
 }
@@ -235,6 +241,8 @@ static void log_flush_now(void) {
 // behind it and a game stayed on its loading screen (2026-12-09). The marker goes now; a run that
 // dies before this still gets the careful log next time.
 void droid_run_marker_clear(void);
+int droid_tool(const char *name);
+extern int droid_log_detail;
 static volatile int log_sync_healthy; // this run is a healthy one: the log as usual (log_sync)
 static void healthy_run_check(void) {
     static int done;
@@ -243,12 +251,14 @@ static void healthy_run_check(void) {
     done = 1;
     droid_run_marker_clear();
     log_sync_healthy = 1; // (this run too: no more line-by-line writes from now on)
+    if (!droid_tool("SyncLog")) droid_log_detail = 0;
     droid_log("log: 90 s in and running - a close from here on is not a silent end (the log as usual from now on)");
 }
+static int log_sync(void);
 static void *log_writer(void *arg) {
     (void)arg;
     for (;;) {
-        usleep(50 * 1000);
+        usleep(log_sync() ? 50 * 1000 : 250 * 1000);
         log_flush_now();
         healthy_run_check();
     }
@@ -572,6 +582,29 @@ static const pad_sample *pad_read(pad_sample *samples) {
     return p;
 }
 
+// Independent DualSense motors (large = low-freq left, small = high-freq right), 0-1.
+// ms > 0: timed burst; ms <= 0 with non-zero level: continuous rumble with a 15 s safety stop
+// (refreshed by updates, and stopped immediately when paused or set to 0).
+static int rumble_from_game;
+void droid_pad_rumble_motors(float large, float small, int ms) {
+    if (!rumble_ok || pad < 0) return;
+    if (!app_settings.vibration) large = small = 0.0f;
+    int vl = (int)(large * 255.0f + 0.5f);
+    int vs = (int)(small * 255.0f + 0.5f);
+    vl = vl < 0 ? 0 : vl > 255 ? 255 : vl;
+    vs = vs < 0 ? 0 : vs > 255 ? 255 : vs;
+#ifndef DROID_PC
+    pad_vibration p = { (uint8_t)vl, (uint8_t)vs };
+    scePadSetVibration(pad, &p);
+#endif
+    if (vl == 0 && vs == 0) {
+        rumble_until = 0;
+        rumble_from_game = 0;
+    } else {
+        rumble_until = pad_now_s() + (ms > 0 ? ms / 1000.0 : 15.0);
+        rumble_from_game = 1;
+    }
+}
 // a short rumble (the menus): strength 0-1, for ms; menu_pad stops it
 void droid_pad_rumble(float strength, int ms) {
     if (!rumble_ok || pad < 0 || !app_settings.vibration) return;
@@ -582,14 +615,18 @@ void droid_pad_rumble(float strength, int ms) {
     scePadSetVibration(pad, &p);
 #endif
     rumble_until = pad_now_s() + ms / 1000.0;
+    rumble_from_game = 0;
 }
 static void rumble_tick(void) {
-    if (!rumble_until || pad_now_s() < rumble_until) return;
-    rumble_until = 0;
+    if (!rumble_until) return;
+    if ((rumble_from_game && droid_game_paused) || pad_now_s() >= rumble_until) {
+        rumble_until = 0;
+        rumble_from_game = 0;
 #ifndef DROID_PC
-    pad_vibration p = { 0, 0 };
-    scePadSetVibration(pad, &p);
+        pad_vibration p = { 0, 0 };
+        scePadSetVibration(pad, &p);
 #endif
+    }
 }
 
 // The menus' view of the DualSense (the Quick menu): its newest buttons and left stick.
@@ -2273,7 +2310,7 @@ int main(void) {
         unlink(APP0 "/android-old.log");
         rename(LOG_PATH, APP0 "/android-old.log");
     }
-    log_file = fopen(LOG_PATH, "a");
+    log_fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0666);
     say(0, "==== launch, pid %d (Hydroid " HYDROID_VERSION ") ====", getpid());
     pthread_t log_srv;
     if (pthread_create(&log_srv, NULL, log_server, NULL) == 0) pthread_detach(log_srv);

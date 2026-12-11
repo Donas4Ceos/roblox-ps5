@@ -486,6 +486,262 @@ static droid_input_event rbx_last_motion; // the last stick / trigger state seen
 static float rbx_stick_m;                 // the biggest stick tilt of it (0..1)
 static int64_t rbx_stick_since;           // since when a stick is at full tilt (0: not)
 static int rbx_l2_prev;
+// ---- Roblox DualSense haptics (fork-only): HapticProtocol MessageBus + nativeUpdateMobileHapticsState
+// Roblox Android routes BOTH HapticService:SetMotor(Gamepad1, Large/Small, intensity) (via
+// HapticProtocol.UpdateSingletonVibration) and HapticEffect waveforms (via HapticProtocol.SetMotorState)
+// through MobileHaptics (libroblox.so). Subscribing to HapticProtocol via MessageBus and calling
+// nativeUpdateMobileHapticsState(true, motorsJson) makes IsVibrationSupported/IsMotorSupported return
+// true and streams vibration straight to the PS5 DualSense motors. (tools.txt "NoRbxHaptics": off.)
+extern void droid_pad_rumble_motors(float large, float small, int ms); // app_main.c
+extern jobject java_new_object(const char *cls);                       // java_layer.c
+extern jobject java_new_string(const char *s);                         // java_layer.c
+
+#define RBX_HAPTIC_MOTORS_JSON "{\"large\":{\"x\":-1.0,\"y\":0.0,\"z\":0.0},\"small\":{\"x\":1.0,\"y\":0.0,\"z\":0.0}}"
+#define RBX_HAPTIC_MAX_SAMPLES 256
+
+typedef struct {
+    float samples[RBX_HAPTIC_MAX_SAMPLES];
+    int count;
+    double ms_per_sample;
+    int64_t start_ms;
+} rbx_haptic_wave;
+
+static uint64_t rbx_hap_sub_fn, rbx_hap_pub_fn, rbx_hap_upd_fn;
+static void *rbx_hap_bus_cls, *rbx_hap_gl_cls;
+static jobject rbx_hap_jproto, rbx_hap_jsup, rbx_hap_jmot, rbx_hap_jempty;
+static jobject rbx_hap_jsup_resp, rbx_hap_jmot_resp;
+static int rbx_hap_inited, rbx_hap_bad;
+static volatile int rbx_hap_reply_support, rbx_hap_reply_motors, rbx_hap_need_push;
+static pthread_mutex_t rbx_hap_lock = PTHREAD_MUTEX_INITIALIZER;
+static float rbx_hap_singleton;
+static rbx_haptic_wave rbx_hap_wave[2]; // 0 = large (left), 1 = small (right)
+static float rbx_hap_last_l = -1.0f, rbx_hap_last_s = -1.0f;
+static int64_t rbx_hap_last_push_ms;
+
+static float rbx_hap_clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
+
+static int rbx_hap_parse_num_after(const char *s, const char *key, float *out) {
+    const char *p = strstr(s, key);
+    if (!p) return 0;
+    p = strchr(p + strlen(key), ':');
+    if (!p) return 0;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    char *end = NULL;
+    float v = strtof(p, &end);
+    if (end == p) return 0;
+    *out = v;
+    return 1;
+}
+
+static int rbx_hap_parse_motor_obj(const char *obj, const char *limit, rbx_haptic_wave *w, int64_t now) {
+    // Parse {"millisecondsPerSample": N, "intensities": [f0, f1, ...]} bounded by limit (or NUL)
+    float mps = 10.0f;
+    const char *p_mps = strstr(obj, "\"millisecondsPerSample\"");
+    if (p_mps && (!limit || p_mps < limit)) {
+        const char *c = strchr(p_mps + 23, ':');
+        if (c && (!limit || c < limit)) {
+            char *end = NULL;
+            float v = strtof(c + 1, &end);
+            if (end != c + 1 && v >= 1.0f && v <= 1000.0f) mps = v;
+        }
+    }
+    const char *p_int = strstr(obj, "\"intensities\"");
+    if (!p_int || (limit && p_int >= limit)) return 0;
+    const char *p = strchr(p_int + 13, '[');
+    if (!p || (limit && p >= limit)) return 0;
+    p++;
+    int n = 0;
+    while (*p && (!limit || p < limit) && *p != ']' && n < RBX_HAPTIC_MAX_SAMPLES) {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\r' || *p == '\n') p++;
+        if (!*p || *p == ']' || (limit && p >= limit)) break;
+        char *end = NULL;
+        float v = strtof(p, &end);
+        if (end == p) break;
+        w->samples[n++] = rbx_hap_clamp01(v);
+        p = end;
+    }
+    w->count = n;
+    w->ms_per_sample = (double)mps;
+    w->start_ms = now;
+    return 1;
+}
+
+static float rbx_hap_wave_eval(rbx_haptic_wave *w, int64_t now) {
+    if (w->count <= 0 || w->ms_per_sample <= 0.0) return 0.0f;
+    double elapsed = (double)(now - w->start_ms);
+    if (elapsed < 0.0) elapsed = 0.0;
+    int idx = (int)(elapsed / w->ms_per_sample);
+    if (idx >= w->count) {
+        w->count = 0;
+        return 0.0f;
+    }
+    return w->samples[idx];
+}
+
+static void rbx_hap_apply_locked(int64_t now, int force) {
+    float wl = rbx_hap_wave_eval(&rbx_hap_wave[0], now);
+    float ws = rbx_hap_wave_eval(&rbx_hap_wave[1], now);
+    float l = rbx_hap_singleton > wl ? rbx_hap_singleton : wl;
+    float s = rbx_hap_singleton > ws ? rbx_hap_singleton : ws;
+    int changed = force || fabsf(l - rbx_hap_last_l) > 0.004f || fabsf(s - rbx_hap_last_s) > 0.004f;
+    int refresh = (l > 0.0f || s > 0.0f) && (now - rbx_hap_last_push_ms >= 5000);
+    if (!changed && !refresh) return;
+    rbx_hap_last_l = l;
+    rbx_hap_last_s = s;
+    rbx_hap_last_push_ms = now;
+    droid_pad_rumble_motors(l, s, 0);
+}
+
+static void rbx_haptics_push_state(void) {
+    if (!rbx_hap_upd_fn || !env || !rbx_hap_gl_cls || !rbx_hap_jmot_resp) return;
+    const uint64_t xr[4] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_hap_gl_cls, 1,
+                             (uint64_t)(uintptr_t)rbx_hap_jmot_resp };
+    rbx_call(rbx_hap_upd_fn, xr, 4, NULL, 0);
+}
+
+static void rbx_haptics_init(void) {
+    if (rbx_hap_inited || rbx_hap_bad || !game || !env) return;
+    extern int droid_tool(const char *name);
+    if (droid_tool("NoRbxHaptics")) {
+        rbx_hap_bad = 1;
+        return;
+    }
+    rbx_hap_sub_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_universalapp_messagebus_MessageBus_doSubscribeProtocolMethodRequestRaw");
+    rbx_hap_pub_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_universalapp_messagebus_MessageBus_publishProtocolMethodResponseRaw");
+    rbx_hap_upd_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_engine_jni_NativeGLInterface_nativeUpdateMobileHapticsState");
+    if (!rbx_hap_sub_fn || !rbx_hap_upd_fn) {
+        droid_log("roblox: DualSense haptics skipped (missing MessageBus/Haptics symbols)");
+        rbx_hap_bad = 1;
+        return;
+    }
+    rbx_hap_bus_cls = strdup("com/roblox/universalapp/messagebus/MessageBus");
+    rbx_hap_gl_cls = strdup("com/roblox/engine/jni/NativeGLInterface");
+    rbx_hap_jproto = java_new_string("HapticProtocol");
+    rbx_hap_jsup = java_new_string("SupportsHaptics");
+    rbx_hap_jmot = java_new_string("GetMotors");
+    rbx_hap_jempty = java_new_string("{}");
+    rbx_hap_jsup_resp = java_new_string("{\"supportsHaptics\":true}");
+    rbx_hap_jmot_resp = java_new_string(RBX_HAPTIC_MOTORS_JSON);
+
+    static const struct { const char *method; const char *cb_cls; int sticky; } subs[4] = {
+        { "SupportsHaptics", "com/roblox/ps5/HapticSupportCb", 1 },
+        { "GetMotors", "com/roblox/ps5/HapticMotorsCb", 1 },
+        { "UpdateSingletonVibration", "com/roblox/ps5/HapticSingletonCb", 0 },
+        { "SetMotorState", "com/roblox/ps5/HapticStateCb", 0 },
+    };
+    for (int i = 0; i < 4; i++) {
+        jobject jmeth = java_new_string(subs[i].method);
+        jobject cb = java_new_object(subs[i].cb_cls);
+        const uint64_t xr[6] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_hap_bus_cls,
+                                 (uint64_t)(uintptr_t)rbx_hap_jproto, (uint64_t)(uintptr_t)jmeth,
+                                 (uint64_t)(uintptr_t)cb, (uint64_t)subs[i].sticky };
+        rbx_call(rbx_hap_sub_fn, xr, 6, NULL, 0);
+    }
+    rbx_haptics_push_state();
+    rbx_hap_inited = 1;
+    droid_log("roblox: DualSense haptics ready (HapticProtocol + nativeUpdateMobileHapticsState)");
+}
+
+void rbx_haptics_on_game(void) {
+    if (rbx_hap_inited) rbx_hap_need_push = 1;
+}
+
+static void rbx_haptics_stop(void) {
+    pthread_mutex_lock(&rbx_hap_lock);
+    rbx_hap_singleton = 0.0f;
+    rbx_hap_wave[0].count = 0;
+    rbx_hap_wave[1].count = 0;
+    rbx_hap_apply_locked(now_ms_i(), 1);
+    pthread_mutex_unlock(&rbx_hap_lock);
+}
+
+void rbx_haptic_on_message(int kind, const char *json) {
+    if (!json) json = "";
+    if (kind == 0) {
+        rbx_hap_reply_support = 1;
+        return;
+    }
+    if (kind == 1) {
+        rbx_hap_reply_motors = 1;
+        return;
+    }
+    const int64_t now = now_ms_i();
+    if (kind == 2) { // UpdateSingletonVibration: {"intensity": 0..1}
+        float v = 0.0f;
+        if (!rbx_hap_parse_num_after(json, "\"intensity\"", &v)) v = 0.0f;
+        v = rbx_hap_clamp01(v);
+        static int told;
+        if (v > 0.0f && told++ < 8) droid_log("roblox: haptic singleton intensity=%.2f (DualSense)", v);
+        pthread_mutex_lock(&rbx_hap_lock);
+        rbx_hap_singleton = v;
+        rbx_hap_apply_locked(now, 0);
+        pthread_mutex_unlock(&rbx_hap_lock);
+        return;
+    }
+    if (kind == 3) { // SetMotorState: {"large":{...}, "small":{...}}
+        const char *p_large = strstr(json, "\"large\"");
+        const char *p_small = strstr(json, "\"small\"");
+        int got = 0;
+        pthread_mutex_lock(&rbx_hap_lock);
+        if (p_large) {
+            const char *lim = (p_small && p_small > p_large) ? p_small : NULL;
+            got += rbx_hap_parse_motor_obj(p_large, lim, &rbx_hap_wave[0], now);
+        }
+        if (p_small) {
+            const char *lim = (p_large && p_large > p_small) ? p_large : NULL;
+            got += rbx_hap_parse_motor_obj(p_small, lim, &rbx_hap_wave[1], now);
+        }
+        if (!got) { // fallback if Roblox emits "defaultMotor" or another key
+            rbx_haptic_wave tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            if (rbx_hap_parse_motor_obj(json, NULL, &tmp, now)) {
+                rbx_hap_wave[0] = tmp;
+                rbx_hap_wave[1] = tmp;
+                got = 1;
+            }
+        }
+        if (got) {
+            static int told;
+            if (told++ < 8)
+                droid_log("roblox: haptic waveform (large %d, small %d samples, %.1f ms/sample)",
+                          rbx_hap_wave[0].count, rbx_hap_wave[1].count,
+                          rbx_hap_wave[0].count ? rbx_hap_wave[0].ms_per_sample : rbx_hap_wave[1].ms_per_sample);
+            rbx_hap_apply_locked(now, 0);
+        }
+        pthread_mutex_unlock(&rbx_hap_lock);
+    }
+}
+
+static void rbx_haptics_tick(void) {
+    if (!rbx_hap_inited) return;
+    if (rbx_hap_reply_support && rbx_hap_pub_fn) {
+        rbx_hap_reply_support = 0;
+        const uint64_t xr[7] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_hap_bus_cls,
+                                 (uint64_t)(uintptr_t)rbx_hap_jproto, (uint64_t)(uintptr_t)rbx_hap_jsup,
+                                 (uint64_t)(uintptr_t)rbx_hap_jsup_resp, 0, (uint64_t)(uintptr_t)rbx_hap_jempty };
+        rbx_call(rbx_hap_pub_fn, xr, 7, NULL, 0);
+    }
+    if (rbx_hap_reply_motors && rbx_hap_pub_fn) {
+        rbx_hap_reply_motors = 0;
+        const uint64_t xr[7] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_hap_bus_cls,
+                                 (uint64_t)(uintptr_t)rbx_hap_jproto, (uint64_t)(uintptr_t)rbx_hap_jmot,
+                                 (uint64_t)(uintptr_t)rbx_hap_jmot_resp, 0, (uint64_t)(uintptr_t)rbx_hap_jempty };
+        rbx_call(rbx_hap_pub_fn, xr, 7, NULL, 0);
+    }
+    if (rbx_hap_need_push) {
+        rbx_hap_need_push = 0;
+        rbx_haptics_push_state();
+    }
+    const int64_t now = now_ms_i();
+    pthread_mutex_lock(&rbx_hap_lock);
+    if (rbx_hap_wave[0].count > 0 || rbx_hap_wave[1].count > 0 || rbx_hap_singleton > 0.0f ||
+        rbx_hap_last_l > 0.0f || rbx_hap_last_s > 0.0f) {
+        rbx_hap_apply_locked(now, 0);
+    }
+    pthread_mutex_unlock(&rbx_hap_lock);
+}
+
 static void rbx_gp_connect(void) {
     if (rbx_gp_up || rbx_gp_bad) return;
     static const char *names[6] = { "nativeGamepadConnectEventWithGamepadType", "nativeSetGamepadSupportedKeyWithGamepadType",
@@ -517,6 +773,7 @@ static void rbx_gp_connect(void) {
     memset(rbx_gp_last, 0, sizeof(rbx_gp_last));
     rbx_gp_up = 1;
     droid_log("roblox: gamepad connected (id %d, type %d): 14 keys, 8 axes", RBX_GP_DEV, RBX_GP_TYPE);
+    rbx_haptics_init();
 }
 static volatile int rbx_gp_post_home_log; // log a few events after returning to Home
 static void rbx_gp_button(int key, int down) {
@@ -587,6 +844,7 @@ static void rbx_gp_switch(int to_gamepad) {
         rbx_stick_m = 0;
         rbx_stick_since = 0;
         rbx_gp_release_all();
+        rbx_haptics_stop();
         // Keep the gamepad connected in Roblox (as on Android when touching the screen): calling
         // nativeGamepadDisconnectEvent here tears down LuaApp's gamepad focus if the user leaves
         // a game from cursor mode. (tools.txt "RbxDisconnectOnCursor" restores the old disconnect.)
@@ -726,6 +984,7 @@ static void rbx_remote_tick(void) {
 }
 
 static void rbx_gp_tick(void) {
+    rbx_haptics_tick();
     if (rbx_gp_reconn_at) rbx_gp_resync();
     static int off = -1;
     if (off < 0) {
@@ -765,6 +1024,7 @@ void rbx_gp_home_return(void) {
     rbx_gp_home_at = now_ms_i();
     rbx_gp_rejoin_at = 0;
     rbx_gp_post_home_log = 8;
+    rbx_haptics_stop();
 }
 static void rbx_gp_resync(void) {
     static int epoch_seen;

@@ -2520,7 +2520,7 @@ static jvalue vib_effect(jobject self, const jvalue *a) { // VibrateWithPredefin
 // Android's own Vibrator (Unity's Handheld.Vibrate, Rovio's rumbler): on the DualSense's motors,
 // for VIBRATOR_GAMES (per_game). VibrationEffect.createOneShot / createWaveform keep their length
 // and strength; vibrate(effect) plays the last one made (games make it and play it at once).
-#define VIBRATOR_GAMES "com.nekki.vector,com.rovio.baba"
+#define VIBRATOR_GAMES "com.nekki.vector,com.rovio.baba,com.roblox.client"
 static int vib_last_ms = 40;
 static float vib_last_s = 0.6f;
 static jvalue avib_has(jobject self, const jvalue *a) { // Vibrator.hasVibrator / hasAmplitudeControl
@@ -2559,6 +2559,34 @@ static jvalue avib_vibrate_ms(jobject self, const jvalue *a) { // vibrate(long m
     vib_last_ms = a[0].j < 10 ? 10 : a[0].j > 1000 ? 1000 : (int)a[0].j;
     vib_last_s = 0.6f;
     return avib_vibrate(self, a);
+}
+static jvalue avib_cancel(jobject self, const jvalue *a) { // Vibrator.cancel()
+    (void)self; (void)a;
+    extern void droid_pad_rumble_motors(float large, float small, int ms);
+    droid_pad_rumble_motors(0.0f, 0.0f, 0);
+    return V();
+}
+static jvalue avib_predefined(jobject self, const jvalue *a) { // VibrationEffect.createPredefined(int effectId)
+    (void)self;
+    // EFFECT_CLICK=0, EFFECT_DOUBLE_CLICK=1, EFFECT_TICK=2, EFFECT_HEAVY_CLICK=5
+    vib_last_ms = a[0].i == 2 ? 15 : a[0].i == 5 ? 55 : 30;
+    vib_last_s = a[0].i == 2 ? 0.3f : a[0].i == 5 ? 0.85f : 0.55f;
+    return L((jobject)new_obj("android/os/VibrationEffect"));
+}
+
+// Roblox HapticProtocol MessageBus RawCallback handlers (registered in gameactivity_host.c)
+extern void rbx_haptic_on_message(int kind, const char *json);
+static jvalue rbx_hap_cb_support(jobject self, const jvalue *a) {
+    (void)self; rbx_haptic_on_message(0, cstr(a[0].l)); return V();
+}
+static jvalue rbx_hap_cb_motors(jobject self, const jvalue *a) {
+    (void)self; rbx_haptic_on_message(1, cstr(a[0].l)); return V();
+}
+static jvalue rbx_hap_cb_singleton(jobject self, const jvalue *a) {
+    (void)self; rbx_haptic_on_message(2, cstr(a[0].l)); return V();
+}
+static jvalue rbx_hap_cb_state(jobject self, const jvalue *a) {
+    (void)self; rbx_haptic_on_message(3, cstr(a[0].l)); return V();
 }
 
 // ---- the trusted root certificates (HTTPS): Android's Java trust store ----------------
@@ -7654,9 +7682,15 @@ static const jmeth methods[] = {
     { "android/os/Vibrator", "vibrate", "(Landroid.os.VibrationEffect;)V", avib_vibrate },
     { "android/os/Vibrator", "vibrate", "(Landroid/os/VibrationEffect;Landroid/media/AudioAttributes;)V", avib_vibrate },
     { "android/os/Vibrator", "vibrate", "([JI)V", avib_vibrate },
+    { "android/os/Vibrator", "cancel", "()V", avib_cancel },
     { "android/os/VibrationEffect", "createOneShot", "(JI)Landroid/os/VibrationEffect;", avib_one_shot },
+    { "android/os/VibrationEffect", "createPredefined", "(I)Landroid/os/VibrationEffect;", avib_predefined },
     { "android/os/VibrationEffect", "createWaveform", "([JI)Landroid/os/VibrationEffect;", avib_wave },
     { "android/os/VibrationEffect", "createWaveform", "([J[II)Landroid/os/VibrationEffect;", avib_wave },
+    { "com/roblox/ps5/HapticSupportCb", "run", "(Ljava/lang/String;)V", rbx_hap_cb_support },
+    { "com/roblox/ps5/HapticMotorsCb", "run", "(Ljava/lang/String;)V", rbx_hap_cb_motors },
+    { "com/roblox/ps5/HapticSingletonCb", "run", "(Ljava/lang/String;)V", rbx_hap_cb_singleton },
+    { "com/roblox/ps5/HapticStateCb", "run", "(Ljava/lang/String;)V", rbx_hap_cb_state },
     // C#'s AndroidJavaObject calls these on "java/lang/Object" with Object signatures: any class
     { NULL, "getInstallSourceInfo", "(Ljava/lang/String;)Ljava/lang/Object;", install_source },
     { NULL, "getApkContentsSigners", "()[Landroid/content/pm/Signature;", signers },
@@ -7985,6 +8019,7 @@ static const struct { jvalue (*fn)(jobject, const jvalue *); const char *sig_has
     { rovio_billing_new, NULL, "com.rovio.baba" }, { rovio_billing_init, NULL, "com.rovio.baba" },
     { avib_has, NULL, VIBRATOR_GAMES }, { avib_one_shot, NULL, VIBRATOR_GAMES }, { avib_wave, NULL, VIBRATOR_GAMES },
     { avib_vibrate, NULL, VIBRATOR_GAMES }, { avib_vibrate_ms, NULL, VIBRATOR_GAMES },
+    { avib_cancel, NULL, VIBRATOR_GAMES }, { avib_predefined, NULL, VIBRATOR_GAMES },
     { nekki_v2_device_id, NULL, "com.nekki.vector2" },
     { st_new, NULL, VIDEO_GAMES }, { st_listener, NULL, VIDEO_GAMES }, { st_update, NULL, VIDEO_GAMES },
     { st_matrix, NULL, VIDEO_GAMES }, { st_timestamp, NULL, VIDEO_GAMES }, { st_nothing, NULL, VIDEO_GAMES },
