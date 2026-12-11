@@ -1601,7 +1601,9 @@ static void arm_jni_setup(void) {
     arm_swap_arg0((uint64_t)&jvm, (uint64_t)&arm_vm_obj);
 }
 
+extern int droid_x86_game; // x86_imports.c: X86Native - the game's code is native, its env FalsoJNI's own
 void *arm_jni_env(void) {
+    if (droid_x86_game) return &jni;
     arm_jni_setup();
     if (!arm_env_main_set) {
         arm_env_main = pthread_self(); // the host's calling thread: the first to ask
@@ -1611,6 +1613,7 @@ void *arm_jni_env(void) {
 }
 
 void *arm_java_vm(void) {
+    if (droid_x86_game) return &jvm;
     arm_jni_setup();
     return &arm_vm_obj;
 }

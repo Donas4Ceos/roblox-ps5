@@ -1751,6 +1751,29 @@ static void run_apk(const char *file) {
         arm_set_exact_atomics(1);
         say(0, "arm: exact atomics (the exclusive monitor) for this game");
     }
+    if (droid_tool("X86Native") && droid_game_in("com.roblox.")) {
+        // tools.txt "X86Native": Roblox from its x86_64 library, natively (x86_probe.c, x86_imports.c) -
+        // no ARM translation at all; the same GameActivity host as the ARM library's below. Off (the
+        // line gone), the ARM path as always.
+        so_module *x86_native_load(void);
+        droid_arm_game = 0;
+        so_module *m = x86_native_load();
+        if (!m) {
+            say(1, "Android: X86Native: the x86_64 library did not load (see android.log); remove X86Native from tools.txt");
+            halt();
+        }
+        note_engine("GameActivity x86-64");
+        pad_open();
+        say(1, "Android: Roblox natively (x86-64)");
+        pad_touch_events = 1;
+        extern int droid_angle_auto;
+        droid_angle_auto = 1;
+        pthread_t wd;
+        if (droid_tool("ThreadScope") && pthread_create(&wd, NULL, native_watchdog, NULL) == 0) pthread_detach(wd);
+        gameactivity_run(m, pad_poll);
+        say(1, "Android: GameActivity game: its start failed");
+        halt();
+    }
     if (has_entry("lib/arm64-v8a/libunity.so")) {
         note_engine("Unity");
         pad_open();

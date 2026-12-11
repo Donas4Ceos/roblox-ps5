@@ -1547,6 +1547,8 @@ static void *thunk_for(const char *name, void *host) {
     if (!host) return NULL;
     static int traced;
     if (traced++ < 400) droid_log("vulkan: the game takes %s", name);
+    extern int droid_x86_game; // x86_imports.c: X86Native - native code calls the host's own (its allocator too)
+    if (droid_x86_game) return host;
     uint64_t t = arm_thunk_set(name, host);
     int a = allocator_arg(name);
     if (a >= 0) arm_thunk_null_arg(name, a);
@@ -1587,6 +1589,8 @@ void *vk_bridge_dlsym(const char *name) {
     if (!vk_bridge_enabled() || strncmp(name, "vk", 2) != 0) return NULL;
     void *t = (void *)b_vkGetInstanceProcAddr(NULL, name);
     if (t || the_instance) return t;
+    extern int droid_x86_game;
+    if (droid_x86_game) return NULL; // (no thunk to fill later: asked again through vkGetInstanceProcAddr)
     if (pending_count < 512) pending[pending_count++] = strdup(name);
     return (void *)arm_thunk_set(name, NULL); // "missing" until filled
 }

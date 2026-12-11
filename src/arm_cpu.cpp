@@ -2086,8 +2086,16 @@ extern "C" std::uint64_t arm_callback_dispatch(std::uint64_t guest, std::uint64_
 // carries: the 9th and on go on the ARM stack): x0, the JNIEnv, made the ARM one as a trampoline's
 // call makes it (without that the ARM code got our JNIEnv's table and hung: Fortnite's 7-argument
 // version information, 2026-11-29)
+// X86Native (x86_imports.c): the game is an x86-64 library run natively - calls and callbacks are
+// native ones then, no ARM code in the process
+extern "C" int droid_x86_game;
+extern "C" uint64_t x86_native_call(uint64_t fn, const uint64_t *x, int nx, const float *f, int nf, const uint64_t *stk, int nstk);
 extern "C" std::uint64_t arm_call_jni(std::uint64_t guest, const std::uint64_t *args, int nx, const std::uint64_t *stk,
                                       int nstk, int *ok) {
+    if (droid_x86_game) {
+        if (ok) *ok = 1;
+        return x86_native_call(guest, args, nx, nullptr, 0, stk, nstk);
+    }
     std::uint64_t x[8] = {};
     for (int i = 0; i < nx && i < 8; i++) x[i] = args[i];
     for (int i = 0, n = swap_count.load(); i < n; i++)
@@ -2132,6 +2140,7 @@ arm_callback_entry:
 
 extern "C" void *arm_callback(std::uint64_t guest) {
     if (!guest) return nullptr;
+    if (droid_x86_game) return reinterpret_cast<void *>(guest); // already native code
     // One of our own thunks: call the PS5 function directly.
     const auto stubs = reinterpret_cast<std::uint64_t>(stub_page);
     if (stub_page && guest >= stubs && guest < stubs + MAX_THUNKS * 8) {
@@ -2160,6 +2169,7 @@ extern "C" void *arm_callback(std::uint64_t guest) {
 // game registered, called from here with more arguments than a trampoline carries
 extern "C" std::uint64_t arm_callback_guest(const void *tramp) {
     if (!tramp) return 0;
+    if (droid_x86_game) return reinterpret_cast<std::uint64_t>(tramp);
     std::lock_guard<std::mutex> lock(cb_lock);
     for (const auto &kv : callbacks)
         if (kv.second == tramp) return kv.first;
@@ -2326,6 +2336,10 @@ extern "C" void arm_pthread_exit(std::uint64_t value) {
 // the stack (GameActivity's onTouchEventNative has 17)
 extern "C" uint64_t arm_call_full(uint64_t fn, const uint64_t *x, int nx, const float *f, int nf, const uint64_t *stk,
                                   int nstk, int *ok) {
+    if (droid_x86_game) {
+        if (ok) *ok = 1;
+        return x86_native_call(fn, x, nx, f, nf, stk, nstk);
+    }
     std::uint64_t xr[8] = {};
     for (int i = 0; i < nx && i < 8; i++) xr[i] = x[i];
     Vector v[8] = {};
@@ -2343,6 +2357,10 @@ extern "C" uint64_t arm_call_full(uint64_t fn, const uint64_t *x, int nx, const 
 }
 
 extern "C" uint64_t arm_call(uint64_t fn, const uint64_t *args, int count, int *ok) {
+    if (droid_x86_game) {
+        if (ok) *ok = 1;
+        return x86_native_call(fn, args, count, nullptr, 0, nullptr, 0);
+    }
     std::uint64_t x[8] = {};
     for (int i = 0; i < count && i < 8; i++) x[i] = args[i];
     std::uint64_t r = 0;

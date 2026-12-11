@@ -148,3 +148,41 @@ int x86_probe(void) {
     droid_notice(msg);
     return 1;
 }
+
+// X86Native: Roblox itself from the x86_64 library, run natively (the ARM one is not loaded). Its
+// imports through x86_imports.c's resolver, its system calls fixed up, its constructors run; from
+// here on droid_x86_game makes the ARM side's calls / callbacks / JNI env native ones. NULL: it did
+// not load (the caller says so and stops). tools.txt "X86Native [path] [notrace]".
+so_module *x86_native_load(void) {
+    char args[160] = "", path[160] = "/data/hydroid/x86/libroblox.so";
+    const char *a = droid_tool_args("X86Native");
+    if (a) snprintf(args, sizeof args, "%s", a);
+    extern int x86_imports_trace;
+    for (char *t = strtok(args, " \t"); t; t = strtok(NULL, " \t")) {
+        if (!strcmp(t, "notrace")) x86_imports_trace = 0;
+        else snprintf(path, sizeof path, "%s", t);
+    }
+    droid_log("X86Native: %s, imports %s", path, x86_imports_trace ? "traced (CRASH x86 lines)" : "direct");
+    droid_notice("X86Native: Roblox's x86_64 library, natively...");
+    extern int droid_x86_game;
+    droid_x86_game = 1;
+    probe_prev_missing = so_missing_import;
+    so_missing_import = probe_missing_hook;
+    so_missing_stub = probe_stub;
+    void x86_imports_use(int on);
+    x86_imports_use(1);
+    static so_module m;
+    void x86_imports_module(so_module *m);
+    x86_imports_module(&m);
+    const int rc = so_load(path, &m);
+    so_missing_import = probe_prev_missing;
+    so_missing_stub = NULL;
+    x86_imports_use(0);
+    droid_log("X86Native: so_load = %d, %d missing import(s), %s, %llu MB", rc, probe_missing,
+              m.arm64 ? "ARM64 (wrong file)" : "x86-64", (unsigned long long)(m.size >> 20));
+    if (rc != 0 || m.arm64) {
+        droid_x86_game = 0;
+        return NULL;
+    }
+    return &m;
+}

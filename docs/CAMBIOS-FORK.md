@@ -172,8 +172,43 @@ líneas `CRASH x86 import call N: nombre` (las últimas llamadas, de cualquier h
 `CRASH x86 rip ... = función+offset` (la función importada más cercana por debajo) y
 `CRASH x86 sp[i] libroblox+offset` (los retornos de la librería en la pila).
 
-Lo que falta después, si la prueba pasa: que el resto de Hydroid (Java simulado, control, pantalla,
-audio, hilos) llame a la librería nativa en vez de a la ARM, y parchear sus llamadas al kernel.
+Etapa 5 (7034846): en la consola la librería carga (`so_load = 0`), todos sus constructores corren
+nativos y `JNI_OnLoad` devuelve `0x10006` sin cierres. Faltan 14 funciones multimedia (AImage*,
+AImageReader*, AHardwareBuffer, AMediaCodec create*, AMediaFormat getBuffer/setFloat/toString).
+
+### Etapa 6: X86Native, el juego real con la librería x86_64
+
+Opción de `tools.txt` (`/data/homebrew/PPSA26384/data/games/com.roblox.client/tools.txt`):
+
+```
+X86Native
+SyncLog
+```
+
+(Sin la línea `X86Probe`: si sigue ahí, la prueba de carga corre primero y se detiene.) Sin la
+línea X86Native, todo sigue como siempre (librería ARM por el traductor). Con ella, `app_main.c` no
+carga ninguna librería ARM: `x86_native_load()` (`src/x86_probe.c`) carga
+`/data/hydroid/x86/libroblox.so` con el resolver x86 y entrega el módulo al mismo host de
+GameActivity que usa la versión ARM (`gameactivity_run`). Para eso, con `droid_x86_game` puesto:
+
+- `arm_call`, `arm_call_full` y `arm_call_jni` (`arm_cpu.cpp`) llaman nativo con
+  `x86_native_call` (`x86_imports.c`): los primeros 6 enteros en registros, el resto y los de pila en
+  la pila, los float en xmm0-7. Así funcionan sin cambios el toque, `nativePassInput` y
+  `nativePassCurrentDisplayRefreshRate`.
+- `arm_callback` y `arm_callback_guest` devuelven el mismo puntero (ya es código nativo).
+- `arm_jni_env()` / `arm_java_vm()` devuelven el JNIEnv y JavaVM de FalsoJNI (los callbacks de la
+  capa Java usan esos).
+- Vulkan: `dlsym(libvulkan.so, "vk...")` pasa por el puente (`vk_bridge_dlsym`), que en este modo
+  entrega las funciones del host directamente, sin thunks ARM y sin anular el allocator.
+
+Argumentos opcionales: `X86Native notrace` quita el anillo de imports (más rápido, pero un CRASH ya
+no dice qué import se llamó al final); `X86Native /otra/ruta/libroblox.so` usa otro archivo.
+
+Qué mirar en la prueba (es el juego real, no se cierra solo; la prueba automática lo deja correr
+unos 3 minutos y lo cierra): en `android.log` `X86Native: so_load = 0`, `gameactivity: JNI_OnLoad`,
+`roblox: nativeGameGlobalInit done`, `vulkan: first frame presented`, los `fps` del juego y cualquier
+`X86Probe: CALLED missing import`; si se cierra, las líneas `CRASH x86` de `trace.txt`. Al terminar
+hay que quitar `X86Native` de `tools.txt` para volver a la versión ARM.
 
 ## Pruebas
 

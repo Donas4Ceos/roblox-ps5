@@ -56,6 +56,8 @@ chk src/linux_abi.c 'static void vres_unmap_part(vreserve *v, const void *addr, 
     "reservas liberadas por partes se devuelven    [FORK]"
 chk src/arm_imports.c 'return sort_in_guest(name, thunk);' docs/CAMBIOS-FORK.md \
     "qsort / bsearch como código ARM (Roblox)      [FORK]"
+chk src/app_main.c 'so_module *m = x86_native_load();' docs/CAMBIOS-FORK.md \
+    "X86Native: Roblox x86-64 nativo (opcional)    [FORK]"
 
 if [ $bad = 0 ]; then
     echo "todo en su sitio."

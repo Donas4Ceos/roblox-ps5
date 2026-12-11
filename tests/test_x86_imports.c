@@ -43,7 +43,22 @@ int droid_system_property_get(const char *n, char *v) { (void)n; v[0] = 0; retur
 long droid_arm64_syscall(long n, long a, long b, long c, long d, long e, long f) { (void)a, (void)b, (void)c, (void)d, (void)e, (void)f; return 1000 + n; }
 int droid_epoll_ctl(int epfd, int op, int fd, const void *ev) { (void)epfd, (void)op, (void)fd, (void)ev; return 0; }
 int droid_epoll_wait(int epfd, void *out, int max, int timeout_ms) { (void)epfd, (void)out, (void)max, (void)timeout_ms; return 0; }
+void *vk_bridge_dlsym(const char *name) { return !strcmp(name, "vkGetInstanceProcAddr") ? (void *)0x1234 : NULL; }
 #include "../src/x86_imports.c"
+
+// GameActivity's onTouchEventNative shape: 8 integers, 2 floats among them, 9 more on the stack
+static uint64_t touch_seen[17];
+static float touch_prec[2];
+static uint64_t touch17(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
+                        uint64_t a7, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3, uint64_t s4, uint64_t s5,
+                        uint64_t s6, uint64_t s7, float px, float py, uint64_t s8) {
+    const uint64_t v[17] = { a0, a1, a2, a3, a4, a5, a6, a7, s0, s1, s2, s3, s4, s5, s6, s7, s8 };
+    memcpy(touch_seen, v, sizeof v);
+    touch_prec[0] = px, touch_prec[1] = py;
+    return 0xC0FFEE;
+}
+static uint64_t hz_seen;
+static void rate(void *e, void *c, float hz) { (void)e, (void)c; hz_seen = (uint64_t)hz; }
 
 static int fails;
 #define CHECK(c, what) do { if (!(c)) { printf("FAIL: %s\n", what); fails++; } } while (0)
@@ -102,6 +117,23 @@ int main(void) {
     so_import_is_data = 1;
     CHECK(x86_import_traced("add3") == (void *)add3, "data imports are not wrapped");
     so_import_is_data = 0;
+    // X86Native: arm_call_full's arguments, natively
+    {
+        const uint64_t x8[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, stk[9] = { 9, 10, 11, 12, 13, 14, 15, 16, 17 };
+        const float prec[2] = { 1.5f, 2.5f };
+        const uint64_t r2 = x86_native_call((uint64_t)(uintptr_t)touch17, x8, 8, prec, 2, stk, 9);
+        int good = r2 == 0xC0FFEE && touch_prec[0] == 1.5f && touch_prec[1] == 2.5f;
+        for (int i = 0; i < 17; i++) good &= touch_seen[i] == (uint64_t)i + 1;
+        CHECK(good, "x86_native_call: 8 integers, 2 floats and 9 on the stack in their places");
+        const uint64_t x2[2] = { 0, 0 };
+        const float hz[1] = { 60.0f };
+        x86_native_call((uint64_t)(uintptr_t)rate, x2, 2, hz, 1, NULL, 0);
+        CHECK(hz_seen == 60, "x86_native_call: a float argument in xmm0");
+    }
+    droid_x86_game = 1;
+    CHECK(x_dlsym(NULL, "vkGetInstanceProcAddr") == (void *)0x1234, "X86Native: vk* through the Vulkan bridge");
+    CHECK(x_dlsym(NULL, "add3") == (void *)add3, "X86Native: other names as before");
+    droid_x86_game = 0;
     if (fails) return 1;
     printf("test_x86_imports: all checks passed\n");
     return 0;

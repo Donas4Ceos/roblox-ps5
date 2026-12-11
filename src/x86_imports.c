@@ -275,6 +275,28 @@ static int x_dladdr(const void *addr, void *info) {
 // dlopen / dlsym: answered by this resolver (bionic_shim's dlsym gives droid_resolve's alone: Roblox
 // asked dlsym(getauxval) and called what came back), then the library's own exports
 static so_module *x86_mod; // the x86-64 library being loaded / run (X86Probe)
+// X86Native: the game itself is the x86-64 library (no ARM code at all). arm_cpu.cpp's calls and
+// callbacks, arm_jni_env and the Vulkan bridge's thunks then give / call native code directly.
+int droid_x86_game;
+// a call as arm_call_full's, natively (System V): x[0..5] in rdi..r9, x[6..] and then stk[] on the
+// stack, f[0..7] in xmm0..7 - the arguments' order is the same as AArch64's, only the register split differs
+typedef uint64_t (*x86_call16)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, float, float, float, float,
+                               float, float, float, float, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                               uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                               uint64_t, uint64_t, uint64_t);
+uint64_t x86_native_call(uint64_t fn, const uint64_t *x, int nx, const float *f, int nf, const uint64_t *stk, int nstk) {
+    uint64_t r[6] = { 0 }, s[18] = { 0 };
+    float v[8] = { 0 };
+    int ns = 0;
+    for (int i = 0; i < nx && i < 6; i++) r[i] = x[i];
+    for (int i = 6; i < nx && ns < 18; i++) s[ns++] = x[i];
+    for (int i = 0; i < nstk && ns < 18; i++) s[ns++] = stk[i];
+    for (int i = 0; i < nf && i < 8; i++) v[i] = f[i];
+    if (!fn) return 0;
+    return ((x86_call16)(uintptr_t)fn)(r[0], r[1], r[2], r[3], r[4], r[5], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                                       s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12],
+                                       s[13], s[14], s[15], s[16], s[17]);
+}
 void x86_imports_module(so_module *m) { x86_mod = m; }
 void *x86_import(const char *name);
 static void *x_dlopen(const char *name, int flags) {
@@ -283,9 +305,14 @@ static void *x_dlopen(const char *name, int flags) {
     if (told++ < 20) droid_log("x86: dlopen(%s)", name ? name : "(self)");
     return (void *)1;
 }
+void *vk_bridge_dlsym(const char *name); // vulkan_bridge.c: native (x86) mode while droid_x86_game is set
 static void *x_dlsym(void *handle, const char *name) {
     (void)handle;
-    void *p = x86_import(name);
+    void *p = NULL;
+    // libvulkan.so's commands (Roblox dlopens it, then dlsym vkGetInstanceProcAddr): the bridge's, as the
+    // ARM side's a_dlsym gives them - the console's driver behind our own fixes (surface, swapchain, pacing)
+    if (droid_x86_game && !strncmp(name, "vk", 2)) p = vk_bridge_dlsym(name);
+    if (!p) p = x86_import(name);
     if (!p && x86_mod && x86_mod->base) p = so_sym(x86_mod, name);
     static int told;
     if (!p && told++ < 40) droid_log("x86: dlsym(%s): not found", name);
@@ -481,12 +508,15 @@ void x86_crash_report(uint64_t rip, const uint64_t *sp, void (*out)(const char *
     }
 }
 
-// X86Probe's loading: this resolver and the fixup in, then the loader's own back
+// X86Probe's loading: this resolver and the fixup in, then the loader's own back. With
+// x86_imports_trace 0 (X86Native "notrace") the imports are the functions themselves (no ring: its
+// shared counter is one more locked write per call, on every thread)
+int x86_imports_trace = 1;
 void x86_imports_use(int on) {
     static void *(*was)(const char *);
     if (on) {
         was = so_import_resolver;
-        so_import_resolver = x86_import_traced;
+        so_import_resolver = x86_imports_trace ? x86_import_traced : x86_import;
         so_x86_fixup = x86_fixup;
     } else {
         so_import_resolver = was;
