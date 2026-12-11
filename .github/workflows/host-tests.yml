@@ -1,0 +1,14 @@
+name: host tests
+on: [push, pull_request]
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y zlib1g-dev shellcheck
+      - name: unit tests (ASan + UBSan)
+        run: sh tests/run.sh
+      - name: fixes still in place
+        run: bash tools/check-fixes.sh
+      - name: param.json is valid
+        run: python3 -c 'import json; json.load(open("sce_sys/param.json")); json.load(open("title/sce_sys/param.json"))'

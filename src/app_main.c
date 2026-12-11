@@ -1411,6 +1411,25 @@ static int prepare_apk(const char *file) {
     } else if (apk_open(file) != 0) {
         snprintf(prep_error, sizeof(prep_error), "Android: %s open fail", file);
         return -1;
+    } else {
+        // a split install copied file by file: the base .apk with its config.* pieces beside it
+        // (config.arm64_v8a holds the libraries; Roblox's base alone: "no game entry point",
+        // its arm64 piece alone: no assets, abort). They go in as a bundle's splits would.
+        static char loose[APK_MAX][256], loose_names[APK_MAX][64];
+        const int k = library_loose_splits(file, loose, loose_names, APK_MAX);
+        for (int i = 0; i < k && split_count < APK_MAX; i++) {
+            char as_name[80];
+            snprintf(as_name, sizeof(as_name), "%s.apk", loose_names[i]);
+            if (unneeded_split(as_name)) continue; // another language / CPU
+            if (apk_open(loose[i]) != 0) {
+                say(0, "apk: %s beside the game: can't open, left out", loose[i]);
+                continue;
+            }
+            say(0, "apk: %s beside the game: split %s", loose[i], loose_names[i]);
+            snprintf(split_paths[split_count], sizeof(split_paths[0]), "%s", loose[i]);
+            splits[split_count] = split_paths[split_count];
+            split_count++;
+        }
     }
     // splitSourceDirs as a phone lists them: the device's config.* splits first, the asset
     // splits after (Genshin Impact looked for its AssetBundles in the last one: config.arm64_v8a)

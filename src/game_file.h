@@ -31,6 +31,12 @@ int library_scan_in(const char *folder, lib_game *games, int max); // the game f
 void library_dir_for(const char *path, char *dir, size_t n);
 long long library_version_code(const char *path);
 void library_free(lib_game *games, int n);
+// A plain .apk's manifest: 1 if it is a split APK (its split name in split, "config.arm64_v8a"),
+// 0 a whole APK, -1 unreadable; its package and versionCode too (any out may be NULL)
+int apk_split_info(const char *path, char *split, size_t sn, char *pkg, size_t pn, long long *vc);
+// The split APKs put in loose beside a base .apk (same folder, same package, same version - a
+// phone's split install copied file by file): their paths and split names; how many (up to max)
+int library_loose_splits(const char *base_path, char paths[][256], char names[][64], int max);
 // a PNG / JPEG as RGBA, LIBRARY_ICON x LIBRARY_ICON; NULL when it isn't one
 #define LIBRARY_ICON 256
 uint8_t *library_icon_decode(const uint8_t *data, size_t len);

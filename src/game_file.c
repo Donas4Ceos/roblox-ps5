@@ -892,6 +892,62 @@ long long library_version_code(const char *path) {
     return vc;
 }
 
+int apk_split_info(const char *path, char *split, size_t sn, char *pkg, size_t pn, long long *vc) {
+    if (split && sn) split[0] = 0;
+    if (pkg && pn) pkg[0] = 0;
+    if (vc) *vc = 0;
+    zip z;
+    if (zip_open(&z, path) != 0) return -1;
+    size_t xl = 0;
+    uint8_t *x = zip_get(&z, "AndroidManifest.xml", 4 << 20, &xl);
+    zip_close(&z);
+    if (!x) return -1;
+    char s[128];
+    if (pkg && pn) axml_attr(x, xl, "package", pkg, pn, NULL);
+    if (vc) {
+        long num = 0;
+        char txt[32];
+        if (axml_attr(x, xl, "versionCode", txt, sizeof(txt), &num)) *vc = txt[0] ? strtoll(txt, NULL, 10) : num;
+    }
+    const int is_split = axml_attr(x, xl, "split", s, sizeof(s), NULL) && s[0];
+    if (is_split && split && sn) snprintf(split, sn, "%s", s);
+    free(x);
+    return is_split;
+}
+
+int library_loose_splits(const char *base_path, char paths[][256], char names[][64], int max) {
+    char pkg[128];
+    long long vc = 0;
+    if (apk_split_info(base_path, NULL, 0, pkg, sizeof(pkg), &vc) != 0 || !pkg[0]) return 0;
+    char folder[256];
+    snprintf(folder, sizeof(folder), "%s", base_path);
+    char *slash = strrchr(folder, '/');
+    if (!slash) return 0;
+    *slash = 0;
+    DIR *d = opendir(folder);
+    if (!d) return 0;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && n < max) {
+        if (!ends_with(e->d_name, ".apk")) continue;
+        char path[256], split[64], spkg[128];
+        if (snprintf(path, sizeof(path), "%s/%s", folder, e->d_name) >= (int)sizeof(path)) continue;
+        if (!strcmp(path, base_path)) continue;
+        long long svc = 0;
+        if (apk_split_info(path, split, sizeof(split), spkg, sizeof(spkg), &svc) != 1) continue;
+        if (strcmp(spkg, pkg)) continue;                // another game's piece
+        if (vc && svc && vc != svc) {                   // the same game, another version
+            droid_log("apk: %s is a piece of version %lld, not %lld: left out", e->d_name, svc, vc);
+            continue;
+        }
+        snprintf(paths[n], sizeof(paths[0]), "%s", path);
+        snprintf(names[n], sizeof(names[0]), "%s", split);
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+
 static int add_game(lib_game *games, int n, int max, const char *path, const char *dir_override) {
     if (n >= max) return n;
     struct stat st;
@@ -947,6 +1003,12 @@ static int scan_folder(const char *folder, lib_game *games, int n, int max) {
             continue;
         char path[300];
         snprintf(path, sizeof(path), "%s/%s", folder, e->d_name);
+        // a split APK put in loose (config.arm64_v8a, a language, ...) is only a piece of a game:
+        // it goes in with its base (library_loose_splits), it isn't a game of its own
+        if (ends_with(e->d_name, ".apk") && apk_split_info(path, NULL, 0, NULL, 0, NULL) == 1) {
+            droid_log("game: %s is a split APK (a piece of a game), not a game", e->d_name);
+            continue;
+        }
         n = add_game(games, n, max, path, NULL);
     }
     closedir(d);
