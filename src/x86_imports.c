@@ -541,6 +541,72 @@ static int fix_put(uint8_t *slack, size_t len, size_t *used, uint64_t fn) {
     *used += (need + 15) & ~(size_t)15;
     return at;
 }
+// ---- the library's thread id: %fs:0 -------------------------------------------------------------
+// Bionic's x86-64 TLS keeps a pointer to itself at %fs:0; Roblox's allocator (mimalloc) reads it as
+// the thread's id (7 places: mov / cmp / xor with %fs:0x0). On the console %fs:0 reads 0 in every
+// thread (stage 6's sixth run logged it): every thread was the same "thread" to the allocator, which
+// then shared one heap between all of them - garbage pointers in several threads at once. Each such
+// instruction (9 bytes: 64, REX, 8b/33/3b, modrm with [disp32], 25, 00 00 00 00) becomes a call
+// to a stub of its own: all registers and the flags kept, pthread_self() as the value, then the
+// instruction's own operation on it (its register, its flags) from the stack.
+static int fs0_put(uint8_t *slack, size_t len, size_t *used, uint8_t rex, uint8_t op, uint8_t modrm) {
+    static const uint8_t head[] = {
+        0x48, 0x83, 0xEC, 0x08,                                     // sub rsp, 8 (the value's slot)
+        0x9C,                                                       // pushfq
+        0x50, 0x51, 0x52, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51,       // push rax, rcx, rdx, rsi, rdi, r8, r9
+        0x41, 0x52, 0x41, 0x53,                                     // push r10, r11
+        0x49, 0x89, 0xE3,                                           // mov r11, rsp
+        0x48, 0x83, 0xE4, 0xF0,                                     // and rsp, -16
+        0x41, 0x53, 0x41, 0x53,                                     // push r11 (twice: aligned)
+        0x48, 0xB8,                                                 // mov rax, imm64
+    };
+    static const uint8_t mid[] = {
+        0xFF, 0xD0,                                                 // call rax
+        0x41, 0x5B, 0x41, 0x5B,                                     // pop r11 (twice)
+        0x4C, 0x89, 0xDC,                                           // mov rsp, r11
+        0x48, 0x89, 0x44, 0x24, 0x50,                               // mov [rsp + 80], rax
+        0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58,             // pop r11, r10, r9, r8
+        0x5F, 0x5E, 0x5A, 0x59, 0x58,                               // pop rdi, rsi, rdx, rcx, rax
+        0x9D,                                                       // popfq
+    };
+    static const uint8_t tail[] = {
+        0x48, 0x8D, 0x64, 0x24, 0x08,                               // lea rsp, [rsp + 8] (flags kept)
+        0xC3,                                                       // ret
+    };
+    const size_t need = sizeof head + 8 + sizeof mid + 4 + sizeof tail;
+    if (*used + need > len) return -1;
+    const int at = (int)*used;
+    uint8_t *p = slack + *used;
+    const uint64_t fn = (uint64_t)(uintptr_t)pthread_self;
+    memcpy(p, head, sizeof head), p += sizeof head;
+    memcpy(p, &fn, 8), p += 8;
+    memcpy(p, mid, sizeof mid), p += sizeof mid;
+    *p++ = rex & ~0x03, *p++ = op, *p++ = (uint8_t)((modrm & 0x38) | 0x04), *p++ = 0x24; // op reg, [rsp]
+    memcpy(p, tail, sizeof tail);
+    *used += (need + 15) & ~(size_t)15;
+    return at;
+}
+// the reads of %fs:0 in [c, c + n): each one a call to its stub; how many
+static int fs0_fix(uint8_t *c, size_t n, uint8_t *slack, size_t len, size_t *used) {
+    int fixed = 0;
+    for (size_t k = 0; k + 9 <= n; k++) {
+        if (c[k] != 0x64 || (c[k + 1] & 0xF8) != 0x48) continue;
+        const uint8_t op = c[k + 2], modrm = c[k + 3];
+        if (op != 0x8B && op != 0x33 && op != 0x3B) continue;
+        if ((modrm & 0xC7) != 0x04 || c[k + 4] != 0x25 || c[k + 5] || c[k + 6] || c[k + 7] || c[k + 8]) continue;
+        const int stub = fs0_put(slack, len, used, c[k + 1], op, modrm);
+        if (stub < 0) break;
+        const int64_t rel = (int64_t)((slack + stub) - (c + k + 5));
+        if (rel != (int32_t)rel) continue;
+        const int32_t r32 = (int32_t)rel;
+        c[k] = 0xE8;
+        memcpy(c + k + 1, &r32, 4);
+        c[k + 5] = 0x0F, c[k + 6] = 0x1F, c[k + 7] = 0x40, c[k + 8] = 0x00; // nopl 0(%rax)
+        fixed++;
+        k += 8;
+    }
+    return fixed;
+}
 static void x86_fixup(uint8_t *base, uint64_t lo, const void *phdrs, int phnum, uint8_t *slack, size_t slack_len) {
     const struct { uint32_t type, flags; uint64_t off, vaddr, paddr, filesz, memsz, align; } *ph = phdrs;
     size_t used = 0;
@@ -569,6 +635,11 @@ static void x86_fixup(uint8_t *base, uint64_t lo, const void *phdrs, int phnum, 
         }
     }
     droid_log("x86: %d of its own system calls (gettid / getpid) turned into calls, %d others left", fixed, left);
+    int fs0 = 0;
+    for (int i = 0; i < phnum; i++)
+        if (ph[i].type == 1 && (ph[i].flags & 1))
+            fs0 += fs0_fix(base + (ph[i].vaddr - lo), ph[i].filesz, slack, slack_len, &used);
+    droid_log("x86: %d reads of %%fs:0 (bionic's thread pointer, the allocator's thread id) turned into calls", fs0);
 }
 
 // ---- crash diagnosis: every function import through a stub that notes it in a ring -------------

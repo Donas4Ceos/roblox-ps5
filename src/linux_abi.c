@@ -3576,6 +3576,15 @@ static void *l_mmap(void *addr, size_t len, int prot, int flags, int fd, long of
     // A file (IL2CPP's global-metadata.dat ...): read into our own memory, never a
     // host file mapping (a title's file mmap isn't to be trusted). Read-only use only.
     int file = !(flags & L_MAP_ANON) && fd >= 0 && !(flags & L_MAP_FIXED) && !getenv("DROID_HOST_MMAP");
+    // X86Native: a big shared, writable file mapping (Roblox's memProfStorage*.json: 1.2 GB) can only be a
+    // copy in direct memory here, never written back - refused as Linux would without the memory; the game
+    // logs it and goes on without (it checks MAP_FAILED). The ARM path never asked for it.
+    extern int droid_x86_game;
+    if (droid_x86_game && file && (prot & 2) && (flags & 1) && len >= (256u << 20)) {
+        droid_log("mmap file: fd %d, %zu MB shared and writable: refused (ENOMEM)", fd, len >> 20);
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
     struct stat fst;
     int cacheable = file && !(prot & 2) && fstat(fd, &fst) == 0;
     if (cacheable) {

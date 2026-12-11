@@ -237,6 +237,17 @@ como `arm_pthread_create`, se crean con un atributo propio del host (8 MB de pil
 juego si es más, y el mismo detached/joinable). El log dice por hilo `x86: thread in: pthread ...,
 fs:0 ..., its keys at ...` para comprobar que cada uno tiene su TLS.
 
+Sexta prueba (047f12f): cada hilo tiene su TLS (las claves en direcciones distintas) y ya no hubo
+cierres en grupo; pasó DataModelPatch. Pero el log mostró `fs:0 0` en todos los hilos: bionic
+x86-64 deja en `%fs:0` un puntero a sí mismo y el allocator de Roblox (mimalloc) lo usa como id de
+hilo, en 7 instrucciones (`mov`/`cmp`/`xor` con `%fs:0x0`). Con 0 en todos, para el allocator todos
+los hilos son el mismo y comparten un heap sin locks. Al cargar, `fs0_fix` cambia cada una por una
+llamada a un stub propio que guarda todos los registros y las flags, toma `pthread_self()` y hace
+la misma operación (su registro, sus flags); el test lo prueba con las tres formas. Además, con
+X86Native un mmap de archivo compartido y escribible de 256 MB o más (memProfStorage.json pidió
+1.2 GB) se rechaza con ENOMEM: aquí solo podría ser una copia que nunca se escribe al archivo, y
+Roblox sigue sin él.
+
 Argumentos opcionales: `X86Native notrace` quita el anillo de imports (más rápido, pero un CRASH ya
 no dice qué import se llamó al final); `X86Native /otra/ruta/libroblox.so` usa otro archivo.
 

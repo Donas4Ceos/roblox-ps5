@@ -91,6 +91,51 @@ static int depth(int n) {
     if (n == 0) x86_longjmp(jb, 7);
     return depth(n - 1) + 1;
 }
+// (out of main: its frame is the setjmp test's, ASan's fake stack and a longjmp don't mix with a big one)
+__attribute__((noinline)) static void later_checks(void) {
+    {   // the crash report: this thread's own calls, the rbp chain followed to its end
+        static uint64_t fake[2048];
+        fake[0] = (uint64_t)(uintptr_t)&fake[4], fake[1] = 0x1111;
+        fake[4] = 0, fake[5] = 0x2222;
+        report_frames = report_mine = 0;
+        x86_crash_report(0x10, fake, (uint64_t)(uintptr_t)fake, report_line);
+        CHECK(report_frames == 2 && report_mine == 2, "crash report: 2 frames, this thread's 2 imports");
+    }
+    {   // our own thread keys: per thread, destructors at the end of a thread made through x_pthread_create
+        CHECK(x_pthread_key_create(&key_a, key_dtor) == 0, "pthread_key_create");
+        x_pthread_setspecific(key_a, (void *)0x77);
+        pthread_t th;
+        void *ret = (void *)9;
+        CHECK(x_pthread_create(&th, NULL, key_thread, NULL) == 0 && pthread_join(th, &ret) == 0 && ret == NULL,
+              "a key's value is per thread");
+        CHECK(dtor_runs == 1, "the key's destructor ran when the thread ended");
+        CHECK(x_pthread_getspecific(key_a) == (void *)0x77, "this thread's value kept");
+        CHECK(x_pthread_key_delete(key_a) == 0, "pthread_key_delete");
+    }
+    {   // %fs:0 reads (mov / cmp / xor) as calls to stubs giving pthread_self(), registers and flags kept
+        uint8_t *code = droid_jit_alloc(0x10000);
+        static const uint8_t f_mov[] = { 0x41, 0x57,                                // push %r15 (callee-saved)
+                                         0x64, 0x4C, 0x8B, 0x3C, 0x25, 0, 0, 0, 0,  // mov %fs:0, %r15
+                                         0x4C, 0x89, 0xF8, 0x41, 0x5F, 0xC3 };      // mov %r15, %rax; pop %r15; ret
+        static const uint8_t f_cmp[] = { 0x48, 0x89, 0xF8,                          // mov %rdi, %rax
+                                         0x64, 0x48, 0x3B, 0x04, 0x25, 0, 0, 0, 0,  // cmp %fs:0, %rax
+                                         0x0F, 0x94, 0xC0, 0x48, 0x0F, 0xB6, 0xC0, 0xC3 }; // sete al; movzx; ret
+        static const uint8_t f_xor[] = { 0x48, 0x89, 0xF8,                          // mov %rdi, %rax
+                                         0x64, 0x48, 0x33, 0x04, 0x25, 0, 0, 0, 0,  // xor %fs:0, %rax
+                                         0xC3 };
+        memcpy(code, f_mov, sizeof f_mov), memcpy(code + 64, f_cmp, sizeof f_cmp), memcpy(code + 128, f_xor, sizeof f_xor);
+        size_t used = 0;
+        const int n = fs0_fix(code, 192, code + 0x1000, 0x1000, &used);
+        CHECK(n == 3 && code[2] == 0xE8, "%fs:0 reads found and patched");
+        const uint64_t me = (uint64_t)(uintptr_t)pthread_self();
+        uint64_t (*g_mov)(void) = (uint64_t (*)(void))(void *)code;
+        uint64_t (*g_cmp)(uint64_t) = (uint64_t (*)(uint64_t))(void *)(code + 64);
+        uint64_t (*g_xor)(uint64_t) = (uint64_t (*)(uint64_t))(void *)(code + 128);
+        CHECK(g_mov() == me, "mov %fs:0 gives pthread_self()");
+        CHECK(g_cmp(me) == 1 && g_cmp(me + 8) == 0, "cmp %fs:0 sets the flags");
+        CHECK(g_xor(me ^ 0x55) == 0x55, "xor %fs:0");
+    }
+}
 int main(void) {
     volatile int pass = 0;
     const int r = x86_setjmp(jb);
@@ -138,25 +183,7 @@ int main(void) {
     CHECK(f_sum(3, 4, 5, 6) == 15, "a traced vararg import works");
     CHECK(ring_pos == 2 && !strcmp(traced_name[(uint32_t)ring[0]], "add3") && !strcmp(traced_name[(uint32_t)ring[1]], "sum_va"), "the ring notes the calls");
     CHECK((uint32_t)(ring[0] >> 32) == this_thread_tag() && this_thread_tag() != 0, "each entry names its thread");
-    {   // the crash report: this thread's own calls, the rbp chain followed to its end
-        static uint64_t fake[2048];
-        fake[0] = (uint64_t)(uintptr_t)&fake[4], fake[1] = 0x1111;
-        fake[4] = 0, fake[5] = 0x2222;
-        report_frames = report_mine = 0;
-        x86_crash_report(0x10, fake, (uint64_t)(uintptr_t)fake, report_line);
-        CHECK(report_frames == 2 && report_mine == 2, "crash report: 2 frames, this thread's 2 imports");
-    }
-    {   // our own thread keys: per thread, destructors at the end of a thread made through x_pthread_create
-        CHECK(x_pthread_key_create(&key_a, key_dtor) == 0, "pthread_key_create");
-        x_pthread_setspecific(key_a, (void *)0x77);
-        pthread_t th;
-        void *ret = (void *)9;
-        CHECK(x_pthread_create(&th, NULL, key_thread, NULL) == 0 && pthread_join(th, &ret) == 0 && ret == NULL,
-              "a key's value is per thread");
-        CHECK(dtor_runs == 1, "the key's destructor ran when the thread ended");
-        CHECK(x_pthread_getspecific(key_a) == (void *)0x77, "this thread's value kept");
-        CHECK(x_pthread_key_delete(key_a) == 0, "pthread_key_delete");
-    }
+    later_checks();
     so_import_is_data = 1;
     CHECK(x86_import_traced("add3") == (void *)add3, "data imports are not wrapped");
     so_import_is_data = 0;
