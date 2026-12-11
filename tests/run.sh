@@ -9,7 +9,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cc=${CC:-cc}
 export MBEDTLS_SRC=${MBEDTLS_SRC:-$HOME/.cache/hydroid-mbedtls/src} MBEDTLS_OUT=${MBEDTLS_OUT:-$HOME/.cache/hydroid-mbedtls/out}
-CC=$cc bash "$repo/third_party/build-mbedtls.sh" pc >/dev/null
+# (a path: build-mbedtls.sh names its own compile function cc, which a bare "cc" would call again)
+CC=$(command -v "$cc") bash "$repo/third_party/build-mbedtls.sh" pc >/dev/null
 mbed="-I$MBEDTLS_SRC/include -DMBEDTLS_USER_CONFIG_FILE=\"mbedtls_hydroid.h\""
 mbed_lib=$MBEDTLS_OUT/pc/libmbedtls_all.a
 build() { # build <out> <sources...>
