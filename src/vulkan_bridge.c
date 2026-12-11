@@ -1529,6 +1529,7 @@ static void idle_stop(void) {
 // (timeout) or DEVICE LOST. Once, then every 2 s while it lasts.
 static volatile double x86_last_present;
 static pthread_t x86_present_thread;
+pthread_t droid_x86_present_thread; // (x86_imports.c's X86Prof: the same)
 static void *x86_frame_watch(void *arg) {
     scaled_chain *c = arg;
     VkDevice dev = c->dev;
@@ -1649,7 +1650,7 @@ static VkResult VKAPI_CALL b_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR
     {
         extern int droid_x86_game;
         x86_last_present = pace_now();
-        x86_present_thread = pthread_self();
+        x86_present_thread = droid_x86_present_thread = pthread_self();
         static int watching;
         if (droid_x86_game && c && !watching++) {
             pthread_t w;

@@ -1,5 +1,6 @@
 // src/x86_imports.c on the host (x86-64): its setjmp / longjmp, the system-call fixup (a "mov $186,
 // %eax; syscall" in code made here, called after the fixup) and the struct stat conversion.
+#include <pthread.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -48,6 +49,7 @@ int droid_system_property_get(const char *n, char *v) { (void)n; v[0] = 0; retur
 long droid_arm64_syscall(long n, long a, long b, long c, long d, long e, long f) { (void)a, (void)b, (void)c, (void)d, (void)e, (void)f; return 1000 + n; }
 int droid_epoll_ctl(int epfd, int op, int fd, const void *ev) { (void)epfd, (void)op, (void)fd, (void)ev; return 0; }
 int droid_epoll_wait(int epfd, void *out, int max, int timeout_ms) { (void)epfd, (void)out, (void)max, (void)timeout_ms; return 0; }
+pthread_t droid_x86_present_thread;
 void *vk_bridge_dlsym(const char *name) { return !strcmp(name, "vkGetInstanceProcAddr") ? (void *)0x1234 : NULL; }
 #include "../src/x86_imports.c"
 

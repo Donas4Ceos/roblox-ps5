@@ -390,3 +390,9 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 - Los fps no cambiaron de forma clara: el juego sostenido va a 59–60 y las caídas llegan en ráfagas (ventanas de 51, 106 y 183 frames entre los 160 y 192 s). La comparación con la prueba 20 no es justa: allí el usuario jugaba y aquí nadie tocaba el control.
 - Siguiente: `X86Prof` en tools.txt (junto a X86Native). Un hilo nuestro manda SIGPROF a los hilos de la librería por turno, uno cada 250 µs, y anota dónde está cada uno (su rip y la primera dirección de libroblox en su cadena de frames). No cuenta los que duermen en libkernel. En cada ventana de 5 s con menos de 250 frames, el log da los 20 sitios más ocupados (`x86 prof:`).
 - Además se probará `X86Native notrace`: el anillo de rastreo de imports hace un `lock xadd` en un contador compartido en cada llamada de cada hilo (pthread_mutex_lock/unlock, getspecific… cientos de miles por segundo).
+
+### Prueba 22 (dea5b23): las caídas son esperas, no CPU; el atasco del arranque es intermitente
+
+- A (`X86Native notrace`): se quedó en 0 frames tras el arranque, como en las pruebas 17 y 18. B (`notrace` + `X86Prof`): 0 frames entre los 17 y 75 s, y luego se recuperó solo. Entró a la place, hizo el teleport y de 130 a 223 s fue casi perfecto (23 ventanas de 268–300 frames).
+- X86Prof: en las 18 ventanas con caída, del 97 al 99,9 % de las muestras están dormidas en libkernel; no hay un sitio que domine. Las caídas son esperas.
+- Siguiente: X86Prof también cuenta las muestras dormidas del hilo que presenta, por la dirección de libroblox desde la que espera (`the presenting thread asleep, waiting from …`).

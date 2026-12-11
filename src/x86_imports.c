@@ -1039,7 +1039,7 @@ void x86_dump_threads(pthread_t mark, void (*out)(const char *line, int n)) {
 // sits in libkernel (asleep in a wait: no CPU). Each 5 s window (vulkan_bridge.c's frame histogram)
 // x86_prof_window says the 20 busiest places when the frames dropped, and starts again.
 #define XP_SLOTS 2048
-static struct { uint64_t self, caller; unsigned n; } xp[XP_SLOTS];
+static struct { uint64_t self, caller, thread; unsigned n; } xp[XP_SLOTS]; // (self 1: asleep in libkernel)
 static volatile unsigned xp_total, xp_asleep;
 static int xp_on;
 static inline int xp_in_lib(uint64_t a) {
@@ -1057,18 +1057,22 @@ static void xp_handler(int sig, siginfo_t *si, void *ctx) {
     uint64_t rbp = (uint64_t)uc->uc_mcontext.mc_rbp;
 #endif
     __atomic_fetch_add(&xp_total, 1, __ATOMIC_RELAXED);
-    if (rip >= 0x800000000ull && rip < 0x800100000ull) { __atomic_fetch_add(&xp_asleep, 1, __ATOMIC_RELAXED); return; }
+    // asleep (in libkernel): counted by its thread and the library code that waits, so a drop shows
+    // what the presenting thread waits on (and the busy ones what they run)
+    const int asleep = rip >= 0x800000000ull && rip < 0x800100000ull;
+    if (asleep) __atomic_fetch_add(&xp_asleep, 1, __ATOMIC_RELAXED);
     uint64_t caller = xp_in_lib(rip) ? rip : 0;
-    for (int i = 0; i < 12 && !caller && rbp >= rsp && rbp < rsp + (1u << 20) && !(rbp & 7); i++) {
+    for (int i = 0; i < 16 && !caller && rbp >= rsp && rbp < rsp + (1u << 20) && !(rbp & 7); i++) {
         const uint64_t *f = (const uint64_t *)(uintptr_t)rbp;
         if (xp_in_lib(f[1])) caller = f[1];
         if (f[0] <= rbp) break;
         rbp = f[0];
     }
-    unsigned h = (unsigned)(((rip >> 4) ^ (caller >> 3) * 2654435761u) % XP_SLOTS);
+    const uint64_t self = asleep ? 1 : rip, th = asleep ? (uint64_t)(uintptr_t)pthread_self() : 0;
+    unsigned h = (unsigned)(((self >> 4) ^ (caller >> 3) * 2654435761u ^ (th >> 6)) % XP_SLOTS);
     for (int probe = 0; probe < 8; probe++, h = (h + 1) % XP_SLOTS) {
-        if (xp[h].n && (xp[h].self != rip || xp[h].caller != caller)) continue;
-        xp[h].self = rip, xp[h].caller = caller; // (one sampled thread at a time: no race on a slot)
+        if (xp[h].n && (xp[h].self != self || xp[h].caller != caller || xp[h].thread != th)) continue;
+        xp[h].self = self, xp[h].caller = caller, xp[h].thread = th; // (one sampled thread at a time)
         xp[h].n++;
         return;
     }
@@ -1099,10 +1103,22 @@ void x86_prof_window(int frames) {
     if (frames < 250) {
         const unsigned total = xp_total, asleep = xp_asleep;
         droid_log("x86 prof: %d frames in 5 s; %u samples, %u asleep in libkernel; the busiest:", frames, total, asleep);
+        extern pthread_t droid_x86_present_thread; // vulkan_bridge.c
+        for (int shown = 0; shown < 12; shown++) { // the presenting thread's waits: where it sleeps
+            int best = -1;
+            for (int i = 0; i < XP_SLOTS; i++)
+                if (xp[i].n && xp[i].self == 1 && xp[i].thread == (uint64_t)(uintptr_t)droid_x86_present_thread &&
+                    (best < 0 || xp[i].n > xp[best].n)) best = i;
+            if (best < 0) break;
+            char b[80];
+            x86_name_addr(b, sizeof b, xp[best].caller);
+            droid_log("x86 prof: %5u  the presenting thread asleep, waiting from %s", xp[best].n, xp[best].caller ? b : "?");
+            xp[best].n = 0;
+        }
         for (int shown = 0; shown < 20; shown++) {
             int best = -1;
             for (int i = 0; i < XP_SLOTS; i++)
-                if (xp[i].n && (best < 0 || xp[i].n > xp[best].n)) best = i;
+                if (xp[i].n && xp[i].self != 1 && (best < 0 || xp[i].n > xp[best].n)) best = i;
             if (best < 0) break;
             char a[80], b[80];
             x86_name_addr(a, sizeof a, xp[best].self);
