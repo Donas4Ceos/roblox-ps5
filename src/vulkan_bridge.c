@@ -1696,7 +1696,8 @@ static int pc_off(void) {
 }
 static void *pc_file_read(size_t *n) {
     char path[400];
-    FILE *f = fopen(game_path(path, sizeof path, "vk_pipeline_cache.bin"), "rb");
+    // data_path (game_data_dir): move_data_out() moves files out of game_dir on next launch (stage 34: pid 123 saw 0 KB)
+    FILE *f = fopen(data_path(path, sizeof path, "vk_pipeline_cache.bin"), "rb");
     *n = 0;
     if (!f) return NULL;
     fseek(f, 0, SEEK_END);
@@ -1729,7 +1730,7 @@ static void pc_save(int force) {
     pthread_mutex_unlock(&pc_lock);
     if (!d) return;
     char path[400], tmp[420];
-    game_path(path, sizeof path, "vk_pipeline_cache.bin");
+    data_path(path, sizeof path, "vk_pipeline_cache.bin");
     snprintf(tmp, sizeof tmp, "%s.new", path);
     FILE *f = fopen(tmp, "wb");
     if (f) {

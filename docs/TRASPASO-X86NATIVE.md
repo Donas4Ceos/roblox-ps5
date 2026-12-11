@@ -117,6 +117,8 @@ En orden (los detalles están en CAMBIOS-FORK.md):
 - EINTR en connect/poll y lista de hilos: `e597059`.
 - Caché de pipelines: `f3c5990` → `9892352`.
 - Close Game con aviso: `2cee127`.
+- Caché de pipelines del juego fusionada + vigilante menos intrusivo (≥3 s): `cc7862e`.
+- Caché de pipelines en `data_path` (evita que `move_data_out` la mueva al reabrir): siguiente commit.
 
 ## 8. Cómo documentar
 
