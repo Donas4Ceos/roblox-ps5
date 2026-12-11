@@ -202,9 +202,19 @@ static void xk_thread_end(void) { // POSIX: values set again by a destructor get
     }
 }
 typedef struct { void *(*start)(void *); void *arg; } x_thread_start;
+static uint32_t this_thread_tag(void);
 static void *x_thread_entry(void *p) {
     x_thread_start s = *(x_thread_start *)p;
     free(p);
+    static int told;
+    if (told++ < 16) {
+        uint64_t fs0 = 0;
+#if defined(__x86_64__)
+        __asm__ volatile("mov %%fs:0, %0" : "=r"(fs0));
+#endif
+        droid_log("x86: thread in: pthread %p, fs:0 %#llx, its keys at %p", (void *)pthread_self(),
+                  (unsigned long long)fs0, (void *)xk_val);
+    }
     void *r = s.start(s.arg);
     xk_thread_end();
     return r;
@@ -215,12 +225,29 @@ static int x_pthread_create(pthread_t *t, const void *attr, void *(*start)(void 
     x_thread_start *s = malloc(sizeof *s);
     if (!s) return 11;
     s->start = start, s->arg = arg;
-    const int r = pthread_create(t, (const pthread_attr_t *)attr, x_thread_entry, s);
+    // A host attribute of our own, as arm_pthread_create's: the game's (bionic's object, its own
+    // stack set through linux_abi) only says detached or not and its stack size. Stage 6's fifth run,
+    // threads made straight with the game's attribute: 5 of them crashed at once in the allocator
+    // with garbage pointers and the ring read every one of them as thread 0 (fs:0 empty).
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    int detach = PTHREAD_CREATE_JOINABLE;
+    size_t want = 0;
+    if (attr) {
+        pthread_attr_getdetachstate((const pthread_attr_t *)attr, &detach);
+        pthread_attr_getstacksize((const pthread_attr_t *)attr, &want);
+    }
+    pthread_attr_setdetachstate(&a, detach);
+    const size_t stack = want > (8u << 20) ? (want + 0xFFFF) & ~(size_t)0xFFFF : 8u << 20;
+    pthread_attr_setstacksize(&a, stack);
+    const int r = pthread_create(t, &a, x_thread_entry, s);
+    pthread_attr_destroy(&a);
     if (r) free(s);
     static int told;
     if (told++ < 64)
-        droid_log("x86: thread %d: start libroblox+%#llx, arg %p, attr %p -> %d", told,
-                  (unsigned long long)((uint64_t)(uintptr_t)start - (x86_mod ? x86_mod->bias : 0)), arg, attr, r);
+        droid_log("x86: thread %d: start libroblox+%#llx, arg %p, %s, stack %zu KB (asked %zu KB) -> %d", told,
+                  (unsigned long long)((uint64_t)(uintptr_t)start - (x86_mod ? x86_mod->bias : 0)), arg,
+                  detach == PTHREAD_CREATE_DETACHED ? "detached" : "joinable", stack >> 10, want >> 10, r);
     return r;
 }
 static void x_pthread_exit(void *v) {

@@ -228,6 +228,15 @@ su primer `pthread_setspecific`, que iba directo al de la consola. Ahora las cla
 librería x86 son propias, como en la ruta ARM: 256 claves, valores en TLS de Hydroid, y los
 destructores corren al terminar el hilo (`x_thread_entry`) o en `pthread_exit`.
 
+Quinta prueba (a8d087b): las claves propias funcionaron y el arranque llegó a DataModelPatch y al
+"Hello World" del FLog; luego 5 hilos se cayeron a la vez dentro del allocator de Roblox con
+punteros basura, y el anillo vio a todos como "thread 0" (su `%fs:0` en 0). El allocator usa
+`%fs:0` como id de hilo; si vale lo mismo en todos los hilos, comparten su heap. Los hilos se
+creaban con el atributo de pthread del juego tal cual (su pila puesta por `linux_abi.c`). Ahora,
+como `arm_pthread_create`, se crean con un atributo propio del host (8 MB de pila o lo que pida el
+juego si es más, y el mismo detached/joinable). El log dice por hilo `x86: thread in: pthread ...,
+fs:0 ..., its keys at ...` para comprobar que cada uno tiene su TLS.
+
 Argumentos opcionales: `X86Native notrace` quita el anillo de imports (más rápido, pero un CRASH ya
 no dice qué import se llamó al final); `X86Native /otra/ruta/libroblox.so` usa otro archivo.
 
