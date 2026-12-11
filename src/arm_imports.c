@@ -1913,7 +1913,7 @@ static void fx_setup(void) {
 // `val` waiters of that word only. Linux's semantics, bitsets aside (a wake reaches every mask: a
 // spurious wake, allowed).
 #define XFX_BUCKETS 1024
-typedef struct xfx_node { struct xfx_node *next; const int *addr; int val, woken; pthread_cond_t cv; } xfx_node;
+typedef struct xfx_node { struct xfx_node *next; const int *addr; int val, woken; unsigned long thread; double since; pthread_cond_t cv; } xfx_node;
 static struct { pthread_mutex_t m; xfx_node *head; } xfx[XFX_BUCKETS];
 static pthread_once_t xfx_once = PTHREAD_ONCE_INIT;
 static void xfx_init(void) {
@@ -1975,6 +1975,12 @@ static long xfx_wait(int *uaddr, int op, int cmd, int val, const struct timespec
         errno = EAGAIN;
         return -1;
     }
+    {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        me->since = now.tv_sec + now.tv_nsec / 1e9;
+        me->thread = (unsigned long)(uintptr_t)pthread_self();
+    }
     me->addr = uaddr, me->val = val, me->woken = 0, me->next = xfx[b].head, xfx[b].head = me;
     int rc = 0;
     while (!me->woken && rc != ETIMEDOUT)
@@ -2019,12 +2025,18 @@ static long xfx_wake_op(int *uaddr, int val, int val2, int *uaddr2, int val3) {
 // slept on is a wake that never came
 static void xfx_report(void) {
     pthread_once(&xfx_once, xfx_init);
-    int n = 0, lost = 0;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    const double now = t.tv_sec + t.tv_nsec / 1e9;
+    int n = 0, lost = 0, long_told = 0;
     for (int b = 0; b < XFX_BUCKETS; b++) {
         pthread_mutex_lock(&xfx[b].m);
         for (xfx_node *w = xfx[b].head; w; w = w->next) {
             n++;
             const int word = __atomic_load_n(w->addr, __ATOMIC_SEQ_CST);
+            if (now - w->since >= 2.0 && long_told++ < 40) // (each sleeper of 2 s or more: its word and thread)
+                droid_log("futex: thread %#lx asleep %.1f s on %p (word %d, slept on %d)", w->thread, now - w->since,
+                          (void *)w->addr, word, w->val);
             if (word != w->val && lost++ < 8)
                 droid_log("futex: an x86 wait on %p sleeps on: word %d, was %d - CHANGED, no wake came", (void *)w->addr, word, w->val);
         }

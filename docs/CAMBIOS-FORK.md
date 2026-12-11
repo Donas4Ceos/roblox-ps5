@@ -396,3 +396,10 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 - A (`X86Native notrace`): se quedó en 0 frames tras el arranque, como en las pruebas 17 y 18. B (`notrace` + `X86Prof`): 0 frames entre los 17 y 75 s, y luego se recuperó solo. Entró a la place, hizo el teleport y de 130 a 223 s fue casi perfecto (23 ventanas de 268–300 frames).
 - X86Prof: en las 18 ventanas con caída, del 97 al 99,9 % de las muestras están dormidas en libkernel; no hay un sitio que domine. Las caídas son esperas.
 - Siguiente: X86Prof también cuenta las muestras dormidas del hilo que presenta, por la dirección de libroblox desde la que espera (`the presenting thread asleep, waiting from …`).
+
+### Prueba 23 (abe5bd6): el hilo que presenta duerme en un futex sin cambios
+
+- Hubo otra vez atasco al arrancar (0 frames de 21 a 50 s, recuperado solo). Luego entró a la place y teleportó; dentro del juego, casi todas las ventanas tienen 288–300 frames.
+- X86Prof: en el atasco, el 100 % de las muestras del hilo que presenta están dormidas en libroblox+0x2c38a26 (el `syscall(futex)` sin timeout del planificador de trabajos). En las caídas dentro del juego también salen +0x2694e94, +0x1be059f y +0x266be33.
+- La simbolización mostró `arm_futex_real` en ese wait, pero es el futex x86 nuevo (`xfx_futex`, en línea dentro de `arm_futex_real`). El informe dice "0 lost": nadie cambió la palabra en la que duerme. Mientras tanto, cuatro workers se despiertan entre ellos cientos de veces por segundo.
+- Siguiente: el informe lista cada espera x86 de 2 s o más, con su hilo, su dirección y su palabra (`futex: thread … asleep … on …`). Con las cuentas por palabra se ve si alguien toca esa dirección.
