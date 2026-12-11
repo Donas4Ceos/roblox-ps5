@@ -196,8 +196,8 @@ GameActivity que usa la versión ARM (`gameactivity_run`). Para eso, con `droid_
   la pila, los float en xmm0-7. Así funcionan sin cambios el toque, `nativePassInput` y
   `nativePassCurrentDisplayRefreshRate`.
 - `arm_callback` y `arm_callback_guest` devuelven el mismo puntero (ya es código nativo).
-- `arm_jni_env()` / `arm_java_vm()` devuelven el JNIEnv y JavaVM de FalsoJNI (los callbacks de la
-  capa Java usan esos).
+- `arm_jni_env()` / `arm_java_vm()` devuelven el JNIEnv y JavaVM x86 (las mismas funciones que
+  la ruta ARM, sin thunks); los callbacks de la capa Java y el host de GameActivity usan esos.
 - Vulkan: `dlsym(libvulkan.so, "vk...")` pasa por el puente (`vk_bridge_dlsym`), que en este modo
   entrega las funciones del host directamente, sin thunks ARM y sin anular el allocator.
 
@@ -207,6 +207,13 @@ NativeSettingsInterface; luego se cerró dentro de Hydroid porque `__vsnprintf_c
 `__vsnprintf_chk`, `__vsprintf_chk`, `__snprintf_chk`, `__sprintf_chk`, `printf` y `vprintf`, y el test
 comprueba que todas las funciones con va_list o `...` que importa Roblox salen de esa tabla (las
 demás que usa, como `fprintf`, `syslog` o `__android_log_print`, ya son C variádico del host).
+
+Segunda prueba (4a590bd): pasó el printf y llegó a `nativeSetAssetPath` y
+`nativeEnableVersionBFlagCache`; se cerró en 0x42424242 tras `Unknown field name "osVersion"`.
+FalsoJNI responde lo desconocido con ese relleno y luego lo lee; la ruta ARM no lo ve porque sus
+funciones JNI (`arm_imports.c`) lo filtran. Ahora el código x86 recibe la misma tabla
+(`x86_jni_setup`: las funciones de la ARM sin thunks, y las `...V` con el va_list del host), un
+JNIEnv por hilo como en ARM, y su propio JavaVM (`AttachCurrentThread`/`GetEnv`/`GetJavaVM`).
 
 Argumentos opcionales: `X86Native notrace` quita el anillo de imports (más rápido, pero un CRASH ya
 no dice qué import se llamó al final); `X86Native /otra/ruta/libroblox.so` usa otro archivo.

@@ -756,6 +756,7 @@ static int arm_scandir(const char *path, void ***out, uint64_t keep, uint64_t or
 // Call*MethodV get an ARM va_list: the method's signature (seen at GetMethodID)
 // says which argument is which class, so it becomes an x86-64 one.
 
+extern int droid_x86_game; // x86_imports.c: X86Native - the game's code is native x86-64
 static struct JNINativeInterface arm_jni_iface;
 static JNIEnv arm_env_obj = &arm_jni_iface;
 static struct JNIInvokeInterface arm_vm_iface;
@@ -1521,6 +1522,113 @@ static jint arm_GetEnv(JavaVM *vm, void **env, jint version) {
     SET(arm_jni_iface, CallStatic##N##MethodV, arm_CallStatic##N##MethodV);           \
     SET(arm_jni_iface, CallStatic##N##MethodA, arm_CallStatic##N##MethodA)
 
+// ---- X86Native: the same Java answers for native x86-64 code -------------------------------------
+// FalsoJNI's own table answers an unknown field / class with its placeholders (0x42424242) and then
+// reads them; the wrappers above don't (the ARM path's "[JNI error] ... Undefined fieldID" and on).
+// The x86 table is the ARM one's functions without the thunks; only the ...V forms differ: their
+// va_list is the host's own here, not an AArch64 one. Per thread, as the ARM env (Roblox hooks it).
+static struct JNINativeInterface x86_jni_iface;
+static JNIEnv x86_env_obj = &x86_jni_iface;
+static struct JNIInvokeInterface x86_vm_iface;
+static JavaVM x86_vm_obj = &x86_vm_iface;
+#define X86_JNI_T(N, T)                                                                              \
+    static T x86_Call##N##MethodV(JNIEnv *e, jobject o, jmethodID m, va_list ap) {                 \
+        if (java_is_ours(m)) {                                                                       \
+            jvalue a[MAX_ARGS];                                                                      \
+            jv_from_host(m, ap, a);                                                                  \
+            return arm_Call##N##MethodA(e, o, m, a);                                                 \
+        }                                                                                            \
+        return HOST->Call##N##MethodV(&jni, o, m, ap);                                               \
+    }                                                                                                \
+    static T x86_CallStatic##N##MethodV(JNIEnv *e, jclass c, jmethodID m, va_list ap) {            \
+        if (java_is_ours(m)) {                                                                       \
+            jvalue a[MAX_ARGS];                                                                      \
+            jv_from_host(m, ap, a);                                                                  \
+            return arm_CallStatic##N##MethodA(e, c, m, a);                                           \
+        }                                                                                            \
+        return HOST->CallStatic##N##MethodV(&jni, c, m, ap);                                         \
+    }                                                                                                \
+    static T x86_CallNonvirtual##N##MethodV(JNIEnv *e, jobject o, jclass c, jmethodID m, va_list ap) { \
+        if (java_is_ours(m)) {                                                                       \
+            jvalue a[MAX_ARGS];                                                                      \
+            jv_from_host(m, ap, a);                                                                  \
+            return arm_CallNonvirtual##N##MethodA(e, o, c, m, a);                                    \
+        }                                                                                            \
+        return HOST->CallNonvirtual##N##MethodV(&jni, o, c, m, ap);                                  \
+    }
+X86_JNI_T(Object, jobject)
+X86_JNI_T(Boolean, jboolean)
+X86_JNI_T(Byte, jbyte)
+X86_JNI_T(Char, jchar)
+X86_JNI_T(Short, jshort)
+X86_JNI_T(Int, jint)
+X86_JNI_T(Long, jlong)
+X86_JNI_T(Float, jfloat)
+X86_JNI_T(Double, jdouble)
+static void x86_CallVoidMethodV(JNIEnv *e, jobject o, jmethodID m, va_list ap) {
+    if (java_is_ours(m)) {
+        jvalue a[MAX_ARGS];
+        jv_from_host(m, ap, a);
+        arm_CallVoidMethodA(e, o, m, a);
+        return;
+    }
+    HOST->CallVoidMethodV(&jni, o, m, ap);
+}
+static void x86_CallStaticVoidMethodV(JNIEnv *e, jclass c, jmethodID m, va_list ap) {
+    if (java_is_ours(m)) {
+        jvalue a[MAX_ARGS];
+        jv_from_host(m, ap, a);
+        arm_CallStaticVoidMethodA(e, c, m, a);
+        return;
+    }
+    HOST->CallStaticVoidMethodV(&jni, c, m, ap);
+}
+static void x86_CallNonvirtualVoidMethodV(JNIEnv *e, jobject o, jclass c, jmethodID m, va_list ap) {
+    if (java_is_ours(m)) {
+        jvalue a[MAX_ARGS];
+        jv_from_host(m, ap, a);
+        arm_CallNonvirtualVoidMethodA(e, o, c, m, a);
+        return;
+    }
+    HOST->CallNonvirtualVoidMethodV(&jni, o, c, m, ap);
+}
+static jobject x86_NewObjectV(JNIEnv *e, jclass c, jmethodID m, va_list ap) {
+    if (java_is_ours(m)) {
+        jvalue a[MAX_ARGS];
+        jv_from_host(m, ap, a);
+        return arm_NewObjectA(e, c, m, a);
+    }
+    return HOST->NewObjectV(&jni, c, m, ap);
+}
+#define SET_XV(N)                                                                       \
+    SET(x86_jni_iface, Call##N##MethodV, x86_Call##N##MethodV);                         \
+    SET(x86_jni_iface, CallNonvirtual##N##MethodV, x86_CallNonvirtual##N##MethodV);     \
+    SET(x86_jni_iface, CallStatic##N##MethodV, x86_CallStatic##N##MethodV)
+static pthread_t x86_env_main;
+static int x86_env_main_set;
+static __thread JNIEnv x86_env_tl;
+static JNIEnv *x86_env_of_this_thread(void) {
+    if (!x86_env_main_set || pthread_equal(pthread_self(), x86_env_main)) return &x86_env_obj;
+    if (!x86_env_tl) x86_env_tl = &x86_jni_iface;
+    return &x86_env_tl;
+}
+static jint x86_AttachCurrentThread(JavaVM *vm, JNIEnv **env, void *args) {
+    (void)vm; (void)args;
+    *env = x86_env_of_this_thread();
+    return JNI_OK;
+}
+static jint x86_GetEnv(JavaVM *vm, void **env, jint version) {
+    (void)vm; (void)version;
+    if (!env) return JNI_EINVAL;
+    *env = x86_env_of_this_thread();
+    return JNI_OK;
+}
+static jint x86_GetJavaVM(JNIEnv *e, JavaVM **vm) {
+    (void)e;
+    *vm = &x86_vm_obj;
+    return JNI_OK;
+}
+
 static void thunk_all(void *table, size_t size, size_t skip, const char *tag) {
     void **p = table;
     for (size_t i = skip; i < size / sizeof(void *); i++) {
@@ -1533,9 +1641,8 @@ static void thunk_all(void *table, size_t size, size_t skip, const char *tag) {
 
 #include "arm_jni_art.inc"
 
-static void arm_jni_setup(void) {
-    if (jni_ready) return;
-    jni_ready = 1;
+// the table's functions (host code), before any thunk
+static void arm_jni_fill(void) {
     arm_jni_iface = *HOST;
     SET_V(Object); SET_V(Boolean); SET_V(Byte); SET_V(Char); SET_V(Short); SET_V(Int);
     SET_V(Long); SET_V(Float); SET_V(Double); SET_V(Void);
@@ -1577,6 +1684,30 @@ static void arm_jni_setup(void) {
     SET(arm_jni_iface, GetStaticMethodID, arm_GetStaticMethodID);
     SET(arm_jni_iface, RegisterNatives, arm_RegisterNatives);
     SET(arm_jni_iface, GetJavaVM, arm_GetJavaVM);
+}
+// X86Native's table: the same functions, the ...V ones with a host va_list (once, whatever ran before)
+static void x86_jni_setup(void) {
+    static int ready;
+    if (ready) return;
+    ready = 1;
+    const struct JNINativeInterface kept = arm_jni_iface;
+    arm_jni_fill();
+    x86_jni_iface = arm_jni_iface;
+    arm_jni_iface = kept;
+    SET_XV(Object); SET_XV(Boolean); SET_XV(Byte); SET_XV(Char); SET_XV(Short); SET_XV(Int);
+    SET_XV(Long); SET_XV(Float); SET_XV(Double); SET_XV(Void);
+    SET(x86_jni_iface, NewObjectV, x86_NewObjectV);
+    SET(x86_jni_iface, GetJavaVM, x86_GetJavaVM);
+    x86_vm_iface = *(const struct JNIInvokeInterface *)jvm;
+    SET(x86_vm_iface, AttachCurrentThread, x86_AttachCurrentThread);
+    SET(x86_vm_iface, AttachCurrentThreadAsDaemon, x86_AttachCurrentThread);
+    SET(x86_vm_iface, GetEnv, x86_GetEnv);
+    droid_log("x86: JNI env with the ARM side's checks (unknown fields / classes answered, not read)");
+}
+static void arm_jni_setup(void) {
+    if (jni_ready) return;
+    jni_ready = 1;
+    arm_jni_fill();
     thunk_all(&arm_jni_iface, sizeof(arm_jni_iface), 4, "jni");
     // the jboolean answers, 0 / 1 only (x86 leaves the rest of rax as it was: on the PS5 Unity got
     // IsSameObject's garbage, "the same" every time, and Vector 2 aborted after its logo). The
@@ -1601,9 +1732,15 @@ static void arm_jni_setup(void) {
     arm_swap_arg0((uint64_t)&jvm, (uint64_t)&arm_vm_obj);
 }
 
-extern int droid_x86_game; // x86_imports.c: X86Native - the game's code is native, its env FalsoJNI's own
 void *arm_jni_env(void) {
-    if (droid_x86_game) return &jni;
+    if (droid_x86_game) { // X86Native: the x86 table (no thunks)
+        x86_jni_setup();
+        if (!x86_env_main_set) {
+            x86_env_main = pthread_self();
+            x86_env_main_set = 1;
+        }
+        return &x86_env_obj;
+    }
     arm_jni_setup();
     if (!arm_env_main_set) {
         arm_env_main = pthread_self(); // the host's calling thread: the first to ask
@@ -1613,7 +1750,10 @@ void *arm_jni_env(void) {
 }
 
 void *arm_java_vm(void) {
-    if (droid_x86_game) return &jvm;
+    if (droid_x86_game) {
+        x86_jni_setup();
+        return &x86_vm_obj;
+    }
     arm_jni_setup();
     return &arm_vm_obj;
 }

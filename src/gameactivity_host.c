@@ -1353,8 +1353,9 @@ static void rbx_boot(void *env_, void *surface_, void *(*exp)(const char *)) {
 
 void gameactivity_run(so_module *mod, void (*poll)(void (*)(const droid_input_event *))) {
     game = mod;
-    env = mod->arm64 ? arm_jni_env() : (void *)&jni;
-    void *vm = mod->arm64 ? arm_java_vm() : (void *)&jvm;
+    extern int droid_x86_game; // X86Native: arm_jni_env is the x86 table with the same checks
+    env = mod->arm64 || droid_x86_game ? arm_jni_env() : (void *)&jni;
+    void *vm = mod->arm64 || droid_x86_game ? arm_java_vm() : (void *)&jvm;
     mkdir(APP0 "/data", 0777);
     // System.loadLibrary: JNI_OnLoad first (GameActivity and King register their natives there)
     void *onload = so_sym(mod, "JNI_OnLoad");
