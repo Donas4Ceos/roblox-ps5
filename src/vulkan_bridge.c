@@ -839,10 +839,21 @@ static void splash_stop(int how) {
 static VkResult VKAPI_CALL b_vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) {
     static PFN_vkQueueSubmit real;
     if (!real) real = (PFN_vkQueueSubmit)host_gipa(the_instance, "vkQueueSubmit");
-    if (!splash_on && !idle_on) return real(q, n, s, f);
-    pthread_mutex_lock(&q_lock);
-    VkResult r = real(q, n, s, f);
-    pthread_mutex_unlock(&q_lock);
+    static int submits;
+    const int nth = ++submits;
+    extern int droid_x86_game;
+    if (droid_x86_game && nth <= 3) droid_log("vulkan: submit %d (%u batch(es))", nth, n);
+    VkResult r;
+    if (!splash_on && !idle_on) {
+        r = real(q, n, s, f);
+    } else {
+        pthread_mutex_lock(&q_lock);
+        r = real(q, n, s, f);
+        pthread_mutex_unlock(&q_lock);
+    }
+    static int bad;
+    if (r != VK_SUCCESS && bad++ < 10) droid_log("vulkan: vkQueueSubmit %d -> %d%s", nth, r, r == VK_ERROR_DEVICE_LOST ? " (DEVICE LOST)" : "");
+    if (droid_x86_game && nth <= 3) droid_log("vulkan: submit %d -> %d", nth, r);
     return r;
 }
 static VkResult VKAPI_CALL b_vkQueueWaitIdle(VkQueue q) {
@@ -1539,6 +1550,43 @@ static const struct { const char *name; void *fn; } ours[] = {
 #undef O
 };
 
+// X86Native: the host's function itself, with its VkAllocationCallbacks argument made NULL as the ARM
+// thunks do (arm_thunk_null_arg): the driver then uses its own allocator, never the game's callbacks
+// (stage 6's twelfth run: the console's system restarted 5 s after the first swapchain, Roblox's
+// allocator handed to the driver). A stub per command: xor <its register>; mov r11, host; jmp r11.
+void *droid_jit_alloc(size_t size); // arm_cpu.cpp: executable memory
+static void *native_null_alloc(const char *name, void *host) {
+    const int a = allocator_arg(name);
+    if (a < 0 || a > 5) return host;
+    static const uint8_t xors[6][3] = { { 0x31, 0xFF }, { 0x31, 0xF6 }, { 0x31, 0xD2 }, { 0x31, 0xC9 },
+                                        { 0x45, 0x31, 0xC0 }, { 0x45, 0x31, 0xC9 } }; // rdi rsi rdx rcx r8 r9
+    static uint8_t *page;
+    static size_t used;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static struct { const char *name; void *host, *stub; } made[512];
+    static int n;
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < n; i++)
+        if (made[i].host == host && !strcmp(made[i].name, name)) {
+            pthread_mutex_unlock(&lock);
+            return made[i].stub;
+        }
+    if (n >= 512 || ((!page || used + 32 > 0x10000) && !(used = 0, page = droid_jit_alloc(0x10000)))) {
+        pthread_mutex_unlock(&lock);
+        return host;
+    }
+    uint8_t *p = page + used, *q = p;
+    used += 32;
+    const int len = a >= 4 ? 3 : 2;
+    memcpy(q, xors[a], len), q += len;
+    const uint64_t h = (uint64_t)(uintptr_t)host;
+    *q++ = 0x49, *q++ = 0xBB, memcpy(q, &h, 8), q += 8; // mov r11, host
+    *q++ = 0x41, *q++ = 0xFF, *q++ = 0xE3;              // jmp r11
+    made[n].name = strdup(name), made[n].host = host, made[n].stub = p, n++;
+    pthread_mutex_unlock(&lock);
+    return p;
+}
+
 // The ARM thunk for a command: ours, or the host's (looked up now, or once an
 // instance / device is there - thunks are by name, filled in as they become known).
 static void *thunk_for(const char *name, void *host) {
@@ -1547,8 +1595,8 @@ static void *thunk_for(const char *name, void *host) {
     if (!host) return NULL;
     static int traced;
     if (traced++ < 400) droid_log("vulkan: the game takes %s", name);
-    extern int droid_x86_game; // x86_imports.c: X86Native - native code calls the host's own (its allocator too)
-    if (droid_x86_game) return host;
+    extern int droid_x86_game; // x86_imports.c: X86Native - native code calls the host's own
+    if (droid_x86_game) return native_null_alloc(name, host);
     uint64_t t = arm_thunk_set(name, host);
     int a = allocator_arg(name);
     if (a >= 0) arm_thunk_null_arg(name, a);

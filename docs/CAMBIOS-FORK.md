@@ -248,6 +248,15 @@ X86Native un mmap de archivo compartido y escribible de 256 MB o más (memProfSt
 1.2 GB) se rechaza con ENOMEM: aquí solo podría ser una copia que nunca se escribe al archivo, y
 Roblox sigue sin él.
 
+Séptima prueba (74e90ae): **primera vez con la sesión iniciada en x86 nativo**. Vulkan creó la
+pantalla 1920x1080 y la swapchain, cargó 2919 shaders, `userDidLogin`, arrancó LuaApp y empezó a
+cargar el menú. A los ~5 s la consola cerró el proceso sin señal (sin CRASH) y se reiniciaron la
+interfaz del sistema y ps5upload: apunta a la GPU o el compositor. Diferencia con la ruta ARM: ahí
+los thunks de Vulkan pasan NULL como `VkAllocationCallbacks`; en X86Native se pasaba el allocator
+de Roblox al driver. Ahora cada comando con allocator pasa por un stub nativo que lo pone en NULL
+(`native_null_alloc`), igual que ARM. `vkQueueSubmit` deja en el log las 3 primeras llamadas en
+X86Native y cualquier resultado que no sea VK_SUCCESS (DEVICE LOST incluido).
+
 Argumentos opcionales: `X86Native notrace` quita el anillo de imports (más rápido, pero un CRASH ya
 no dice qué import se llamó al final); `X86Native /otra/ruta/libroblox.so` usa otro archivo.
 
