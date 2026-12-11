@@ -469,3 +469,16 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
   - Pone `"FFlagSlowDownRendering":"False"` al pasar los settings a `nativeInitClientSettings` (desactivable con `RbxSlowStartup` en `tools.txt`).
   - Reutiliza `client_settings.json` en disco inmediatamente si tiene menos de 6 h (con refresco en segundo plano tras 5 s si tiene >30 min, escritura atómica `.new` + `rename`; forzar descarga con `RbxFreshSettings`).
 - Siguiente: probar en la PS5 y medir el tiempo hasta que el Home dibuje a 60 fps (esperado: ~4–5 s en vez de ~14–16 s).
+
+### Control al salir de un juego de vuelta al Home (`returnToLuaApp`)
+
+- Qué se vio (`android-53-x86native35-3db0a17.log`, 3 salidas de juego en `pid 124`–`126`):
+  - Al salir de una experiencia hacia el Home (`returnToLuaApp: (stage:UGCGame)` → `setStage: (stage:LuaApp)`), el usuario reportó que el control dejó de navegar el Home, mientras el cursor con touchpad sí funcionaba.
+  - En los 3 retornos (`252203`, `256934`, `262663`) ocurrieron dos fallos nuestros sobre `NativeInputInterface`:
+    1. Al cambiar a modo cursor (`rbx_gp_switch(0)`), el host llamaba a `nativeGamepadDisconnectEvent(5)`, desconectando el mando en Roblox (en Android real tocar la pantalla nunca desconecta el DualSense). Si el usuario salía del juego desde el cursor, `LuaApp` reanudaba sin mando conectado; y alternar cursor↔mando disparaba `GamepadDisconnected` repetidamente.
+    2. Al salir del juego, Roblox registra `Client:Disconnect` dos veces al desmontar la partida vieja. Eso disparaba `rbx_gp_rejoin()` → `rbx_gp_resync()`, que en el mismo microsegundo encolaba `nativeGamepadDisconnectEvent(5)` (asíncrono en el DataModel), llamaba de inmediato a `nativeSetGamepadSupportedKey`/`Motion` (síncronos, antes de que corriera el disconnect) y volvía a encolar `nativeGamepadConnectEventWithGamepadType(5, 2)` (asíncrono) — y al volver desde modo cursor (`rbx_gp_switch(1)` + `rbx_gp_input`), conectaba dos veces seguidas con un disconnect en medio.
+- Arreglo (`src/gameactivity_host.c`, `src/android_shim.c`):
+  - `rbx_gp_switch(0)` ya solo suelta botones y centra ejes (`rbx_gp_release_all()`), manteniendo el mando conectado en Roblox como en Android (si hace falta el comportamiento viejo: `RbxDisconnectOnCursor` en `tools.txt`).
+  - `android_shim.c` llama a `rbx_gp_home_return()` al ver `returnToLuaApp: (stage:UGCGame)`, `leaveUGCGameInternal` u `onLuaAppDidReturn`, suprimiendo durante 10 s el resync espurio por `Client:Disconnect` (el propio `GamepadManager::setDataModel(LuaApp)` de Roblox ya reasocia el mando conectado) y dejando 8 eventos de diagnóstico en el log para confirmar que los botones/ejes llegan al Home.
+  - `rbx_gp_resync()` (para teleports reales o reconexión física del control) ahora se hace en dos pasos: desconecta y espera 150 ms (tickeado desde `rbx_gp_tick()`) antes de volver a anunciar teclas, ejes y conexión; y `rbx_gp_switch(1)` limpia cualquier `rbx_gp_rejoin_at` pendiente tras conectar.
+- Siguiente: probar en la PS5 (junto con la aceleración del Home de `35ca8f3`) entrando a un juego, saliendo al Home y verificando que el control siga navegando sin tener que usar el cursor ni reiniciar.

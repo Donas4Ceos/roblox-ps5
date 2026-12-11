@@ -518,6 +518,7 @@ static void rbx_gp_connect(void) {
     rbx_gp_up = 1;
     droid_log("roblox: gamepad connected (id %d, type %d): 14 keys, 8 axes", RBX_GP_DEV, RBX_GP_TYPE);
 }
+static volatile int rbx_gp_post_home_log; // log a few events after returning to Home
 static void rbx_gp_button(int key, int down) {
     if (!rbx_gp_up || key < 0 || key > 127 || rbx_gp_down[key] == down) return;
     rbx_gp_down[key] = (unsigned char)down;
@@ -525,7 +526,9 @@ static void rbx_gp_button(int key, int down) {
     rbx_call(rbx_gp_fn[3], xr, 5, NULL, 0);
     static int told;
     told++;
-    if (told <= 24 || told % 200 == 0) droid_log("roblox: gamepad button %d %s (#%d)", key, down ? "down" : "up", told);
+    const int post = rbx_gp_post_home_log > 0;
+    if (post) rbx_gp_post_home_log--;
+    if (told <= 24 || told % 200 == 0 || post) droid_log("roblox: gamepad button %d %s (#%d)", key, down ? "down" : "up", told);
 }
 static void rbx_gp_axis(int idx, int axis, float x, float y, float z) {
     float *l = rbx_gp_last[idx];
@@ -535,7 +538,9 @@ static void rbx_gp_axis(int idx, int axis, float x, float y, float z) {
     const float fr[3] = { x, y, z };
     rbx_call(rbx_gp_fn[4], xr, 4, fr, 3);
     static int told;
-    if (told++ < 12) droid_log("roblox: gamepad axis %d (%.2f, %.2f, %.2f)", axis, x, y, z);
+    const int post = rbx_gp_post_home_log > 0 && (fabsf(x) > 0.3f || fabsf(y) > 0.3f || fabsf(z) > 0.3f);
+    if (post) rbx_gp_post_home_log--;
+    if (told++ < 12 || post) droid_log("roblox: gamepad axis %d (%.2f, %.2f, %.2f)", axis, x, y, z);
 }
 // uk/f$e.onGenericMotion: the left stick as axes 0 and 1 (x, -y), the right one (Z, RZ) as 11 and 14, the triggers 17 / 18, the hat 15 / 16
 static void rbx_gp_motion(const droid_input_event *e) {
@@ -559,13 +564,21 @@ static void rbx_gp_release_all(void) {
     memset(&z, 0, sizeof(z));
     rbx_gp_motion(&z);
 }
+static volatile int64_t rbx_gp_rejoin_at; // when a teleport / server disconnect was seen (0: none)
+static volatile int64_t rbx_gp_home_at;   // when returnToLuaApp / onLuaAppDidReturn was seen (0: none)
+static int64_t rbx_gp_reconn_at;          // step 2 of resync: reconnect after async DisconnectTask finishes
+static const char *rbx_gp_reconn_why;
+static void rbx_gp_resync(void);
 static void rbx_gp_switch(int to_gamepad) {
     if (to_gamepad) {
         ga_click = ga_cross = ga_r2 = 0; // the cursor's finger lets go
         ga_cursor_hold();
         cursor_sx = cursor_sy = 0;
         rbx_gp_mode = 1;
-        rbx_gp_connect();
+        if (!rbx_gp_up && !rbx_gp_reconn_at) {
+            rbx_gp_connect();
+            rbx_gp_rejoin_at = 0; // just connected cleanly: don't immediately disconnect + reconnect
+        }
         rbx_stick_m = 0;
         rbx_stick_since = 0;
         droid_notice("Roblox: gamepad mode. Click the touchpad for the mouse cursor.");
@@ -574,7 +587,11 @@ static void rbx_gp_switch(int to_gamepad) {
         rbx_stick_m = 0;
         rbx_stick_since = 0;
         rbx_gp_release_all();
-        if (rbx_gp_up) {
+        // Keep the gamepad connected in Roblox (as on Android when touching the screen): calling
+        // nativeGamepadDisconnectEvent here tears down LuaApp's gamepad focus if the user leaves
+        // a game from cursor mode. (tools.txt "RbxDisconnectOnCursor" restores the old disconnect.)
+        extern int droid_tool(const char *name);
+        if (rbx_gp_up && droid_tool("RbxDisconnectOnCursor")) {
             const uint64_t xr[3] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, RBX_GP_DEV };
             rbx_call(rbx_gp_fn[5], xr, 3, NULL, 0);
             rbx_gp_up = 0;
@@ -709,6 +726,7 @@ static void rbx_remote_tick(void) {
 }
 
 static void rbx_gp_tick(void) {
+    if (rbx_gp_reconn_at) rbx_gp_resync();
     static int off = -1;
     if (off < 0) {
         extern int droid_tool(const char *name); // game_settings.c
@@ -732,16 +750,36 @@ static void rbx_gp_tick(void) {
 // After a teleport or a server change Roblox builds its input again, and the pad it was told about
 // at the start could be gone from it (the controller "not detected" in the next server); and a
 // controller that dropped and came back (app_main.c: droid_pad_epoch) is a new device to it. Either
-// way the pad is announced again (disconnect + connect), on the first input 1.5 s after the event.
-// rbx_gp_rejoin is called from any thread (the log): it only marks the time.
+// way the pad is announced again in two steps (disconnect, wait 150 ms for Roblox's async
+// DisconnectTask on the DataModel to finish, then connect), on the first input 1.5 s after the
+// event. Returning to Home (returnToLuaApp) also logs Client:Disconnect while tearing down the old
+// game, so rbx_gp_home_return() suppresses that spurious resync — Roblox's setDataModel(LuaApp)
+// already re-attaches the connected pad.
 extern int droid_pad_epoch; // app_main.c
-static volatile int64_t rbx_gp_rejoin_at; // when the last teleport was seen (0: none waiting)
-void rbx_gp_rejoin(void) { rbx_gp_rejoin_at = now_ms_i(); }
+void rbx_gp_rejoin(void) {
+    const int64_t t = now_ms_i();
+    if (rbx_gp_home_at && t - rbx_gp_home_at < 10000) return;
+    rbx_gp_rejoin_at = t;
+}
+void rbx_gp_home_return(void) {
+    rbx_gp_home_at = now_ms_i();
+    rbx_gp_rejoin_at = 0;
+    rbx_gp_post_home_log = 8;
+}
 static void rbx_gp_resync(void) {
     static int epoch_seen;
+    const int64_t t = now_ms_i();
+    if (rbx_gp_reconn_at) {
+        if (t < rbx_gp_reconn_at) return;
+        rbx_gp_reconn_at = 0;
+        rbx_gp_connect();
+        droid_log("roblox: gamepad announced again (%s)", rbx_gp_reconn_why ? rbx_gp_reconn_why : "resync");
+        rbx_gp_reconn_why = NULL;
+        return;
+    }
     const int64_t at = rbx_gp_rejoin_at;
     const int epoch = droid_pad_epoch;
-    const int teleported = at && now_ms_i() - at >= 1500;
+    const int teleported = at && t - at >= 1500;
     if (!teleported && epoch == epoch_seen) return;
     epoch_seen = epoch;
     if (teleported) rbx_gp_rejoin_at = 0;
@@ -751,6 +789,9 @@ static void rbx_gp_resync(void) {
         const uint64_t xr[3] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, RBX_GP_DEV };
         rbx_call(rbx_gp_fn[5], xr, 3, NULL, 0);
         rbx_gp_up = 0;
+        rbx_gp_reconn_at = t + 150;
+        rbx_gp_reconn_why = teleported ? "teleport / new server" : "the controller came back";
+        return;
     }
     rbx_gp_connect();
     droid_log("roblox: gamepad announced again (%s)", teleported ? "teleport / new server" : "the controller came back");
@@ -759,6 +800,7 @@ static void rbx_gp_resync(void) {
 static int rbx_gp_input(const droid_input_event *e) {
     if (e->type == DROID_EVENT_TOUCH) return 1; // the touchpad's fingers are not a touchscreen while the pad is a gamepad
     rbx_gp_resync();
+    if (rbx_gp_reconn_at) return 1; // waiting 150 ms for async DisconnectTask before reconnecting
     rbx_gp_connect();
     if (!rbx_gp_mode) return 0; // (a missing native: back to the cursor)
     if (e->type == 1) {

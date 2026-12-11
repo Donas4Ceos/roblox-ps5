@@ -534,7 +534,10 @@ static int log_min_prio(void) {
 
 void rbx_signin_hint(int challenge); // gameactivity_host.c
 void rbx_gp_rejoin(void);            // gameactivity_host.c: a teleport / new server, announce the pad again
+void rbx_gp_home_return(void);       // gameactivity_host.c: leaving a game back to LuaApp (suppress Client:Disconnect resync)
 int __android_log_write(int prio, const char *tag, const char *text) {
+    if (text && (strstr(text, "returnToLuaApp: (stage:UGCGame)") || strstr(text, "leaveUGCGameInternal") || strstr(text, "onLuaAppDidReturn")))
+        rbx_gp_home_return();
     if (text && (strstr(text, "doTeleport") || strstr(text, "Teleported") || strstr(text, "Client:Disconnect"))) rbx_gp_rejoin();
     if (tag && text && tag[0] == 'R' && !strcmp(tag, "Roblox") && strstr(text, "type(APP_READY")) { // (Roblox's own log line)
         if (strstr(text, "data(ChallengeHybridWebView)")) rbx_signin_hint(1);
