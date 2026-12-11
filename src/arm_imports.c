@@ -1822,7 +1822,54 @@ static void fx_seen_drop(int k) {
     fx_seen[k].addr = NULL;
     pthread_mutex_unlock(&fx_seen_lock);
 }
+// Per thread and word (X86Native): futex calls in the last report's window - waits, waits that came
+// back at once (the word already other: EAGAIN), wakes - so a thread that spins on a word shows it,
+// and who wakes that word.
+#define FX_STAT 1024
+static struct { unsigned long thread; const int *addr; unsigned waits, again, wakes; int word; } fx_stat[FX_STAT];
+static pthread_mutex_t fx_stat_lock = PTHREAD_MUTEX_INITIALIZER;
+static void fx_stat_note(const int *addr, int kind) { // 0 wait, 1 EAGAIN, 2 wake
+    const unsigned long th = (unsigned long)(uintptr_t)pthread_self();
+    unsigned h = (unsigned)((((uintptr_t)addr >> 2) ^ (th >> 6) * 2654435761u) % FX_STAT);
+    pthread_mutex_lock(&fx_stat_lock);
+    for (int probe = 0; probe < 16; probe++, h = (h + 1) % FX_STAT) {
+        if (fx_stat[h].addr && (fx_stat[h].addr != addr || fx_stat[h].thread != th)) continue;
+        fx_stat[h].addr = addr, fx_stat[h].thread = th;
+        if (kind == 0) fx_stat[h].waits++;
+        else if (kind == 1) fx_stat[h].again++;
+        else fx_stat[h].wakes++;
+        break;
+    }
+    pthread_mutex_unlock(&fx_stat_lock);
+}
+static void fx_stat_report(double window) {
+    pthread_mutex_lock(&fx_stat_lock);
+    for (int shown = 0; shown < 16; shown++) { // the busiest 16, then cleared
+        int best = -1;
+        unsigned bn = 0;
+        for (int i = 0; i < FX_STAT; i++) {
+            const unsigned n = fx_stat[i].waits + fx_stat[i].again + fx_stat[i].wakes;
+            if (fx_stat[i].addr && n > bn) bn = n, best = i;
+        }
+        if (best < 0) break;
+        droid_log("futex: in %.1f s thread %#lx on %p (word now %d): %u waits, %u came back at once, %u wakes", window,
+                  fx_stat[best].thread, (void *)fx_stat[best].addr, __atomic_load_n(fx_stat[best].addr, __ATOMIC_SEQ_CST),
+                  fx_stat[best].waits, fx_stat[best].again, fx_stat[best].wakes);
+        fx_stat[best].addr = NULL; // (shown: out of the next pick)
+    }
+    memset(fx_stat, 0, sizeof fx_stat);
+    pthread_mutex_unlock(&fx_stat_lock);
+}
 void droid_futex_report(void) {
+    {
+        static double last;
+        struct timespec t0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        const double now0 = t0.tv_sec + t0.tv_nsec / 1e9;
+        if (last > 0) fx_stat_report(now0 - last);
+        else { pthread_mutex_lock(&fx_stat_lock); memset(fx_stat, 0, sizeof fx_stat); pthread_mutex_unlock(&fx_stat_lock); }
+        last = now0;
+    }
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     const double now = t.tv_sec + t.tv_nsec / 1e9;
@@ -1929,6 +1976,8 @@ static long arm_futex_real(int *uaddr, int op, int val, const struct timespec *t
     if (cmd < 16 && !__atomic_exchange_n(&seen[cmd], 1, __ATOMIC_RELAXED))
         droid_log("arm: futex op %d first used (flags %#x)", cmd, op & ~0x7f);
     unsigned b = fx_bucket(uaddr);
+    extern int droid_x86_game;
+    if (droid_x86_game) fx_stat_note(cmd == 5 ? uaddr2 : uaddr, (cmd == 0 || cmd == 9) ? 0 : 2);
     if (cmd == 5) return fx_wake_op(uaddr, val, (int)(intptr_t)ts, uaddr2, val3);
     if (cmd == 3 || cmd == 4) { // REQUEUE: wake both; waiters re-check (a spurious wake is allowed)
         int w = fx_wake(b);
@@ -1941,6 +1990,7 @@ static long arm_futex_real(int *uaddr, int op, int val, const struct timespec *t
         pthread_mutex_lock(&fx_lock[b]);
         if (__atomic_load_n(uaddr, __ATOMIC_SEQ_CST) != val) {
             pthread_mutex_unlock(&fx_lock[b]);
+            if (droid_x86_game) fx_stat_note(uaddr, 1);
             errno = EAGAIN;
             return -1;
         }
@@ -1959,7 +2009,6 @@ static long arm_futex_real(int *uaddr, int op, int val, const struct timespec *t
         }
         fx_waiters[b]++;
         arm_sig_wait_futex((int)b);
-        extern int droid_x86_game;
         const int seen = droid_x86_game ? fx_seen_put(uaddr, val) : -1;
         int rc;
         if (!ts && sig_first) { // (FUTEX_SIGNAL_FIRST_GAMES) in 100 ms slices: a GC's pause signal

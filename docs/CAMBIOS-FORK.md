@@ -363,3 +363,10 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 - A los 147 s: `boost::thread_resource_error: Resource deadlock avoided`. Es `pthread_create` fallando con EAGAIN de la consola (35), que la librería lee como el 35 de Linux (EDEADLK). Con 8 MB de pila por hilo se agotaba hacia el hilo 65.
 - Arreglos: pila de 2 MB por hilo (o la pedida si es mayor), un segundo intento con 1 MB, y el error en número de Linux. `pthread_join` y `pthread_detach` también devuelven números de Linux. Cada fallo de creación se registra siempre.
 - Diagnóstico: un registro de las esperas de futex en X86Native. Cada 5 s sin frames, el log lista quién espera, cuánto tiempo y si la palabra cambió sin que llegara el wake (`futex: … CHANGED, no wake came`), más el total de esperas y wakes.
+
+### Prueba 18 (1b2c5a8): ningún wake perdido; el render da vueltas
+
+- Igual que antes: 40 presents en ~18 s y luego nada. No hubo cierre en ~121 s y ningún `pthread_create` falló, pero la corrida fue más corta que los 147 s de la prueba 17, así que el arreglo de hilos no queda confirmado.
+- El informe de futex muestra 26 hilos dormidos, ninguno con la palabra cambiada: no hay wakes perdidos. Hay unas 1500 esperas por segundo, y el hilo que presenta nunca duerme más de 1 s. Da vueltas esperando una condición que no se cumple.
+- Siguiente diagnóstico: cuentas por hilo y por palabra en cada ventana de 5 s (esperas, esperas que vuelven al instante por EAGAIN, wakes; las 16 más activas). El log también nombra el hilo que presenta, para ver en qué palabra gira y quién la toca.
+- Compilación: `build-title.sh` prefiere `clang-18`. Un clang más nuevo en el PATH de WSL rompía arm_imports.c (`__va_list_tag`).

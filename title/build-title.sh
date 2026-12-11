@@ -24,7 +24,7 @@ dyn_out=${DYNARMIC_OUT:-$HOME/ps5/ps5droid/build-dynarmic}
 boost=${BOOST_DIR:-$HOME/ps5/ps5droid/third_party/boost}
 zlib=${ZLIB_DIR:-$vk/.deps/native/zlib/zlib-1.3.2}
 gles=${GLES:-ps5-opengl}
-export PS5_CLANG=${PS5_CLANG:-$(command -v clang || command -v clang-18)}
+export PS5_CLANG=${PS5_CLANG:-$(command -v clang-18 || command -v clang)} # (clang-18 first: a newer clang on the PATH broke arm_imports.c's va_list code)
 
 title_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["titleId"])' "$param")
 cc() { PS5_PAYLOAD_SDK="$sdk" sh "$vk/tooling/prospero-clang18" "$@"; }

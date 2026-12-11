@@ -1555,7 +1555,11 @@ static void *x86_frame_watch(void *arg) {
         { // the futex waits now (arm_imports.c): a changed word with its thread still asleep = a lost wake
             void droid_futex_report(void);
             static double fx_told;
-            if (now - fx_told >= 5.0) fx_told = now, droid_futex_report();
+            if (now - fx_told >= 5.0) {
+                fx_told = now;
+                droid_log("vulkan: the thread presenting frames is %#lx", (unsigned long)(uintptr_t)x86_present_thread);
+                droid_futex_report();
+            }
         }
         static int dumped;
         if (!dumped++) { // where each x86 thread is, to trace.txt (STALL lines)
