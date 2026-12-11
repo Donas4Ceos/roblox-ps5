@@ -20,6 +20,7 @@ void droid_log(const char *fmt, ...) {
 }
 void *droid_resolve(const char *name) { (void)name; return NULL; }
 void droid_log_flush(void) {}
+long arm_linux_syscall(long n, const uint64_t *a) { return n == 63 ? 2000 + (long)a[0] : -(long)n; }
 void *so_sym(so_module *m, const char *name) { (void)m, (void)name; return NULL; }
 static long add3(long a, long b, long c) { return a + b * 10 + c * 100; }
 static int sum_va(int n, ...) {
@@ -125,6 +126,20 @@ __attribute__((noinline)) static void later_checks(void) {
         sleeper_go = 0;
         pthread_join(th, NULL);
         CHECK(stall_lines >= 1, "STALL: the sleeping thread's rip written");
+    }
+    {   // a syscall instruction made a trap: x86-64's number to arm64's, served, rip past it
+        uint8_t *code = droid_jit_alloc(0x1000);
+        static const uint8_t f[] = { 0x31, 0xC0,             // xor eax, eax (read)
+                                     0xBF, 7, 0, 0, 0,       // mov edi, 7
+                                     0x0F, 0x05,             // syscall
+                                     0xC3 };
+        memcpy(code, f, sizeof f);
+        CHECK(x86_trap_syscall(code + 7) == 1 && code[8] == 0x0B, "syscall -> ud2");
+        CHECK(((long (*)(void))(void *)code)() == 2007, "the trap served read (63 on arm64) with its argument");
+        static const uint8_t g2[] = { 0xB8, 0xE7, 0x03, 0, 0, 0x0F, 0x05, 0xC3 }; // mov eax, 999; syscall; ret
+        memcpy(code + 64, g2, sizeof g2);
+        x86_trap_syscall(code + 64 + 5);
+        CHECK(((long (*)(void))(void *)(code + 64))() == -38, "an unknown number: -ENOSYS");
     }
     {   // %fs:0 reads (mov / cmp / xor) as calls to stubs giving pthread_self(), registers and flags kept
         uint8_t *code = droid_jit_alloc(0x10000);

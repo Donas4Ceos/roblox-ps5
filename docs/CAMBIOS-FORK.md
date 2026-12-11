@@ -290,6 +290,18 @@ librería) recibe SIGXCPU y escribe en `trace.txt` dónde está: líneas `STALL 
 `frame N: libroblox+...`. En X86Native además se registran el looper (addFd, poll, prepare) y el
 resumen del Choreographer (callbacks pedidos / ejecutados) cada segundo.
 
+Prueba 12 (4e635ea): el volcado STALL dio la causa raíz. El hilo de render esperaba en el futex
+emulado (vía `syscall()`), pero libroblox tiene además 16 instrucciones `syscall` propias que no
+seguían el patrón `mov $n, %eax; syscall` (su futex wait/wake con instrucciones entre medio, y un
+chequeo ofuscado con números calculados: openat, read, close...). Iban directo al kernel de la
+consola, donde los números de Linux son otras llamadas (202 = __sysctl; 0 = syscall indirecta,
+así que read(1) = exit(1)): el wake nunca llegaba al futex emulado, y las muertes en seco de las
+pruebas 7 a 11 salen de ahí. Ahora esas 16 (lista sacada con objdump de la 2.749.1427 x86_64, cada
+una comprobada: `0f 05` en su sitio) se cambian por `ud2`; el SIGILL en esas direcciones toma rax
+como número x86-64 y rdi/rsi/rdx/r10/r8/r9 como argumentos, lo sirve como las llamadas crudas de la
+ruta ARM (`arm_linux_syscall`, -errno en rax) y sigue después. Las primeras 64 (menos futex) quedan
+en el log como `x86: raw syscall N at libroblox+...`. Otra build de la librería: el log dice 0.
+
 Argumentos opcionales: `X86Native notrace` quita el anillo de imports (más rápido, pero un CRASH ya
 no dice qué import se llamó al final); `X86Native /otra/ruta/libroblox.so` usa otro archivo.
 

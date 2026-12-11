@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <ucontext.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -123,7 +124,7 @@ static const struct { short x86, arm; } sys_map[] = {
     { 35, 101 },  { 39, 172 },  { 63, 160 },  { 72, 25 },   { 77, 46 },   { 79, 17 },   { 96, 169 },  { 102, 174 },
     { 104, 176 }, { 107, 175 }, { 108, 177 }, { 110, 173 }, { 157, 167 }, { 186, 178 }, { 200, 130 }, { 202, 98 },
     { 203, 122 }, { 204, 123 }, { 217, 61 },  { 228, 113 }, { 229, 114 }, { 230, 115 }, { 234, 131 }, { 257, 56 },
-    { 262, 79 },  { 267, 78 },  { 283, 85 },  { 286, 86 },  { 287, 87 },  { 309, 168 }, { 318, 278 }, { 324, 283 },
+    { 262, 79 },  { 267, 78 },  { 283, 85 },  { 286, 86 },  { 287, 87 },  { 309, 168 }, { 318, 278 }, { 324, 283 }, { 60, 93 }, { 231, 94 }, { 62, 129 },
 };
 static long x_syscall(long n, long a, long b, long c, long d, long e, long f) {
     if (n == 13 || n == 14) return 0; // rt_sigaction / rt_sigprocmask: see x_sigaction
@@ -151,6 +152,91 @@ static void *x_signal(int sig, void *handler) {
     return NULL; // SIG_DFL
 }
 static so_module *x86_mod; // the x86-64 library being loaded / run (X86Probe)
+
+// ---- the library's other system calls: each "syscall" a trap, served here -------------------------
+// Besides the gettid / getpid above, libroblox (2.749.1427 x86_64) has 16 syscall instructions of its
+// own, found with a disassembler: its futex (wait / wake), and an obfuscated check whose numbers are
+// computed (openat, read, close...). They went straight to the console's kernel, where Linux's numbers
+// are other calls (202 futex = __sysctl, 0 read = the indirect syscall, so read(1) = exit(1)): the
+// render thread waited on our futex forever while the wake went to the kernel (stage 17's STALL dump),
+// and the silent ends of stages 12-16. Each one (checked: 0f 05 there) becomes ud2 (0f 0b); SIGILL there
+// takes rax as x86-64's number, rdi rsi rdx r10 r8 r9 as its arguments, serves it as the ARM side's raw
+// calls are (arm_linux_syscall, Linux's -errno back in rax) and goes on after it.
+static const uint32_t rbx_syscall_sites[] = {
+    0x2bc48bb, 0x2bc48de, 0x2bc4aad, 0x2bc4afc, 0x2bc4b26, 0x2bc4bab, 0x2bc5039, 0x64468c5,
+    0x6446940, 0x64469ea, 0x64478d6, 0x64479c1, 0x6447a98, 0x6447b38, 0x64486a3, 0x644905b,
+};
+#define X86_TRAPS 64
+static uint64_t x86_traps[X86_TRAPS];
+static int x86_trap_n;
+static struct sigaction x86_ill_prev;
+long arm_linux_syscall(long n, const uint64_t *a); // arm_imports.c: a raw call by arm64's number, -errno
+static long x86_raw_syscall(long n, const uint64_t *a) {
+    if (n == 13 || n == 14) return 0; // rt_sigaction / rt_sigprocmask: as x_sigaction
+    for (size_t i = 0; i < sizeof sys_map / sizeof sys_map[0]; i++)
+        if (sys_map[i].x86 == n) return arm_linux_syscall(sys_map[i].arm, a);
+    return -38; // ENOSYS
+}
+static void x86_ill_handler(int sig, siginfo_t *si, void *ctx) {
+    ucontext_t *uc = ctx;
+#ifdef __linux__ // (RAX 13, RDI 8, RSI 9, RDX 12, R10 2, R8 0, R9 1, RIP 16)
+    greg_t *g = uc->uc_mcontext.gregs;
+    uint64_t rip = (uint64_t)g[16];
+#else
+    uint64_t rip = (uint64_t)uc->uc_mcontext.mc_rip;
+#endif
+    int mine = 0;
+    for (int i = 0; i < x86_trap_n && !mine; i++) mine = x86_traps[i] == rip;
+    if (!mine) { // someone else's: the handler before ours (the crash report)
+        if (x86_ill_prev.sa_flags & SA_SIGINFO) {
+            if (x86_ill_prev.sa_sigaction) x86_ill_prev.sa_sigaction(sig, si, ctx);
+        } else if (x86_ill_prev.sa_handler != SIG_DFL && x86_ill_prev.sa_handler != SIG_IGN) {
+            x86_ill_prev.sa_handler(sig);
+        } else {
+            signal(SIGILL, SIG_DFL);
+        }
+        return;
+    }
+#ifdef __linux__
+    const long n = (long)g[13];
+    const uint64_t a[6] = { (uint64_t)g[8], (uint64_t)g[9], (uint64_t)g[12], (uint64_t)g[2], (uint64_t)g[0], (uint64_t)g[1] };
+#else
+    const long n = (long)uc->uc_mcontext.mc_rax;
+    const uint64_t a[6] = { (uint64_t)uc->uc_mcontext.mc_rdi, (uint64_t)uc->uc_mcontext.mc_rsi, (uint64_t)uc->uc_mcontext.mc_rdx,
+                            (uint64_t)uc->uc_mcontext.mc_r10, (uint64_t)uc->uc_mcontext.mc_r8, (uint64_t)uc->uc_mcontext.mc_r9 };
+#endif
+    const long r = x86_raw_syscall(n, a);
+    static int told;
+    if (told < 64 && n != 202) { // (futex: many)
+        told++;
+        droid_log("x86: raw syscall %ld at libroblox+%#llx (%#llx, %#llx, %#llx) -> %ld", n,
+                  (unsigned long long)(rip - (x86_mod ? x86_mod->bias : 0)), (unsigned long long)a[0],
+                  (unsigned long long)a[1], (unsigned long long)a[2], r);
+    }
+#ifdef __linux__
+    g[13] = (greg_t)r;
+    g[16] = (greg_t)(rip + 2);
+#else
+    uc->uc_mcontext.mc_rax = r;
+    uc->uc_mcontext.mc_rip = rip + 2;
+#endif
+}
+// one "syscall" at p as a trap of ours (its bytes checked); 1 done
+static int x86_trap_syscall(uint8_t *p) {
+    if (p[0] != 0x0f || p[1] != 0x05 || x86_trap_n >= X86_TRAPS) return 0;
+    if (!x86_trap_n) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = x86_ill_handler;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGILL, &sa, &x86_ill_prev);
+    }
+    x86_traps[x86_trap_n++] = (uint64_t)(uintptr_t)p;
+    p[1] = 0x0b; // ud2
+    return 1;
+}
+
 static uint64_t x_caller_off(void *ret) {
     const uint64_t r = (uint64_t)(uintptr_t)ret;
     return x86_mod && x86_mod->base ? r - x86_mod->bias : r;
@@ -702,6 +788,15 @@ static void x86_fixup(uint8_t *base, uint64_t lo, const void *phdrs, int phnum, 
         if (ph[i].type == 1 && (ph[i].flags & 1))
             fs0 += fs0_fix(base + (ph[i].vaddr - lo), ph[i].filesz, slack, slack_len, &used);
     droid_log("x86: %d reads of %%fs:0 (bionic's thread pointer, the allocator's thread id) turned into calls", fs0);
+    int traps = 0;
+    for (size_t i = 0; i < sizeof rbx_syscall_sites / sizeof rbx_syscall_sites[0]; i++) {
+        const uint64_t v = rbx_syscall_sites[i];
+        for (int j = 0; j < phnum; j++)
+            if (ph[j].type == 1 && (ph[j].flags & 1) && v >= ph[j].vaddr && v + 2 <= ph[j].vaddr + ph[j].filesz)
+                traps += x86_trap_syscall(base + (v - lo));
+    }
+    droid_log("x86: %d of its other syscall instructions made traps served here (of %zu known sites; 0 = another build)", traps,
+              sizeof rbx_syscall_sites / sizeof rbx_syscall_sites[0]);
 }
 
 // ---- crash diagnosis: every function import through a stub that notes it in a ring -------------
@@ -834,7 +929,6 @@ void x86_crash_report(uint64_t rip, const uint64_t *sp, uint64_t rbp, void (*out
 // x86_dump_threads sends each of the library's threads SIGXCPU in turn; the handler writes the
 // thread's rip and frame chain (rbp, library+offset) to trace.txt with bare writes, as the crash
 // report does. Threads: those x_pthread_create made, and the one that loaded the library.
-#include <ucontext.h>
 #define X86_THREADS 256
 static pthread_t x86_threads[X86_THREADS];
 static volatile int x86_thread_n;
@@ -854,7 +948,7 @@ static void x86_frames_out(uint64_t rip, uint64_t rsp, uint64_t rbp, const char 
         x86_name_addr(w, sizeof w, f[1]);
         k = snprintf(l, sizeof l, "%s frame %d: %s\n", tag, i, w);
         x86_dump_out(l, k);
-        if (f[0] <= rbp) break;
+        if (f[0] <= rbp || f[0] - rbp > (256u << 10)) break; // (past the stack's top: stage 17's dump faulted there)
         rbp = f[0];
     }
 }
