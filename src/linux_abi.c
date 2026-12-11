@@ -2660,8 +2660,14 @@ typedef struct {
     int lazy;           // the protection its pages get when first touched (0: only by mprotect / MAP_FIXED)
     int file_fd;        // (a file's read-only mapping, lazy) its pieces read from here at their first touch; -1: none
     int64_t file_off;
+    size_t asked;       // the length the game asked (len is it rounded up to 2 MB pieces)
+    uint32_t *gone;     // per VCHUNK: its 64 KB parts the game unmapped (vres_unmap_part); NULL: none yet
 } vreserve;
-static vreserve vres[256];
+// (256 was full after a few Roblox teleports: every reservation it unmapped in parts, or whole
+// but smaller than its 2 MB piece, stayed here for ever - "no way to reserve 24 KB", then its
+// allocator's memory taken as real memory and the console out of it, 2026-12-11)
+#define VRES_MAX 1024
+static vreserve vres[VRES_MAX];
 static int vres_count;
 
 static vreserve *vres_at(const void *addr) {
@@ -2681,7 +2687,11 @@ static void *vres_reserve(size_t len, void *hint) {
     static int tries_logged;
     int log = tries_logged++ < 4;
     size_t sz = (len + VCHUNK - 1) & ~(size_t)(VCHUNK - 1);
-    if (vres_count == 256) return NULL;
+    if (vres_count == VRES_MAX) {
+        static int told;
+        if (!told++) droid_log("reserve: the reservations' table is full (%d)", vres_count);
+        return NULL;
+    }
     // where the game asked, when it is free (Linux's hint: Genshin Impact's GC builds its heap
     // at 0x7000000000 and counts from there - elsewhere, its sizes came out negative)
     if (hint && !((uintptr_t)hint & (VCHUNK - 1))) {
@@ -2705,6 +2715,8 @@ static void *vres_reserve(size_t len, void *hint) {
             if (!v->committed || !v->phys) return NULL;
             v->base = got;
             v->len = sz;
+            v->asked = len;
+            v->gone = NULL;
             v->file_fd = -1;
             v->file_off = 0;
             vres_count++;
@@ -2743,7 +2755,10 @@ static void *vres_reserve(size_t len, void *hint) {
     if (!v->committed || !v->phys) return NULL;
     v->base = a;
     v->len = sz;
+    v->asked = len;
+    v->gone = NULL;
     vres_count++;
+    if ((vres_count & 127) == 0) droid_log("reserve: %d reservations open", vres_count);
     return a;
 }
 
@@ -3016,7 +3031,53 @@ static void vres_release(vreserve *v) {
     sceKernelMunmap(v->base, v->len);
     free(v->committed);
     free(v->phys);
+    free(v->dropped);
+    free(v->gone);
     *v = vres[--vres_count];
+}
+
+// munmap of part of a reservation (an allocator trimming its alignment, or freeing one segment of
+// its arena): its whole 64 KB parts are marked gone; a 2 MB piece all gone gives its memory back
+// (and stays reserved, nobody else's); the reservation all gone is released. Parts only partly
+// unmapped are kept (never one freed that may still be in use). The parts past what the game
+// asked (the rounding to 2 MB) count as gone from the start.
+static void vres_unmap_part(vreserve *v, const void *addr, size_t len) {
+    const size_t chunks = v->len / VCHUNK;
+    if (!v->gone) {
+        v->gone = calloc(chunks, sizeof(uint32_t));
+        if (!v->gone) return;
+        const size_t asked = (v->asked + VPART - 1) / VPART; // parts in use, from the start
+        for (size_t p = asked; p < chunks * 32; p++) v->gone[p / 32] |= 1u << (p % 32);
+    }
+    const char *lo = (const char *)addr, *hi = lo + len;
+    if (lo < v->base) lo = v->base;
+    if (hi > v->base + v->len) hi = v->base + v->len;
+    const size_t p0 = ((size_t)(lo - v->base) + VPART - 1) / VPART, p1 = (size_t)(hi - v->base) / VPART;
+    for (size_t p = p0; p < p1; p++) v->gone[p / 32] |= 1u << (p % 32);
+    int all = 1;
+    for (size_t i = 0; i < chunks; i++) {
+        if (v->gone[i] != 0xFFFFFFFFu) {
+            all = 0;
+            continue;
+        }
+        if (!v->committed[i]) continue;
+        char *chunk = v->base + i * VCHUNK;
+        void *at = chunk;
+        sceKernelMunmap(chunk, VCHUNK);
+        sceKernelReleaseDirectMemory(v->phys[i], VCHUNK);
+        v->committed[i] = 0;
+        v->phys[i] = 0;
+        if (v->dropped) v->dropped[i] = 0;
+        if (sceKernelReserveVirtualRange(&at, VCHUNK, 0x10 /* fixed */, 0) != 0 || at != (void *)chunk) {
+            static int told;
+            if (!told++) droid_log("reserve: a piece unmapped could not be reserved again (%p)", (void *)chunk);
+        }
+    }
+    if (all) {
+        static int told;
+        if (told++ < 4) droid_log("reserve: %zu KB released in parts (%d reservations open)", v->len >> 10, vres_count - 1);
+        vres_release(v);
+    }
 }
 
 // ---- speed test (once at start): our committed memory vs malloc, file reads into each --
@@ -3469,6 +3530,11 @@ static void *l_mmap(void *addr, size_t len, int prot, int flags, int fd, long of
     dmap_enter();
     vreserve *v = (flags & L_MAP_FIXED) ? vres_at(addr) : NULL;
     if (v) { // MAP_FIXED over a reservation: turn that part on
+        if (v->gone) { // (parts unmapped before: in use again)
+            const char *lo = addr, *hi = lo + len;
+            if (hi > v->base + v->len) hi = v->base + v->len;
+            for (size_t p = (size_t)(lo - v->base) / VPART; v->base + p * VPART < hi; p++) v->gone[p / 32] &= ~(1u << (p % 32));
+        }
         int rc = vres_commit(v, addr, len, prot ? prot : 3);
         dmap_leave();
         return rc == 0 ? addr : MAP_FAILED;
@@ -3661,7 +3727,8 @@ static int l_munmap(void *addr, size_t len) {
     }
     vreserve *v = vres_at(addr);
     if (v) { // the whole reservation goes; part of it stays reserved
-        if ((char *)addr == v->base && len >= v->len) vres_release(v);
+        if ((char *)addr == v->base && (len >= v->len || len >= v->asked)) vres_release(v);
+        else vres_unmap_part(v, addr, len);
         dmap_leave();
         return 0;
     }

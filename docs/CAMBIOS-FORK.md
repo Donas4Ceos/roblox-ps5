@@ -102,6 +102,25 @@ cambiar de servidor (teletransporte o "The server has shut down"), el juego se q
 Sin probar en la consola todavía (hace falta compilar). Mientras tanto, mantener presionado el clic
 del touchpad 0,6 s cambia entre mando y cursor, y eso también vuelve a anunciar el mando.
 
+## Memoria que no se devolvía (cierre por memoria tras varios cambios de servidor)
+
+Log del 2026-12-11: después de 3 teletransportes, `mmap: no way to reserve 24 KB; trying real memory`
+se repetía, y a los 10 minutos Roblox se cerró con `RBXCRASH: OutOfMemoryGraphics`.
+
+Causa (`src/linux_abi.c`): las reservas de espacio sin memoria (`mmap` con `PROT_NONE`, como las de
+mimalloc) se guardan en una tabla de 256 que solo se liberaba si el juego hacía `munmap` de la
+reserva entera y con el tamaño redondeado a 2 MB. Una reserva de 24 KB liberada con 24 KB, o un
+asignador que recorta su reserva o libera un segmento de en medio, la dejaba ahí para siempre, con
+su memoria. La tabla se llenaba y desde ahí cada reserva se tomaba como memoria real.
+
+Arreglo:
+- Se guarda el tamaño que pidió el juego (`asked`); un `munmap` desde el inicio con ese tamaño
+  libera la reserva.
+- `vres_unmap_part`: un `munmap` de una parte marca sus trozos de 64 KB como liberados; un trozo de
+  2 MB liberado entero devuelve su memoria a la consola (y sigue reservado); la reserva liberada
+  entera se suelta. Un `mmap` fijo encima vuelve a marcarla en uso.
+- La tabla pasa de 256 a 1024, y el log dice cuándo se llena y cuántas hay abiertas.
+
 ## Pruebas
 
 ```bash

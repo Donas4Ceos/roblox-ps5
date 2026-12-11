@@ -52,6 +52,8 @@ chk src/gameactivity_host.c 'static void rbx_gp_resync(void)' docs/CAMBIOS-FORK.
     "el mando se anuncia de nuevo tras teleport    [FORK]"
 chk src/app_main.c 'pad_reopen("controller away", 0)' docs/CAMBIOS-FORK.md \
     "el control se reabre si se desconecta         [FORK]"
+chk src/linux_abi.c 'static void vres_unmap_part(vreserve *v, const void *addr, size_t len)' docs/CAMBIOS-FORK.md \
+    "reservas liberadas por partes se devuelven    [FORK]"
 
 if [ $bad = 0 ]; then
     echo "todo en su sitio."
