@@ -403,3 +403,11 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 - X86Prof: en el atasco, el 100 % de las muestras del hilo que presenta están dormidas en libroblox+0x2c38a26 (el `syscall(futex)` sin timeout del planificador de trabajos). En las caídas dentro del juego también salen +0x2694e94, +0x1be059f y +0x266be33.
 - La simbolización mostró `arm_futex_real` en ese wait, pero es el futex x86 nuevo (`xfx_futex`, en línea dentro de `arm_futex_real`). El informe dice "0 lost": nadie cambió la palabra en la que duerme. Mientras tanto, cuatro workers se despiertan entre ellos cientos de veces por segundo.
 - Siguiente: el informe lista cada espera x86 de 2 s o más, con su hilo, su dirección y su palabra (`futex: thread … asleep … on …`). Con las cuentas por palabra se ve si alguien toca esa dirección.
+
+### Prueba 24: "error de conexión" en pantalla por X86Prof
+
+- Con X86Prof, Roblox mostraba errores de conexión (`HttpError: ConnectFailed` hacia apis/users/thumbnails.roblox.com). El SIGPROF del muestreo llegaba a hilos nuestros: la lista de hilos x86 guardaba los `pthread_t` de hilos ya terminados, y la consola los reutiliza para hilos nuevos, como el hilo que hace el `connect` en segundo plano. El `connect` o el `poll` de ese hilo volvían con EINTR. Conteo por corrida: 191–214 connects con EINTR con X86Prof, 0–2 sin él. Los atascos de esas corridas estaban contaminados por esto.
+- Arreglos:
+  - un hilo x86 que termina sale de la lista (su hueco se reutiliza), y X86Prof señala bajo el candado de la lista;
+  - el `connect` en segundo plano, si una señal corta su espera, sigue esperando con `poll(POLLOUT)` y lee `SO_ERROR`;
+  - `poll` de sockets con EINTR por una señal que no es del juego sigue esperando el tiempo restante, como Linux.

@@ -327,6 +327,7 @@ static void x86_altstack_drop(void) {
     munmap(x86_alt, X86_ALT);
     x86_alt = NULL;
 }
+static void x86_thread_forget(void); // (below: an ended thread out of the dump / X86Prof list)
 static void *x_thread_entry(void *p) {
     x_thread_start s = *(x_thread_start *)p;
     free(p);
@@ -342,6 +343,7 @@ static void *x_thread_entry(void *p) {
     }
     x86_altstack_here();
     void *r = s.start(s.arg);
+    x86_thread_forget();
     xk_thread_end();
     x86_altstack_drop();
     return r;
@@ -393,6 +395,7 @@ static int x_pthread_create(pthread_t *t, const void *attr, void *(*start)(void 
 static int x_pthread_join(pthread_t t, void **ret) { const int r = pthread_join(t, ret); return r ? droid_linux_errno(r) : 0; }
 static int x_pthread_detach(pthread_t t) { const int r = pthread_detach(t); return r ? droid_linux_errno(r) : 0; }
 static void x_pthread_exit(void *v) {
+    x86_thread_forget();
     xk_thread_end();
     pthread_exit(v);
 }
@@ -975,9 +978,27 @@ void x86_crash_report(uint64_t rip, const uint64_t *sp, uint64_t rbp, void (*out
 #define X86_THREADS 256
 static pthread_t x86_threads[X86_THREADS];
 static volatile int x86_thread_n;
+// An ended thread's slot is emptied (0): its pthread_t can come back as one of OUR threads (stage 29:
+// X86Prof's SIGPROF reached a connect thread of net_shim's, EINTR, "ConnectFailed" on screen); a slot
+// emptied is used again before the list grows.
+static pthread_mutex_t x86_threads_lock = PTHREAD_MUTEX_INITIALIZER;
 static void x86_thread_note(void) {
-    const int i = __atomic_fetch_add(&x86_thread_n, 1, __ATOMIC_ACQ_REL);
-    if (i < X86_THREADS) x86_threads[i] = pthread_self();
+    pthread_mutex_lock(&x86_threads_lock);
+    int i = 0;
+    const int n = x86_thread_n < X86_THREADS ? x86_thread_n : X86_THREADS;
+    while (i < n && x86_threads[i]) i++;
+    if (i < X86_THREADS) {
+        x86_threads[i] = pthread_self();
+        if (i == x86_thread_n) __atomic_store_n(&x86_thread_n, i + 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&x86_threads_lock);
+}
+static void x86_thread_forget(void) {
+    pthread_mutex_lock(&x86_threads_lock);
+    const int n = x86_thread_n < X86_THREADS ? x86_thread_n : X86_THREADS;
+    for (int i = 0; i < n; i++)
+        if (x86_threads[i] && pthread_equal(x86_threads[i], pthread_self())) x86_threads[i] = 0;
+    pthread_mutex_unlock(&x86_threads_lock);
 }
 static void (*x86_dump_out)(const char *line, int n);
 static volatile int x86_dump_done;
@@ -1025,7 +1046,7 @@ void x86_dump_threads(pthread_t mark, void (*out)(const char *line, int n)) {
                      (unsigned long long)(uintptr_t)mark);
     out(l, k);
     for (int i = 0; i < n; i++) {
-        if (pthread_equal(x86_threads[i], pthread_self())) continue;
+        if (!x86_threads[i] || pthread_equal(x86_threads[i], pthread_self())) continue;
         __atomic_store_n(&x86_dump_done, 0, __ATOMIC_RELEASE);
         if (pthread_kill(x86_threads[i], SIGXCPU) != 0) continue; // (ended)
         for (int t = 0; t < 100 && !__atomic_load_n(&x86_dump_done, __ATOMIC_ACQUIRE); t++) usleep(1000);
@@ -1082,7 +1103,11 @@ static void *xp_thread(void *arg) {
     for (unsigned i = 0;; i++) {
         usleep(250);
         const int n = x86_thread_n < X86_THREADS ? x86_thread_n : X86_THREADS;
-        if (n) pthread_kill(x86_threads[i % (unsigned)n], SIGPROF);
+        if (!n) continue;
+        pthread_mutex_lock(&x86_threads_lock); // (not ended meanwhile: its slot read and signalled together)
+        const pthread_t t = x86_threads[i % (unsigned)n];
+        if (t) pthread_kill(t, SIGPROF);
+        pthread_mutex_unlock(&x86_threads_lock);
     }
     return NULL;
 }

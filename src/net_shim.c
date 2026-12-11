@@ -325,6 +325,17 @@ static void *ac_thread(void *p) {
     clock_gettime(CLOCK_MONOTONIC, &t0);
     const int rc = connect(j->fd, (struct sockaddr *)&j->h, j->hl);
     int e = rc == 0 ? 0 : errno;
+    if (e == EINTR || e == EINPROGRESS || e == EALREADY) { // a signal cut the wait: the connection goes on
+        struct pollfd w = { .fd = j->fd, .events = POLLOUT };
+        for (int k = 0; k < 750; k++) { // (75 s, as the console's own connect)
+            const int pr = poll(&w, 1, 100);
+            if (pr > 0) break;
+            if (pr < 0 && errno != EINTR) break;
+        }
+        socklen_t el = sizeof e;
+        if (getsockopt(j->fd, SOL_SOCKET, SO_ERROR, &e, &el) != 0) e = errno;
+        else if (!e && !(w.revents & POLLOUT)) e = ETIMEDOUT;
+    }
     if (e == EISCONN) e = 0;
     clock_gettime(CLOCK_MONOTONIC, &t1);
     const double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
@@ -1490,7 +1501,19 @@ static int poll_sockets(struct pollfd *fds, nfds_t n, int timeout) {
         // 140,709 polls in one session, the render thread starved, the screen black).
         const int sliced = signal_safe_waits();
         int slice = !sliced ? (int)left : (timeout < 0 ? 100 : (int)(left < 100 ? left : 100));
+        struct timespec p0, p1;
+        clock_gettime(CLOCK_MONOTONIC, &p0);
         int r = poll(fds, n, peek_ready(fds, n) ? 0 : slice);
+        if (r < 0 && errno == EINTR && !(signal_safe_waits() && arm_sig_waiting())) {
+            // a signal of no concern to the game (X86Prof's SIGPROF, a stall dump's SIGXCPU): the wait
+            // goes on for what is left of it, as Linux restarts it (stage 29: 346-1925 EINTRs a run)
+            if (timeout >= 0) {
+                clock_gettime(CLOCK_MONOTONIC, &p1);
+                left -= (p1.tv_sec - p0.tv_sec) * 1000 + (p1.tv_nsec - p0.tv_nsec) / 1000000;
+                if (left <= 0) return 0;
+            }
+            continue;
+        }
         if (r < 0) return r;
         int peeked = peek_ready(fds, n); // after the wait too: a close poll didn't say
         if (r > 0 || peeked) {
