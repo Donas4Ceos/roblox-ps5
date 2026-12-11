@@ -1670,6 +1670,154 @@ static VkResult VKAPI_CALL b_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR
 static PFN_vkVoidFunction VKAPI_CALL b_vkGetInstanceProcAddr(VkInstance instance, const char *name);
 static PFN_vkVoidFunction VKAPI_CALL b_vkGetDeviceProcAddr(VkDevice device, const char *name);
 
+// ---- the driver's compiled pipelines kept between sessions ----------------------------------------
+// A pipeline the driver had not seen took it 2-8 s to compile (stage 31, a 5v5: 10 freezes whose last
+// call was vkCreateGraphicsPipelines, one chained to 8.4 s - characters and effects coming into view).
+// One VkPipelineCache of ours per device, filled from <game>/vk_pipeline_cache.bin (the driver checks
+// the header and drops data of another driver or GPU), used by every pipeline the game makes without a
+// cache of its own and given as the initial data of each cache the game makes; written back by a thread
+// of ours 20 s after a new pipeline (temp file, then renamed). tools.txt "NoPipelineCache": off.
+static VkPipelineCache pc_mine;
+static VkDevice pc_dev;
+static pthread_mutex_t pc_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile int pc_dirty;
+static int pc_off(void) {
+    static int off = -1;
+    if (off < 0) off = droid_tool("NoPipelineCache") != 0;
+    return off;
+}
+static void *pc_file_read(size_t *n) {
+    char path[400];
+    FILE *f = fopen(game_path(path, sizeof path, "vk_pipeline_cache.bin"), "rb");
+    *n = 0;
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    const long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    void *d = len > 0 && len < (256L << 20) ? malloc((size_t)len) : NULL;
+    if (d && fread(d, 1, (size_t)len, f) == (size_t)len) *n = (size_t)len;
+    else { free(d); d = NULL; }
+    fclose(f);
+    return d;
+}
+static void pc_save(void) {
+    pthread_mutex_lock(&pc_lock);
+    if (!pc_mine || !pc_dirty) { pthread_mutex_unlock(&pc_lock); return; }
+    pc_dirty = 0;
+    VkDevice dev = pc_dev;
+    VkPipelineCache c = pc_mine;
+    pthread_mutex_unlock(&pc_lock);
+    DEV(vkGetPipelineCacheData);
+    size_t n = 0;
+    if (vkGetPipelineCacheData(dev, c, &n, NULL) != VK_SUCCESS || !n) return;
+    void *d = malloc(n);
+    if (!d) return;
+    if (vkGetPipelineCacheData(dev, c, &n, d) == VK_SUCCESS) {
+        char path[400], tmp[420];
+        game_path(path, sizeof path, "vk_pipeline_cache.bin");
+        snprintf(tmp, sizeof tmp, "%s.new", path);
+        FILE *f = fopen(tmp, "wb");
+        if (f) {
+            const int ok = fwrite(d, 1, n, f) == n;
+            fclose(f);
+            if (ok && rename(tmp, path) == 0) droid_log("vulkan: pipeline cache saved (%zu KB)", n >> 10);
+            else unlink(tmp);
+        }
+    }
+    free(d);
+}
+static void *pc_saver(void *arg) {
+    (void)arg;
+    for (;;) {
+        sleep(20);
+        if (pc_dirty) pc_save();
+    }
+    return NULL;
+}
+static VkPipelineCache pc_for(VkDevice dev) {
+    if (pc_off()) return VK_NULL_HANDLE;
+    pthread_mutex_lock(&pc_lock);
+    if (!pc_mine || pc_dev != dev) {
+        DEV(vkCreatePipelineCache);
+        size_t n = 0;
+        void *d = pc_file_read(&n);
+        VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = n, .pInitialData = d };
+        VkPipelineCache c = VK_NULL_HANDLE;
+        VkResult r = vkCreatePipelineCache(dev, &ci, NULL, &c);
+        if (r != VK_SUCCESS && d) { ci.initialDataSize = 0, ci.pInitialData = NULL; r = vkCreatePipelineCache(dev, &ci, NULL, &c); }
+        free(d);
+        if (r == VK_SUCCESS) {
+            pc_mine = c, pc_dev = dev;
+            static int saver;
+            pthread_t t;
+            if (!saver++ && pthread_create(&t, NULL, pc_saver, NULL) == 0) pthread_detach(t);
+        }
+        droid_log("vulkan: our pipeline cache -> %d, %zu KB from the last sessions", r, n >> 10);
+    }
+    VkPipelineCache c = pc_mine;
+    pthread_mutex_unlock(&pc_lock);
+    return c;
+}
+static VkResult VKAPI_CALL b_vkCreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32_t n,
+                                                       const VkGraphicsPipelineCreateInfo *ci,
+                                                       const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    (void)alloc;
+    static PFN_vkCreateGraphicsPipelines real;
+    if (!real) real = (PFN_vkCreateGraphicsPipelines)host_gdpa(dev, "vkCreateGraphicsPipelines");
+    const int ours = cache == VK_NULL_HANDLE;
+    if (ours) cache = pc_for(dev);
+    const double t0 = vk_secs();
+    VkResult r = real(dev, cache, n, ci, NULL, out);
+    const double ms = (vk_secs() - t0) * 1000;
+    pc_dirty = 1;
+    static int told;
+    if (ms >= 100 && told++ < 60) droid_log("vulkan: %u graphics pipeline(s) took %.0f ms (%s cache)", n, ms, ours ? "our" : "the game's");
+    return r;
+}
+static VkResult VKAPI_CALL b_vkCreateComputePipelines(VkDevice dev, VkPipelineCache cache, uint32_t n,
+                                                      const VkComputePipelineCreateInfo *ci,
+                                                      const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    (void)alloc;
+    static PFN_vkCreateComputePipelines real;
+    if (!real) real = (PFN_vkCreateComputePipelines)host_gdpa(dev, "vkCreateComputePipelines");
+    if (cache == VK_NULL_HANDLE) cache = pc_for(dev);
+    pc_dirty = 1;
+    return real(dev, cache, n, ci, NULL, out);
+}
+// The game's own cache: started from what we kept (its own initial data, if any, wins), and merged
+// into ours at the end so the file has it.
+static VkResult VKAPI_CALL b_vkCreatePipelineCache(VkDevice dev, const VkPipelineCacheCreateInfo *ci,
+                                                   const VkAllocationCallbacks *alloc, VkPipelineCache *out) {
+    (void)alloc;
+    static PFN_vkCreatePipelineCache real;
+    if (!real) real = (PFN_vkCreatePipelineCache)host_gdpa(dev, "vkCreatePipelineCache");
+    if (pc_off() || (ci && ci->initialDataSize)) return real(dev, ci, NULL, out);
+    VkPipelineCacheCreateInfo mine = *ci;
+    size_t n = 0;
+    void *d = pc_file_read(&n);
+    mine.initialDataSize = n, mine.pInitialData = d;
+    VkResult r = real(dev, &mine, NULL, out);
+    if (r != VK_SUCCESS && d) r = real(dev, ci, NULL, out);
+    free(d);
+    static int told;
+    if (told++ < 4) droid_log("vulkan: the game's pipeline cache started with %zu KB of ours -> %d", n, r);
+    return r;
+}
+static void VKAPI_CALL b_vkDestroyPipelineCache(VkDevice dev, VkPipelineCache c, const VkAllocationCallbacks *alloc) {
+    (void)alloc;
+    static PFN_vkDestroyPipelineCache real;
+    if (!real) real = (PFN_vkDestroyPipelineCache)host_gdpa(dev, "vkDestroyPipelineCache");
+    if (!pc_off() && c && c != pc_mine) {
+        VkPipelineCache ours = pc_for(dev);
+        if (ours) {
+            DEV(vkMergePipelineCaches);
+            vkMergePipelineCaches(dev, ours, 1, &c);
+            pc_dirty = 1;
+        }
+    }
+    real(dev, c, NULL);
+}
+
 // The game's GPU timings (timestamp queries): with VK_QUERY_RESULT_WAIT_BIT on a query the GPU has
 // not reached, the call blocks. Once such a wait took 100 ms or more in X86Native, later ones are
 // asked without the wait: VK_NOT_READY, which a game's GPU profiler takes as "no sample yet".
@@ -1715,6 +1863,7 @@ static const struct { const char *name; void *fn; } ours[] = {
     O(vkGetSwapchainImagesKHR), O(vkDestroySwapchainKHR),
     O(vkQueueSubmit), O(vkQueueWaitIdle), O(vkAcquireNextImageKHR), // (locked only while a splash shows)
     O(vkGetQueryPoolResults), O(vkWaitForFences), // (X86Native: timed)
+    O(vkCreateGraphicsPipelines), O(vkCreateComputePipelines), O(vkCreatePipelineCache), O(vkDestroyPipelineCache),
     { "vkGetPhysicalDeviceProperties2KHR", (void *)b_vkGetPhysicalDeviceProperties2 },
     { "vkCreateDebugReportCallbackEXT", (void *)b_vkCreateDebugUtilsMessengerEXT },
     { "vkDestroyDebugReportCallbackEXT", (void *)b_vkDestroyDebugUtilsMessengerEXT },
