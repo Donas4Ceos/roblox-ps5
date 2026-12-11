@@ -2104,7 +2104,9 @@ static void crash_setup(void) {
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = crash_handler;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    static char alt[64 << 10];
+    // 1 MB: the handler serves lazy memory's first touch too (a file's piece read in) and writes the
+    // crash report; on 64 KB it overflowed and the process ended without a word (X86Native, stage 18)
+    static char alt[1 << 20];
     stack_t ss = { .ss_sp = alt, .ss_size = sizeof(alt), .ss_flags = 0 };
     sigaltstack(&ss, NULL);
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };

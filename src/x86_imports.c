@@ -14,6 +14,7 @@
 // turned into calls here at load time (x86_fixup), before its constructors run.
 #include <errno.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <signal.h>
 #include <ucontext.h>
 #include <stdarg.h>
@@ -295,6 +296,35 @@ static void xk_thread_end(void) { // POSIX: values set again by a destructor get
 typedef struct { void *(*start)(void *); void *arg; } x_thread_start;
 static uint32_t this_thread_tag(void);
 static void x86_thread_note(void);
+// A signal stack of 1 MB for each thread that runs the library's code (those made here, and the
+// host's own that call into it: JNI, the looper, GameActivity). The handler serves lazy memory's
+// first touch (a file's piece read in) and the crash report; 64 KB overflowed and the console
+// ended the process with no word (stages 12-18). Once per thread.
+#define X86_ALT (1u << 20)
+static __thread void *x86_alt;
+void x86_altstack_here(void) {
+    if (x86_alt) return;
+    stack_t cur;
+    if (sigaltstack(NULL, &cur) == 0 && !(cur.ss_flags & SS_DISABLE) && cur.ss_size >= X86_ALT) {
+        x86_alt = (void *)1; // (the main thread's: crash_setup)
+        return;
+    }
+    void *m = mmap(NULL, X86_ALT, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) return;
+    stack_t ss = { .ss_sp = m, .ss_size = X86_ALT, .ss_flags = 0 };
+    if (sigaltstack(&ss, NULL) != 0) {
+        munmap(m, X86_ALT);
+        return;
+    }
+    x86_alt = m;
+}
+static void x86_altstack_drop(void) {
+    if (!x86_alt || x86_alt == (void *)1) return;
+    stack_t off = { .ss_sp = NULL, .ss_size = 0, .ss_flags = SS_DISABLE };
+    sigaltstack(&off, NULL);
+    munmap(x86_alt, X86_ALT);
+    x86_alt = NULL;
+}
 static void *x_thread_entry(void *p) {
     x_thread_start s = *(x_thread_start *)p;
     free(p);
@@ -308,20 +338,10 @@ static void *x_thread_entry(void *p) {
         droid_log("x86: thread in: pthread %p, fs:0 %#llx, its keys at %p", (void *)pthread_self(),
                   (unsigned long long)fs0, (void *)xk_val);
     }
-    // its own signal stack (only the main thread had one): a fault on a full stack still reaches
-    // the crash handler (SA_ONSTACK) and leaves its CRASH lines instead of a silent end
-    stack_t ss = { .ss_sp = malloc(64 << 10), .ss_size = 64 << 10, .ss_flags = 0 };
-    if (ss.ss_sp && sigaltstack(&ss, NULL) != 0) {
-        free(ss.ss_sp);
-        ss.ss_sp = NULL;
-    }
+    x86_altstack_here();
     void *r = s.start(s.arg);
     xk_thread_end();
-    if (ss.ss_sp) {
-        stack_t off = { .ss_sp = NULL, .ss_size = 0, .ss_flags = SS_DISABLE };
-        sigaltstack(&off, NULL);
-        free(ss.ss_sp);
-    }
+    x86_altstack_drop();
     return r;
 }
 static so_module *x86_mod; // the x86-64 library being loaded / run (X86Probe)
@@ -575,6 +595,7 @@ uint64_t x86_native_call(uint64_t fn, const uint64_t *x, int nx, const float *f,
     for (int i = 0; i < nstk && ns < 18; i++) s[ns++] = stk[i];
     for (int i = 0; i < nf && i < 8; i++) v[i] = f[i];
     if (!fn) return 0;
+    x86_altstack_here(); // (a host thread calling into the library)
     return ((x86_call16)(uintptr_t)fn)(r[0], r[1], r[2], r[3], r[4], r[5], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
                                        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12],
                                        s[13], s[14], s[15], s[16], s[17]);

@@ -302,6 +302,15 @@ como número x86-64 y rdi/rsi/rdx/r10/r8/r9 como argumentos, lo sirve como las l
 ruta ARM (`arm_linux_syscall`, -errno en rax) y sigue después. Las primeras 64 (menos futex) quedan
 en el log como `x86: raw syscall N at libroblox+...`. Otra build de la librería: el log dice 0.
 
+Prueba 13 (c1222ce): las trampas se instalaron (11 de 16; las otras 5 ya eran gettid/getpid) y
+la espera del hilo de render resultó normal (un futex de su sistema de tareas). Pero en la prueba
+anterior ya había tres CRASH con la dirección justo debajo de un bloque de 64 KB y el rip dentro del
+propio Hydroid: el manejador de señales (que también sirve la memoria perezosa, leyendo trozos de
+archivo) se desbordaba en su pila alternativa de 64 KB, y un fallo así termina en un cierre del
+kernel sin ninguna línea. Ahora la pila alternativa es de 1 MB: la del hilo principal
+(`crash_setup`) y una por cada hilo que corre código de la librería (`x86_altstack_here`: los de
+`x_pthread_create`, los del host que entran por JNI, `x86_native_call` o el looper).
+
 Argumentos opcionales: `X86Native notrace` quita el anillo de imports (más rápido, pero un CRASH ya
 no dice qué import se llamó al final); `X86Native /otra/ruta/libroblox.so` usa otro archivo.
 

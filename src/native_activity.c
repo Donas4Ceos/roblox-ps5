@@ -149,6 +149,11 @@ static int64_t looper_now_ms(void) {
 
 static int looper_poll_once(int timeout_ms, int *out_fd, int *out_events, void **out_data) {
     droid_looper *l = my_looper ? my_looper : &the_looper;
+    extern int droid_x86_game;
+    if (droid_x86_game) { // its callbacks are the library's own native code: a 1 MB signal stack here too
+        void x86_altstack_here(void); // x86_imports.c
+        x86_altstack_here();
+    }
     { // which loopers get polled, by which threads (once each: a queue on one nobody polls is never read)
         static struct { void *l; unsigned long th; } seen[16];
         static int nseen;

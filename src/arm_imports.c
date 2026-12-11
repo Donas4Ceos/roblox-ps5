@@ -1607,7 +1607,9 @@ static jobject x86_NewObjectV(JNIEnv *e, jclass c, jmethodID m, va_list ap) {
 static pthread_t x86_env_main;
 static int x86_env_main_set;
 static __thread JNIEnv x86_env_tl;
+void x86_altstack_here(void); // x86_imports.c: a 1 MB signal stack for a thread that runs the library's code
 static JNIEnv *x86_env_of_this_thread(void) {
+    x86_altstack_here();
     if (!x86_env_main_set || pthread_equal(pthread_self(), x86_env_main)) return &x86_env_obj;
     if (!x86_env_tl) x86_env_tl = &x86_jni_iface;
     return &x86_env_tl;
@@ -1735,6 +1737,7 @@ static void arm_jni_setup(void) {
 void *arm_jni_env(void) {
     if (droid_x86_game) { // X86Native: the x86 table (no thunks)
         x86_jni_setup();
+        x86_altstack_here();
         if (!x86_env_main_set) {
             x86_env_main = pthread_self();
             x86_env_main_set = 1;
