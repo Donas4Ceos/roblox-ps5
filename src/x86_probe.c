@@ -186,5 +186,9 @@ so_module *x86_native_load(void) {
         droid_x86_game = 0;
         return NULL;
     }
+    if (droid_tool("X86Prof")) { // where the CPU goes when frames drop (x86_imports.c)
+        void x86_prof_start(void);
+        x86_prof_start();
+    }
     return &m;
 }

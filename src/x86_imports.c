@@ -1032,6 +1032,90 @@ void x86_dump_threads(pthread_t mark, void (*out)(const char *line, int n)) {
     }
 }
 
+// ---- X86Prof: where the CPU goes when frames drop ------------------------------------------------
+// tools.txt "X86Prof" (with X86Native): a thread of ours sends the library's threads SIGPROF in turn,
+// one every 250 us. The handler notes where the thread is - its own rip (library+offset, eboot or
+// libkernel) and the first library address up its frame chain (who called into our code) - unless it
+// sits in libkernel (asleep in a wait: no CPU). Each 5 s window (vulkan_bridge.c's frame histogram)
+// x86_prof_window says the 20 busiest places when the frames dropped, and starts again.
+#define XP_SLOTS 2048
+static struct { uint64_t self, caller; unsigned n; } xp[XP_SLOTS];
+static volatile unsigned xp_total, xp_asleep;
+static int xp_on;
+static inline int xp_in_lib(uint64_t a) {
+    return x86_mod && x86_mod->base && a >= (uint64_t)(uintptr_t)x86_mod->base &&
+           a < (uint64_t)(uintptr_t)x86_mod->base + x86_mod->size;
+}
+static void xp_handler(int sig, siginfo_t *si, void *ctx) {
+    (void)sig, (void)si;
+    ucontext_t *uc = ctx;
+#ifdef __linux__
+    const uint64_t rip = (uint64_t)uc->uc_mcontext.gregs[16], rsp = (uint64_t)uc->uc_mcontext.gregs[15];
+    uint64_t rbp = (uint64_t)uc->uc_mcontext.gregs[10];
+#else
+    const uint64_t rip = (uint64_t)uc->uc_mcontext.mc_rip, rsp = (uint64_t)uc->uc_mcontext.mc_rsp;
+    uint64_t rbp = (uint64_t)uc->uc_mcontext.mc_rbp;
+#endif
+    __atomic_fetch_add(&xp_total, 1, __ATOMIC_RELAXED);
+    if (rip >= 0x800000000ull && rip < 0x800100000ull) { __atomic_fetch_add(&xp_asleep, 1, __ATOMIC_RELAXED); return; }
+    uint64_t caller = xp_in_lib(rip) ? rip : 0;
+    for (int i = 0; i < 12 && !caller && rbp >= rsp && rbp < rsp + (1u << 20) && !(rbp & 7); i++) {
+        const uint64_t *f = (const uint64_t *)(uintptr_t)rbp;
+        if (xp_in_lib(f[1])) caller = f[1];
+        if (f[0] <= rbp) break;
+        rbp = f[0];
+    }
+    unsigned h = (unsigned)(((rip >> 4) ^ (caller >> 3) * 2654435761u) % XP_SLOTS);
+    for (int probe = 0; probe < 8; probe++, h = (h + 1) % XP_SLOTS) {
+        if (xp[h].n && (xp[h].self != rip || xp[h].caller != caller)) continue;
+        xp[h].self = rip, xp[h].caller = caller; // (one sampled thread at a time: no race on a slot)
+        xp[h].n++;
+        return;
+    }
+}
+static void *xp_thread(void *arg) {
+    (void)arg;
+    for (unsigned i = 0;; i++) {
+        usleep(250);
+        const int n = x86_thread_n < X86_THREADS ? x86_thread_n : X86_THREADS;
+        if (n) pthread_kill(x86_threads[i % (unsigned)n], SIGPROF);
+    }
+    return NULL;
+}
+void x86_prof_start(void) {
+    if (xp_on++) return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = xp_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGPROF, &sa, NULL);
+    pthread_t t;
+    if (pthread_create(&t, NULL, xp_thread, NULL) == 0) pthread_detach(t);
+    droid_log("x86: X86Prof on: one thread sampled every 250 us, the busiest places when frames drop");
+}
+void x86_prof_window(int frames) {
+    if (!xp_on) return;
+    if (frames < 250) {
+        const unsigned total = xp_total, asleep = xp_asleep;
+        droid_log("x86 prof: %d frames in 5 s; %u samples, %u asleep in libkernel; the busiest:", frames, total, asleep);
+        for (int shown = 0; shown < 20; shown++) {
+            int best = -1;
+            for (int i = 0; i < XP_SLOTS; i++)
+                if (xp[i].n && (best < 0 || xp[i].n > xp[best].n)) best = i;
+            if (best < 0) break;
+            char a[80], b[80];
+            x86_name_addr(a, sizeof a, xp[best].self);
+            if (xp[best].caller && xp[best].caller != xp[best].self) x86_name_addr(b, sizeof b, xp[best].caller);
+            else b[0] = 0;
+            droid_log("x86 prof: %5u  %s%s%s", xp[best].n, a, b[0] ? "  from " : "", b);
+            xp[best].n = 0;
+        }
+    }
+    memset(xp, 0, sizeof xp);
+    xp_total = xp_asleep = 0;
+}
+
 // X86Probe's loading: this resolver and the fixup in, then the loader's own back. With
 // x86_imports_trace 0 (X86Native "notrace") the imports are the functions themselves (no ring: its
 // shared counter is one more locked write per call, on every thread)

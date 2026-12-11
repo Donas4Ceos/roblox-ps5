@@ -383,3 +383,10 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 - La emulación de futex recibía ~8000 llamadas por segundo, y cada wake despertaba todo un bucket (todos re-comprobaban su palabra).
 - Arreglo: X86Native tiene su propio futex. Cada hilo duerme en una condición propia, en la cola del bucket de su palabra, y un wake despierta solo a los primeros `val` que esperan esa palabra. Cubre WAIT/WAIT_BITSET (relativo, absoluto, CLOCK_REALTIME), WAKE/WAKE_BITSET, WAKE_OP y (CMP_)REQUEUE. Probado en el PC: 8 productores y 8 consumidores, 800 000 pasos sin perder ninguno, más el timeout.
 - Las cuentas de futex por hilo y palabra solo corren mientras no hay frames (`droid_fx_diag`, que enciende el vigilante); antes corrían en cada llamada. El informe lista las esperas x86 dormidas y avisa si alguna tiene la palabra cambiada.
+
+### Prueba 21 (cdb8905, sin SyncLog): futex sin wakes perdidos; los tirones siguen
+
+- 211 s, place y teleport, sin cuelgues. El informe del futex nuevo: "28 x86 waits asleep now (0 lost)".
+- Los fps no cambiaron de forma clara: el juego sostenido va a 59–60 y las caídas llegan en ráfagas (ventanas de 51, 106 y 183 frames entre los 160 y 192 s). La comparación con la prueba 20 no es justa: allí el usuario jugaba y aquí nadie tocaba el control.
+- Siguiente: `X86Prof` en tools.txt (junto a X86Native). Un hilo nuestro manda SIGPROF a los hilos de la librería por turno, uno cada 250 µs, y anota dónde está cada uno (su rip y la primera dirección de libroblox en su cadena de frames). No cuenta los que duermen en libkernel. En cada ventana de 5 s con menos de 250 frames, el log da los 20 sitios más ocupados (`x86 prof:`).
+- Además se probará `X86Native notrace`: el anillo de rastreo de imports hace un `lock xadd` en un contador compartido en cada llamada de cada hilo (pthread_mutex_lock/unlock, getspecific… cientos de miles por segundo).

@@ -1289,6 +1289,11 @@ static void pace_histogram(double t) {
     if (t - since >= 5.0) {
         droid_log("vulkan: frames shown for 1 refresh %d, 2 refreshes %d, 3 refreshes %d, 4+ %d (under one: %d)",
                   bins[0], bins[1], bins[2], bins[3], bins[4]);
+        { // X86Prof: the busiest places of a window whose frames dropped (x86_imports.c)
+            void x86_prof_window(int frames);
+            extern int droid_x86_game;
+            if (droid_x86_game) x86_prof_window(bins[0] + bins[1] + bins[2] + bins[3] + bins[4]);
+        }
         { // (and what the JIT translated meanwhile: the loads' stalls)
             void arm_translate_report(void); // arm_cpu.cpp
             arm_translate_report();
