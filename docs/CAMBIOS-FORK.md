@@ -349,3 +349,9 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 - La cadena x86 del abort pasa por libroblox+0x5d7c857, justo después de un `wmemchr` y un `memmove` dentro de un `std::wstring`. En modo x86 las funciones anchas (`wmemchr`, `wcslen`, `mbrtowc`…) venían de la libc de la consola, que usa `wchar_t` de 16 bits; Android usa 32 bits. El lado ARM ya usa `wide32.c` para eso, pero `x86_import` no lo consultaba.
 - Arreglo: `x86_import` pide primero a `wide32_resolve`. `wide32.c` gana `mbsnrtowcs` de 32 bits, que la libc++ de la x86 usa y que antes venía de `linux_abi.c` con el `wchar_t` de la consola. Test nuevo: `wmemchr` sale de wide32.
 - Diagnóstico de la espera de ~1 minuto antes del Home: a los 30 s del primer frame se escribe en trace.txt dónde está cada hilo x86 (`STALL --- 30 s …`).
+
+### Prueba 16 (13ee898): llega al Home y no se cierra; el render va a ~0,3 fps
+
+- Ya no se cae: APP_READY del Home a los ~2 s, primer frame a los 5,2 s, más de 2,5 min abierto sin CRASH (1,6 GB, 45 hilos). El abort de FMOD no volvió.
+- Lo malo: 40 presents en 150 s. El vigilante de frames repite "no present for ~500 ms" con último comando `vkGetQueryPoolResults`; la GPU responde al probe.
+- Siguiente paso (diagnóstico con alivio): `vkGetQueryPoolResults` y `vkWaitForFences` pasan por funciones propias. Se registran las primeras 20 lecturas de queries (flags, resultado, ms). Si una espera con `VK_QUERY_RESULT_WAIT_BIT` tarda 100 ms o más, las siguientes se piden sin espera (`VK_NOT_READY`). En X86Native, Acquire, Present y WaitForFences avisan cuando tardan 30 ms o más.

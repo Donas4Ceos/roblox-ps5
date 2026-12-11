@@ -863,6 +863,20 @@ static VkResult VKAPI_CALL b_vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmit
     if (droid_x86_game && nth <= 60) droid_log("vulkan: submit %d -> %d", nth, r);
     return r;
 }
+// X86Native (stage 21: 0.27 fps, the watcher's last command vkGetQueryPoolResults): a call that took
+// 30 ms or more says so (the first 80), so the next test shows what each frame waits on
+static double vk_secs(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+static void vk_slow(const char *what, double t0, const char *more) {
+    extern int droid_x86_game;
+    if (!droid_x86_game) return;
+    const double ms = (vk_secs() - t0) * 1000;
+    static int told;
+    if (ms >= 30 && told++ < 80) droid_log("vulkan: slow %s: %.0f ms%s", what, ms, more ? more : "");
+}
 static VkResult VKAPI_CALL b_vkQueueWaitIdle(VkQueue q) {
     static PFN_vkQueueWaitIdle real;
     if (!real) real = (PFN_vkQueueWaitIdle)host_gipa(the_instance, "vkQueueWaitIdle");
@@ -876,10 +890,16 @@ static VkResult VKAPI_CALL b_vkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR 
                                                    VkFence f, uint32_t *idx) {
     static PFN_vkAcquireNextImageKHR real;
     if (!real) real = (PFN_vkAcquireNextImageKHR)host_gipa(the_instance, "vkAcquireNextImageKHR");
-    if (!splash_on && !idle_on) return real(dev, s, timeout, sem, f, idx);
+    const double t0 = vk_secs();
+    if (!splash_on && !idle_on) {
+        VkResult r = real(dev, s, timeout, sem, f, idx);
+        vk_slow("vkAcquireNextImageKHR", t0, NULL);
+        return r;
+    }
     pthread_mutex_lock(&q_lock);
     VkResult r = real(dev, s, timeout, sem, f, idx);
     pthread_mutex_unlock(&q_lock);
+    vk_slow("vkAcquireNextImageKHR (with the queue's lock)", t0, NULL);
     return r;
 }
 
@@ -1585,6 +1605,7 @@ static VkResult VKAPI_CALL b_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR
         else droid_log("cores: X86Native - the thread presenting frames left where it is (no top priority)");
     }
     pace_frame();
+    const double t0 = vk_secs();
     VkResult r;
     scaled_chain *c = info->swapchainCount == 1 ? chain_of(info->pSwapchains[0]) : NULL;
     if (c) { // the game's frame onto the screen, then the screen's image presented
@@ -1602,6 +1623,7 @@ static VkResult VKAPI_CALL b_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR
     } else {
         r = f(q, info);
     }
+    vk_slow("vkQueuePresentKHR (with the scaling)", t0, NULL);
     {
         extern int droid_x86_game; // X86Native: each of the first frames and anything but success
         static int bad;
@@ -1631,6 +1653,40 @@ static VkResult VKAPI_CALL b_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR
 static PFN_vkVoidFunction VKAPI_CALL b_vkGetInstanceProcAddr(VkInstance instance, const char *name);
 static PFN_vkVoidFunction VKAPI_CALL b_vkGetDeviceProcAddr(VkDevice device, const char *name);
 
+// The game's GPU timings (timestamp queries): with VK_QUERY_RESULT_WAIT_BIT on a query the GPU has
+// not reached, the call blocks. Once such a wait took 100 ms or more in X86Native, later ones are
+// asked without the wait: VK_NOT_READY, which a game's GPU profiler takes as "no sample yet".
+static VkResult VKAPI_CALL b_vkGetQueryPoolResults(VkDevice dev, VkQueryPool pool, uint32_t first, uint32_t count,
+                                                   size_t size, void *data, VkDeviceSize stride, VkQueryResultFlags fl) {
+    static PFN_vkGetQueryPoolResults real;
+    static int no_wait, told;
+    extern int droid_x86_game;
+    if (!real) real = (PFN_vkGetQueryPoolResults)host_gdpa(dev, "vkGetQueryPoolResults");
+    if (droid_x86_game && no_wait && (fl & VK_QUERY_RESULT_WAIT_BIT)) fl &= ~(VkQueryResultFlags)VK_QUERY_RESULT_WAIT_BIT;
+    const double t0 = vk_secs();
+    VkResult r = real(dev, pool, first, count, size, data, stride, fl);
+    const double ms = (vk_secs() - t0) * 1000;
+    if (droid_x86_game && told < 20) {
+        told++;
+        droid_log("vulkan: vkGetQueryPoolResults(first %u, count %u, flags %#x) -> %d, %.1f ms", first, count, fl, r, ms);
+    }
+    if (droid_x86_game && (fl & VK_QUERY_RESULT_WAIT_BIT) && ms >= 100 && !no_wait) {
+        no_wait = 1;
+        droid_log("vulkan: vkGetQueryPoolResults waited %.0f ms: later ones without the wait", ms);
+    }
+    return r;
+}
+static VkResult VKAPI_CALL b_vkWaitForFences(VkDevice dev, uint32_t n, const VkFence *fences, VkBool32 all, uint64_t timeout) {
+    static PFN_vkWaitForFences real;
+    if (!real) real = (PFN_vkWaitForFences)host_gdpa(dev, "vkWaitForFences");
+    const double t0 = vk_secs();
+    VkResult r = real(dev, n, fences, all, timeout);
+    char more[64];
+    snprintf(more, sizeof more, " (%u fence(s), result %d)", n, r);
+    vk_slow("vkWaitForFences", t0, more);
+    return r;
+}
+
 static const struct { const char *name; void *fn; } ours[] = {
 #define O(n) { #n, (void *)b_##n }
     O(vkGetInstanceProcAddr), O(vkGetDeviceProcAddr), O(vkEnumerateInstanceExtensionProperties),
@@ -1641,6 +1697,7 @@ static const struct { const char *name; void *fn; } ours[] = {
     O(vkEnumeratePhysicalDevices), O(vkGetPhysicalDeviceSurfaceCapabilitiesKHR), O(vkCreateSwapchainKHR),
     O(vkGetSwapchainImagesKHR), O(vkDestroySwapchainKHR),
     O(vkQueueSubmit), O(vkQueueWaitIdle), O(vkAcquireNextImageKHR), // (locked only while a splash shows)
+    O(vkGetQueryPoolResults), O(vkWaitForFences), // (X86Native: timed)
     { "vkGetPhysicalDeviceProperties2KHR", (void *)b_vkGetPhysicalDeviceProperties2 },
     { "vkCreateDebugReportCallbackEXT", (void *)b_vkCreateDebugUtilsMessengerEXT },
     { "vkDestroyDebugReportCallbackEXT", (void *)b_vkDestroyDebugUtilsMessengerEXT },
