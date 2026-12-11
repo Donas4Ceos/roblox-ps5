@@ -500,7 +500,8 @@ static void rbx_gp_button(int key, int down) {
     const uint64_t xr[5] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, RBX_GP_DEV, (uint64_t)key, (uint64_t)down };
     rbx_call(rbx_gp_fn[3], xr, 5, NULL, 0);
     static int told;
-    if (told++ < 24) droid_log("roblox: gamepad button %d %s", key, down ? "down" : "up");
+    told++;
+    if (told <= 24 || told % 200 == 0) droid_log("roblox: gamepad button %d %s (#%d)", key, down ? "down" : "up", told);
 }
 static void rbx_gp_axis(int idx, int axis, float x, float y, float z) {
     float *l = rbx_gp_last[idx];
@@ -704,9 +705,36 @@ static void rbx_gp_tick(void) {
         if (rbx_gp_mode) rbx_gp_motion(&rbx_last_motion);
     }
 }
+// After a teleport or a server change Roblox builds its input again, and the pad it was told about
+// at the start could be gone from it (the controller "not detected" in the next server); and a
+// controller that dropped and came back (app_main.c: droid_pad_epoch) is a new device to it. Either
+// way the pad is announced again (disconnect + connect), on the first input 1.5 s after the event.
+// rbx_gp_rejoin is called from any thread (the log): it only marks the time.
+extern int droid_pad_epoch; // app_main.c
+static volatile int64_t rbx_gp_rejoin_at; // when the last teleport was seen (0: none waiting)
+void rbx_gp_rejoin(void) { rbx_gp_rejoin_at = now_ms_i(); }
+static void rbx_gp_resync(void) {
+    static int epoch_seen;
+    const int64_t at = rbx_gp_rejoin_at;
+    const int epoch = droid_pad_epoch;
+    const int teleported = at && now_ms_i() - at >= 1500;
+    if (!teleported && epoch == epoch_seen) return;
+    epoch_seen = epoch;
+    if (teleported) rbx_gp_rejoin_at = 0;
+    if (rbx_gp_bad) return;
+    if (rbx_gp_up) {
+        rbx_gp_release_all();
+        const uint64_t xr[3] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, RBX_GP_DEV };
+        rbx_call(rbx_gp_fn[5], xr, 3, NULL, 0);
+        rbx_gp_up = 0;
+    }
+    rbx_gp_connect();
+    droid_log("roblox: gamepad announced again (%s)", teleported ? "teleport / new server" : "the controller came back");
+}
 // in gamepad mode: 1 = the event was Roblox's gamepad's
 static int rbx_gp_input(const droid_input_event *e) {
     if (e->type == DROID_EVENT_TOUCH) return 1; // the touchpad's fingers are not a touchscreen while the pad is a gamepad
+    rbx_gp_resync();
     rbx_gp_connect();
     if (!rbx_gp_mode) return 0; // (a missing native: back to the cursor)
     if (e->type == 1) {

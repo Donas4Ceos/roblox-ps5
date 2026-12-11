@@ -48,6 +48,10 @@ chk src/game_update.c 'apk_verify(path[i], sha, why, sizeof(why)) == 0' docs/CAM
     "cada APK descargado se verifica por firma     [FORK]"
 chk src/java_layer.c 'return L(jstr(droid_roblox_locale()));' docs/CAMBIOS-FORK.md \
     "Roblox recibe el idioma de la consola         [FORK]"
+chk src/gameactivity_host.c 'static void rbx_gp_resync(void)' docs/CAMBIOS-FORK.md \
+    "el mando se anuncia de nuevo tras teleport    [FORK]"
+chk src/app_main.c 'pad_reopen("controller away", 0)' docs/CAMBIOS-FORK.md \
+    "el control se reabre si se desconecta         [FORK]"
 
 if [ $bad = 0 ]; then
     echo "todo en su sitio."

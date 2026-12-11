@@ -84,6 +84,24 @@ español, `pt_br` para el portugués; un idioma que Roblox no tiene queda en `en
 Pendiente de confirmar en la consola: que el número que da la PS5 para español de Latinoamérica es
 el 20, y si Roblox prefiere el idioma de la cuenta una vez iniciada la sesión.
 
+## Control que deja de responder
+
+Antes, el homebrew abría el control una sola vez y avisaba a Roblox del mando una sola vez. Si el
+control se desconectaba (batería, Bluetooth, apagado y encendido) o Roblox rehacía su entrada al
+cambiar de servidor (teletransporte o "The server has shut down"), el juego se quedaba sin control.
+
+- `src/app_main.c` (`pad_read`): anota en el log `pad: controller disconnected` / `back`; si las
+  lecturas fallan más de 1 s o el control sigue ausente 3 s, cierra y vuelve a abrir el control
+  (`pad: ... reopening the controller`).
+- `src/gameactivity_host.c` (`rbx_gp_resync`): cuando el log de Roblox dice `doTeleport`,
+  `Teleported` o `Client:Disconnect`, o el control volvió, se le vuelve a anunciar el mando a Roblox
+  (desconectar y conectar) con la primera pulsación pasados 1,5 s. El log dice
+  `roblox: gamepad announced again (...)`.
+- El log de botones ya no se corta a los 24: después anota uno de cada 200, con su número.
+
+Sin probar en la consola todavía (hace falta compilar). Mientras tanto, mantener presionado el clic
+del touchpad 0,6 s cambia entre mando y cursor, y eso también vuelve a anunciar el mando.
+
 ## Pruebas
 
 ```bash

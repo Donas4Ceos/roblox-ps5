@@ -67,6 +67,7 @@ int scePadSetVibration(int32_t handle, const pad_vibration *vibration);
 int droid_import_missing(const char *name); // below: an import the console gave no code
 extern int droid_single_game; // below: a one-game app (single_game.txt)
 int scePadRead(int32_t handle, void *samples, int32_t capacity);
+int scePadClose(int32_t handle);
 
 #define LOG_PATH APP0 "/android.log"
 #define TEST_LIB APP0 "/lib/libdroid_game.so"
@@ -520,6 +521,57 @@ static void pad_open(void) {
         pad, rumble_ok ? "on" : "off", mode, motion_rc);
 }
 
+// The pad's watchdog: a controller that drops (its battery, Bluetooth, turned off and on) or a
+// handle that stops reading used to leave the game with no input until it was closed. Now each
+// read goes through pad_read: it logs the drop and the return, and reopens the handle when reads
+// keep failing or the controller stays away. droid_pad_epoch counts the returns, so the game's
+// side (Roblox's gamepad) can announce its pad again.
+int droid_pad_epoch;
+static int pad_was_connected = -1; // -1: not known yet
+static double pad_bad_since;       // since when reads fail or the controller is away (0: fine)
+static double pad_reopened_at;
+static void pad_reopen(const char *why, int rc) {
+    droid_log("pad: %s (%#x): reopening the controller", why, rc);
+#ifndef DROID_PC
+    if (pad >= 0 && !droid_import_missing("scePadClose")) scePadClose(pad);
+#endif
+    pad = -1;
+    rumble_ok = 0;
+    pad_open();
+    pad_reopened_at = pad_now_s();
+}
+// the newest sample (NULL: none this time)
+static const pad_sample *pad_read(pad_sample *samples) {
+    if (pad < 0) {
+        const double t = pad_now_s();
+        if (t - pad_reopened_at >= 2.0) pad_reopen("no handle", pad);
+        if (pad < 0) return NULL;
+    }
+    const int n = scePadRead(pad, samples, 16);
+    const double t = pad_now_s();
+    if (n < 0 || n > 16) {
+        if (!pad_bad_since) pad_bad_since = t;
+        if (t - pad_bad_since >= 1.0 && t - pad_reopened_at >= 2.0) pad_reopen("reads fail", n);
+        return NULL;
+    }
+    if (n == 0) return NULL;
+    const pad_sample *p = &samples[0];
+    for (int i = 1; i < n; i++)
+        if (samples[i].timestamp_us > p->timestamp_us) p = &samples[i];
+    const int c = p->connected != 0;
+    if (c != pad_was_connected) {
+        if (pad_was_connected >= 0) droid_log("pad: controller %s", c ? "back" : "disconnected");
+        if (c && pad_was_connected == 0) droid_pad_epoch++;
+        pad_was_connected = c;
+    }
+    if (c) pad_bad_since = 0;
+    else {
+        if (!pad_bad_since) pad_bad_since = t;
+        if (t - pad_bad_since >= 3.0 && t - pad_reopened_at >= 5.0) pad_reopen("controller away", 0);
+    }
+    return p;
+}
+
 // a short rumble (the menus): strength 0-1, for ms; menu_pad stops it
 void droid_pad_rumble(float strength, int ms) {
     if (!rumble_ok || pad < 0 || !app_settings.vibration) return;
@@ -549,11 +601,8 @@ static void menu_pad(uint32_t *buttons, uint8_t *lx, uint8_t *ly) {
     if (pad < 0) return;
     rumble_tick();
     pad_sample samples[16];
-    int n = scePadRead(pad, samples, 16);
-    if (n <= 0 || n > 16) return;
-    const pad_sample *p = &samples[0];
-    for (int i = 1; i < n; i++)
-        if (samples[i].timestamp_us > p->timestamp_us) p = &samples[i];
+    const pad_sample *p = pad_read(samples);
+    if (!p) return;
     if (!p->connected || (p->buttons & PAD_INTERCEPTED)) return;
     *buttons = p->buttons;
     *lx = p->lx;
@@ -613,17 +662,13 @@ static void pad_poll(input_sink sink) {
 #ifdef DROID_PC
     pc_input_poll(sink);
 #endif
-    if (pad < 0) return;
+    if (pad < 0 && pad_was_connected < 0) return; // (never opened: not a pad game)
     rumble_tick(); // a game's vibration (droid_pad_rumble) stops on time
     pad_sample samples[16];
-    int n = 0;
     const pad_sample *p = NULL;
     if (!droid_game_paused) { // (paused: the menu reads the pad)
-        n = scePadRead(pad, samples, 16);
-        if (n <= 0 || n > 16) return;
-        p = &samples[0];
-        for (int i = 1; i < n; i++)
-            if (samples[i].timestamp_us > p->timestamp_us) p = &samples[i];
+        p = pad_read(samples);
+        if (!p) return;
     }
     int live = p && p->connected && !(p->buttons & PAD_INTERCEPTED);
     uint32_t buttons = live ? p->buttons : 0;
