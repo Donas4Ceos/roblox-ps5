@@ -216,6 +216,8 @@ static int64_t ga_handle;
 extern int droid_x86_game;
 void droid_log_flush(void);
 void droid_game_going_away(void) {
+    void vulkan_pipeline_cache_flush(void) __attribute__((weak));
+    if (vulkan_pipeline_cache_flush) vulkan_pipeline_cache_flush();
     if (!ga_handle || !game) return;
     typedef void (*h_fn)(void *, void *, int64_t);
     typedef void (*h_bool_fn)(void *, void *, int64_t, int32_t);

@@ -1539,27 +1539,32 @@ static void *x86_frame_watch(void *arg) {
     VkFence probe = VK_NULL_HANDLE;
     VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (vkCreateFence(dev, &fi, NULL, &probe) != VK_SUCCESS) probe = VK_NULL_HANDLE;
+    const int diag_all = droid_tool("X86Diag") != 0; // tools.txt X86Diag: old 300 ms verbose diagnostics
+    const double warn_gap = diag_all ? 0.3 : 1.0, heavy_gap = diag_all ? 0.3 : 3.0;
     double told_at = 0;
     const double began = pace_now();
     for (;;) {
         usleep(50000);
         const double now = pace_now(), gap = now - x86_last_present;
         static int at30;
-        if (!at30 && now - began > 30) { // stage 20: a minute of almost nothing before the Home: who waits
+        if (!at30 && now - began > 30) { // stage 20: only interrupt all threads with SIGXCPU if actually stalled
             at30 = 1;
-            void x86_dump_threads(pthread_t mark, void (*out)(const char *line, int n)); // x86_imports.c
-            void droid_trace_write(const char *line, int n);                            // arm_cpu.cpp
-            droid_trace_write("STALL --- 30 s after the first frame ---\n", 41);
-            x86_dump_threads(x86_present_thread, droid_trace_write);
-            droid_log("vulkan: 30 s in: each x86 thread's place written to trace.txt (STALL lines)");
+            if (gap >= 2.0 || diag_all) {
+                void x86_dump_threads(pthread_t mark, void (*out)(const char *line, int n)); // x86_imports.c
+                void droid_trace_write(const char *line, int n);                            // arm_cpu.cpp
+                droid_trace_write("STALL --- 30 s after the first frame ---\n", 41);
+                x86_dump_threads(x86_present_thread, droid_trace_write);
+                droid_log("vulkan: 30 s in: each x86 thread's place written to trace.txt (STALL lines)");
+            }
         }
-        extern volatile int droid_fx_diag; // arm_imports.c: the futex counts, only while frames stop
-        droid_fx_diag = gap >= 0.3;
-        if (gap < 0.3 || now - told_at < 2.0) continue;
+        extern volatile int droid_fx_diag; // arm_imports.c: global futex-stat mutex only during a real stall (>=3 s)
+        droid_fx_diag = gap >= heavy_gap;
+        if (gap < warn_gap || now - told_at < 2.0) continue;
         told_at = now;
         const uint32_t l = vk_last_cmd;
         droid_log("vulkan: no present for %.0f ms; last Vulkan command called: %s", gap * 1000,
                   l < (uint32_t)made_n ? made[l].name : "?");
+        if (gap < heavy_gap) continue;
         { // the futex waits now (arm_imports.c): a changed word with its thread still asleep = a lost wake
             void droid_futex_report(void);
             static double fx_told;
@@ -1677,8 +1682,11 @@ static PFN_vkVoidFunction VKAPI_CALL b_vkGetDeviceProcAddr(VkDevice device, cons
 // the header and drops data of another driver or GPU), used by every pipeline the game makes without a
 // cache of its own and given as the initial data of each cache the game makes; written back by a thread
 // of ours 20 s after a new pipeline (temp file, then renamed). tools.txt "NoPipelineCache": off.
+#define PC_MAX_GAME 16
 static VkPipelineCache pc_mine;
 static VkDevice pc_dev;
+static VkPipelineCache pc_game[PC_MAX_GAME];
+static int pc_ngame;
 static pthread_mutex_t pc_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int pc_dirty;
 static int pc_off(void) {
@@ -1700,51 +1708,59 @@ static void *pc_file_read(size_t *n) {
     fclose(f);
     return d;
 }
-static void pc_save(void) {
+static void pc_save(int force) {
     pthread_mutex_lock(&pc_lock);
-    if (!pc_mine || !pc_dirty) { pthread_mutex_unlock(&pc_lock); return; }
+    if (!pc_mine || !pc_dev || (!pc_dirty && !force)) { pthread_mutex_unlock(&pc_lock); return; }
     pc_dirty = 0;
     VkDevice dev = pc_dev;
     VkPipelineCache c = pc_mine;
-    pthread_mutex_unlock(&pc_lock);
+    int merged = 0;
+    if (pc_ngame > 0) {
+        DEV(vkMergePipelineCaches);
+        if (vkMergePipelineCaches(dev, c, (uint32_t)pc_ngame, pc_game) == VK_SUCCESS) merged = pc_ngame;
+    }
     DEV(vkGetPipelineCacheData);
     size_t n = 0;
-    if (vkGetPipelineCacheData(dev, c, &n, NULL) != VK_SUCCESS || !n) return;
-    void *d = malloc(n);
+    void *d = NULL;
+    if (vkGetPipelineCacheData(dev, c, &n, NULL) == VK_SUCCESS && n > 0) {
+        d = malloc(n);
+        if (d && vkGetPipelineCacheData(dev, c, &n, d) != VK_SUCCESS) { free(d); d = NULL; }
+    }
+    pthread_mutex_unlock(&pc_lock);
     if (!d) return;
-    if (vkGetPipelineCacheData(dev, c, &n, d) == VK_SUCCESS) {
-        char path[400], tmp[420];
-        game_path(path, sizeof path, "vk_pipeline_cache.bin");
-        snprintf(tmp, sizeof tmp, "%s.new", path);
-        FILE *f = fopen(tmp, "wb");
-        if (f) {
-            const int ok = fwrite(d, 1, n, f) == n;
-            fclose(f);
-            if (ok && rename(tmp, path) == 0) droid_log("vulkan: pipeline cache saved (%zu KB)", n >> 10);
-            else unlink(tmp);
-        }
+    char path[400], tmp[420];
+    game_path(path, sizeof path, "vk_pipeline_cache.bin");
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    FILE *f = fopen(tmp, "wb");
+    if (f) {
+        const int ok = fwrite(d, 1, n, f) == n;
+        fclose(f);
+        if (ok && rename(tmp, path) == 0)
+            droid_log("vulkan: pipeline cache saved (%zu KB, %d game cache(s) merged%s)", n >> 10, merged, force ? ", flush" : "");
+        else unlink(tmp);
     }
     free(d);
 }
+void vulkan_pipeline_cache_flush(void) {
+    if (!pc_off()) pc_save(1);
+}
 static void *pc_saver(void *arg) {
     (void)arg;
-    // Every 2 minutes at most, and only once no new pipeline has come for 10 s: the cache's whole data
-    // is copied out under the driver's lock, which stalls a pipeline being made meanwhile (f3c5990 saved
-    // every 20 s after any pipeline, hit or not: the game felt worse than before it)
+    // At most every 60 s, and only once no new >=30 ms compile has come for 10 s: copies the merged
+    // cache out while the game is not actively compiling pipelines. Close Game also calls flush().
     for (;;) {
-        sleep(120);
+        sleep(60);
         while (pc_dirty) {
             pc_dirty = 0;
             sleep(10);
-            if (!pc_dirty) { pc_dirty = 1; pc_save(); break; }
+            if (!pc_dirty) { pc_dirty = 1; pc_save(0); break; }
         }
     }
     return NULL;
 }
-static VkPipelineCache pc_for(VkDevice dev) {
-    if (pc_off()) return VK_NULL_HANDLE;
-    pthread_mutex_lock(&pc_lock);
+static VkPipelineCache pc_ensure_locked(VkDevice dev) {
     if (!pc_mine || pc_dev != dev) {
+        pc_ngame = 0;
         DEV(vkCreatePipelineCache);
         size_t n = 0;
         void *d = pc_file_read(&n);
@@ -1761,9 +1777,34 @@ static VkPipelineCache pc_for(VkDevice dev) {
         }
         droid_log("vulkan: our pipeline cache -> %d, %zu KB from the last sessions", r, n >> 10);
     }
-    VkPipelineCache c = pc_mine;
+    return pc_mine;
+}
+static VkPipelineCache pc_for(VkDevice dev) {
+    if (pc_off()) return VK_NULL_HANDLE;
+    pthread_mutex_lock(&pc_lock);
+    VkPipelineCache c = pc_ensure_locked(dev);
     pthread_mutex_unlock(&pc_lock);
     return c;
+}
+static void VKAPI_CALL b_vkDestroyDevice(VkDevice dev, const VkAllocationCallbacks *alloc) {
+    (void)alloc;
+    static PFN_vkDestroyDevice real;
+    if (!real) real = (PFN_vkDestroyDevice)host_gdpa(dev, "vkDestroyDevice");
+    if (!pc_off()) pc_save(0);
+    VkPipelineCache old = VK_NULL_HANDLE;
+    pthread_mutex_lock(&pc_lock);
+    if (pc_dev == dev) {
+        old = pc_mine;
+        pc_mine = VK_NULL_HANDLE;
+        pc_dev = VK_NULL_HANDLE;
+        pc_ngame = 0;
+    }
+    pthread_mutex_unlock(&pc_lock);
+    if (old) {
+        DEV(vkDestroyPipelineCache);
+        vkDestroyPipelineCache(dev, old, NULL);
+    }
+    real(dev, NULL);
 }
 static VkResult VKAPI_CALL b_vkCreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32_t n,
                                                        const VkGraphicsPipelineCreateInfo *ci,
@@ -1793,36 +1834,54 @@ static VkResult VKAPI_CALL b_vkCreateComputePipelines(VkDevice dev, VkPipelineCa
     if ((vk_secs() - t0) * 1000 >= 30) pc_dirty = 1;
     return r;
 }
-// The game's own cache: started from what we kept (its own initial data, if any, wins), and merged
-// into ours at the end so the file has it.
+// The game's own cache: started from what we kept (its own initial data, if any, wins), tracked so
+// pc_save() merges it into ours periodically and on Close Game (Roblox never passes VK_NULL_HANDLE
+// and rarely destroys its cache before the app exits).
 static VkResult VKAPI_CALL b_vkCreatePipelineCache(VkDevice dev, const VkPipelineCacheCreateInfo *ci,
                                                    const VkAllocationCallbacks *alloc, VkPipelineCache *out) {
     (void)alloc;
     static PFN_vkCreatePipelineCache real;
     if (!real) real = (PFN_vkCreatePipelineCache)host_gdpa(dev, "vkCreatePipelineCache");
-    if (pc_off() || (ci && ci->initialDataSize)) return real(dev, ci, NULL, out);
-    VkPipelineCacheCreateInfo mine = *ci;
+    VkResult r;
     size_t n = 0;
-    void *d = pc_file_read(&n);
-    mine.initialDataSize = n, mine.pInitialData = d;
-    VkResult r = real(dev, &mine, NULL, out);
-    if (r != VK_SUCCESS && d) r = real(dev, ci, NULL, out);
-    free(d);
-    static int told;
-    if (told++ < 4) droid_log("vulkan: the game's pipeline cache started with %zu KB of ours -> %d", n, r);
+    if (pc_off() || (ci && ci->initialDataSize)) {
+        r = real(dev, ci, NULL, out);
+    } else {
+        VkPipelineCacheCreateInfo mine = *ci;
+        void *d = pc_file_read(&n);
+        mine.initialDataSize = n, mine.pInitialData = d;
+        r = real(dev, &mine, NULL, out);
+        if (r != VK_SUCCESS && d) r = real(dev, ci, NULL, out);
+        free(d);
+        static int told;
+        if (told++ < 4) droid_log("vulkan: the game's pipeline cache started with %zu KB of ours -> %d", n >> 10, r);
+    }
+    if (r == VK_SUCCESS && !pc_off() && out && *out) {
+        pthread_mutex_lock(&pc_lock);
+        pc_ensure_locked(dev);
+        if (pc_dev == dev && pc_ngame < PC_MAX_GAME) pc_game[pc_ngame++] = *out;
+        pthread_mutex_unlock(&pc_lock);
+    }
     return r;
 }
 static void VKAPI_CALL b_vkDestroyPipelineCache(VkDevice dev, VkPipelineCache c, const VkAllocationCallbacks *alloc) {
     (void)alloc;
     static PFN_vkDestroyPipelineCache real;
     if (!real) real = (PFN_vkDestroyPipelineCache)host_gdpa(dev, "vkDestroyPipelineCache");
-    if (!pc_off() && c && c != pc_mine) {
-        VkPipelineCache ours = pc_for(dev);
-        if (ours) {
-            DEV(vkMergePipelineCaches);
-            vkMergePipelineCaches(dev, ours, 1, &c);
-            pc_dirty = 1;
+    if (!pc_off() && c) {
+        pthread_mutex_lock(&pc_lock);
+        for (int i = 0; i < pc_ngame; i++) {
+            if (pc_game[i] == c) { pc_game[i] = pc_game[--pc_ngame]; break; }
         }
+        if (c != pc_mine) {
+            VkPipelineCache ours = pc_ensure_locked(dev);
+            if (ours && pc_dev == dev) {
+                DEV(vkMergePipelineCaches);
+                vkMergePipelineCaches(dev, ours, 1, &c);
+                pc_dirty = 1;
+            }
+        }
+        pthread_mutex_unlock(&pc_lock);
     }
     real(dev, c, NULL);
 }
@@ -1865,7 +1924,7 @@ static const struct { const char *name; void *fn; } ours[] = {
 #define O(n) { #n, (void *)b_##n }
     O(vkGetInstanceProcAddr), O(vkGetDeviceProcAddr), O(vkEnumerateInstanceExtensionProperties),
     O(vkEnumerateInstanceLayerProperties), O(vkEnumerateDeviceLayerProperties), O(vkCreateInstance),
-    O(vkCreateAndroidSurfaceKHR), O(vkCreateDevice),
+    O(vkCreateAndroidSurfaceKHR), O(vkCreateDevice), O(vkDestroyDevice),
     O(vkCreateDebugUtilsMessengerEXT), O(vkDestroyDebugUtilsMessengerEXT),
     O(vkGetPhysicalDeviceProperties), O(vkGetPhysicalDeviceProperties2), O(vkQueuePresentKHR),
     O(vkEnumeratePhysicalDevices), O(vkGetPhysicalDeviceSurfaceCapabilitiesKHR), O(vkCreateSwapchainKHR),
