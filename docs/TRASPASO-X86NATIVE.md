@@ -36,6 +36,19 @@ Detalle de cada prueba y arreglo, en orden: `docs/CAMBIOS-FORK.md` (secciones "E
 - No pedirle al usuario que abra Roblox si se puede lanzar desde la PC. Si el usuario está jugando (hay botones del control en el log), no cerrar Roblox sin avisar.
 - Simbolizar `eboot+N`: el ELF del build (`build-title/llvm-pie.elf`) más `0x1350` (main está en 0x401350). Libroblox: `objdump -d` de la .so x86 (offset = `libroblox+0x…`).
 
+### 3.1 Paso a paso manual (si no hay vigilante)
+
+1. **Compilar** en el WSL del usuario: `cd <repo> && git pull && PS5_CLANG=/usr/bin/clang-18 bash title/build-title.sh`. Sale `dist/PPSA00000/eboot.bin` y su última línea dice `==> PPSA00000 … (eboot.bin N bytes, M imports)`. Las dependencias y rutas están en `BUILD.md`; el build ya está montado en `~/ps5/` de ese WSL.
+2. **Respaldar** en la PS5 (ps5upload o FTP): renombrar `/data/homebrew/PPSA26384/eboot.bin` a `eboot.bin.<commit anterior>`, y lo mismo con `imports.txt` y `trace.txt` si existen.
+3. **Subir** el `eboot.bin` nuevo a `/data/homebrew/PPSA26384/`. También sirve `PS5=192.168.1.25 bash tools/upload.sh PPSA26384`, que manda solo lo que cambió.
+4. **Configurar** `tools.txt` (sección 3) si la prueba lo pide. Guardar una copia del original al lado, por ejemplo `tools.txt.synclog`.
+5. **Abrir** Roblox con ps5upload (lanzar `PPSA26384`). Si ya estaba abierto, cerrarlo antes (`games_stop`). El eboot nuevo entra al reabrir.
+6. **Esperar** 2–4 min. La ruta de prueba habitual es login → Home → place 17625359962 → teleport a 117398147513099. Si el usuario juega, no cerrar.
+7. **Bajar** `android.log` y `trace.txt` a `C:\Users\ceos\Documents\PROYECTOS\roblox-ps5-diag\` con el siguiente número: `android-NN-x86nativeNN.log`. El log se acumula entre arranques: tomar solo el último pid.
+8. **Leer** (`grep`): `CRASH`, `STALL`, `RBXCRASH`, `x86: abort`, `kick`/`Disconnect`, `HttpError`, `frames shown for`, `no present for`, `graphics pipeline(s) took`, `futex:`, `x86 prof:`, `onDataModelNotification`, `Joining game`.
+9. **Cerrar** Roblox al terminar (salvo que el usuario juegue) y dejar `tools.txt` como estaba.
+10. **Volver atrás**: renombrar `eboot.bin.<commit>` a `eboot.bin`. La más fluida confirmada por el usuario es **2714b2f**.
+
 ## 4. Archivos clave del modo x86
 
 | Archivo | Qué hace |
@@ -105,7 +118,11 @@ En orden (los detalles están en CAMBIOS-FORK.md):
 - Caché de pipelines: `f3c5990` → `9892352`.
 - Close Game con aviso: `2cee127`.
 
-## 8. Siguientes pasos sugeridos
+## 8. Cómo documentar
+
+Seguir `docs/PAUTA-DOCUMENTACION.md` (dónde, con qué formato y qué decirle al usuario).
+
+## 9. Siguientes pasos sugeridos
 
 1. Probar `9892352` y `2cee127` (dos corridas). Preguntar al usuario si se siente igual o mejor que 2714b2f.
 2. Atasco del arranque: buscar qué espera la parte Lua (ver la sección 5.2).
