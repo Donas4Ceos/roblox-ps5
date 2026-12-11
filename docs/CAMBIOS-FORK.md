@@ -15,7 +15,16 @@ partes si venían dentro de un paquete (`.xapk`, `.apks`, `.apkm`). Con los `.ap
 - el `config.arm64_v8a` solo: Roblox arranca y aborta a los 3,5 s
   (`boost::filesystem::canonical: ... app_assets/android`), porque las assets están en la base.
 
-Sin cambiar código basta un `.apks` (un zip con `base.apk` y `split_config.arm64_v8a.apk`).
+Sin cambiar código basta un `.apks` (un zip con `base.apk` y `split_config.arm64_v8a.apk`), hecho
+con `tools/make_apks.py`: las entradas tienen que ir **sin comprimir (stored)** y con un
+`manifest.json` que diga el paquete. Un `.apks` con las entradas comprimidas (lo que hacen por
+defecto .NET o 7-Zip) pierde el paquete: la app corre con el nombre del archivo y los ajustes de
+Roblox (la caché de traducción compartida, el WarmStart) quedan apagados: 40-48 cachés, 199 s de
+traducción en 11 minutos, ~10 fps (2026-12-11). `f58bacb` corrige el paquete al arrancar.
+
+```bash
+python3 tools/make_apks.py com.roblox.client-24086.apk com.roblox.client-config.arm64_v8a-24086.apk -o roblox-24086.apks
+```
 
 ## Cambios
 
