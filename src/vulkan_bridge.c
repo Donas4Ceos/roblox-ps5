@@ -842,7 +842,7 @@ static VkResult VKAPI_CALL b_vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmit
     static int submits;
     const int nth = ++submits;
     extern int droid_x86_game;
-    if (droid_x86_game && nth <= 3) droid_log("vulkan: submit %d (%u batch(es))", nth, n);
+    if (droid_x86_game && nth <= 60) droid_log("vulkan: submit %d (%u batch(es))", nth, n);
     VkResult r;
     if (!splash_on && !idle_on) {
         r = real(q, n, s, f);
@@ -853,7 +853,7 @@ static VkResult VKAPI_CALL b_vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmit
     }
     static int bad;
     if (r != VK_SUCCESS && bad++ < 10) droid_log("vulkan: vkQueueSubmit %d -> %d%s", nth, r, r == VK_ERROR_DEVICE_LOST ? " (DEVICE LOST)" : "");
-    if (droid_x86_game && nth <= 3) droid_log("vulkan: submit %d -> %d", nth, r);
+    if (droid_x86_game && nth <= 60) droid_log("vulkan: submit %d -> %d", nth, r);
     return r;
 }
 static VkResult VKAPI_CALL b_vkQueueWaitIdle(VkQueue q) {
@@ -1520,6 +1520,12 @@ static VkResult VKAPI_CALL b_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR
         if (shared) pthread_mutex_unlock(&q_lock);
     } else {
         r = f(q, info);
+    }
+    {
+        extern int droid_x86_game; // X86Native: each of the first frames and anything but success
+        static int bad;
+        if ((droid_x86_game && presents < 40) || (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && bad++ < 10))
+            droid_log("vulkan: present %d -> %d%s", presents + 1, r, r == VK_ERROR_DEVICE_LOST ? " (DEVICE LOST)" : "");
     }
     if (presents++ == 0) {
         droid_log("vulkan: first frame presented (%d)", r);

@@ -19,6 +19,7 @@ void droid_log(const char *fmt, ...) {
     putchar('\n');
 }
 void *droid_resolve(const char *name) { (void)name; return NULL; }
+void droid_log_flush(void) {}
 void *so_sym(so_module *m, const char *name) { (void)m, (void)name; return NULL; }
 static long add3(long a, long b, long c) { return a + b * 10 + c * 100; }
 static int sum_va(int n, ...) {

@@ -266,6 +266,14 @@ cada línea se escribe al momento): el último nombre es el que estaba en curso.
 tiene su propia pila de señales (`sigaltstack`), para que un desbordamiento de pila llegue al
 manejador de CRASH en vez de cerrar en silencio.
 
+Novena prueba (f9f992d): **primer frame en pantalla** en x86 nativo (5.2 s), con toda la cadena
+de Vulkan (pipelines, dibujo, copias, acquire, submit, present). Se cerró ~0.1 s después sin
+CRASH, mientras el menú cargaba el avatar, y otra vez con reinicio de la interfaz del sistema.
+Ahora: `abort`, `exit`, `_exit`, `_Exit`, `raise`, `pthread_kill` y `kill` de la librería x86 son
+nativos y dejan en el log quién los llamó (`libroblox+offset`) antes de terminar; antes `raise` y
+`pthread_kill` iban a la emulación de señales de ARM. Y en X86Native el log tiene los primeros 60
+`vkQueueSubmit` y los primeros 40 `vkQueuePresentKHR` con su resultado (DEVICE LOST incluido).
+
 Argumentos opcionales: `X86Native notrace` quita el anillo de imports (más rápido, pero un CRASH ya
 no dice qué import se llamó al final); `X86Native /otra/ruta/libroblox.so` usa otro archivo.
 

@@ -151,6 +151,10 @@ static void *x_signal(int sig, void *handler) {
     return NULL; // SIG_DFL
 }
 static so_module *x86_mod; // the x86-64 library being loaded / run (X86Probe)
+static uint64_t x_caller_off(void *ret) {
+    const uint64_t r = (uint64_t)(uintptr_t)ret;
+    return x86_mod && x86_mod->base ? r - x86_mod->bias : r;
+}
 // Thread keys: our own, as the ARM side's (arm_imports.c GUEST_KEYS). The console's own
 // pthread_setspecific read 0x70 in every thread the library made (stage 6's fourth run: all 8 RBX
 // Workers, at their first setspecific); its values live in Hydroid's TLS here, destructors run when
@@ -266,6 +270,48 @@ static int x_pthread_create(pthread_t *t, const void *attr, void *(*start)(void 
 static void x_pthread_exit(void *v) {
     xk_thread_end();
     pthread_exit(v);
+}
+// The process's end and signals, natively and named in the log: linux_abi's raise / pthread_kill are
+// the ARM side's signal emulation (arm_sig_kill), and Roblox's own handlers here are x86 ones that
+// sigaction only noted (x_sigaction). Stages 12-14 ended with no CRASH and no last word: whatever ends
+// the game now says so first, with its caller (libroblox+offset), the log written out.
+void droid_log_flush(void); // app_main.c
+static uint64_t x_caller_off(void *ret);
+#define X_CALLER() ((unsigned long long)x_caller_off(__builtin_return_address(0)))
+static void x_abort(void) {
+    droid_log("x86: abort() from libroblox+%#llx", X_CALLER());
+    droid_log_flush();
+    abort();
+}
+static void x_exit_named(int code) {
+    droid_log("x86: exit(%d) from libroblox+%#llx", code, X_CALLER());
+    droid_log_flush();
+    exit(code);
+}
+static void x_exit_now(int code) {
+    droid_log("x86: _exit(%d) from libroblox+%#llx", code, X_CALLER());
+    droid_log_flush();
+    _exit(code);
+}
+static int x_raise(int sig) {
+    droid_log("x86: raise(%d) from libroblox+%#llx%s", sig, X_CALLER(), sig == 6 || sig == 9 ? ": the game ends itself" : " (not delivered)");
+    if (sig == 6 || sig == 9) {
+        droid_log_flush();
+        abort();
+    }
+    return 0;
+}
+static int x_pthread_kill(pthread_t t, int sig) {
+    (void)t;
+    static int told;
+    if (sig && told++ < 20) droid_log("x86: pthread_kill(sig %d) from libroblox+%#llx: not delivered", sig, X_CALLER());
+    return 0;
+}
+static int x_kill(int pid, int sig) {
+    droid_log("x86: kill(%d, %d) from libroblox+%#llx", pid, sig, X_CALLER());
+    if (pid == getpid() || pid == 0) return x_raise(sig);
+    errno = ESRCH;
+    return -1;
 }
 static pthread_t x_pthread_self(void) { return pthread_self(); }
 static void x_qsort(void *b, size_t n, size_t s, int (*c)(const void *, const void *)) { qsort(b, n, s, c); }
@@ -501,7 +547,8 @@ static const struct { const char *name; void *fn; } x86_table[] = {
     X("pthread_create", x_pthread_create), X("pthread_exit", x_pthread_exit),
     X("pthread_key_create", x_pthread_key_create), X("pthread_key_delete", x_pthread_key_delete),
     X("pthread_getspecific", x_pthread_getspecific), X("pthread_setspecific", x_pthread_setspecific),
-    X("pthread_self", x_pthread_self),
+    X("pthread_self", x_pthread_self), X("abort", x_abort), X("exit", x_exit_named), X("_exit", x_exit_now),
+    X("_Exit", x_exit_now), X("raise", x_raise), X("pthread_kill", x_pthread_kill), X("kill", x_kill),
     X("qsort", x_qsort), X("bsearch", x_bsearch), X("atexit", x_atexit),
     X("vsnprintf", x_vsnprintf), X("vsprintf", x_vsprintf), X("vasprintf", x_vasprintf), X("vsscanf", x_vsscanf),
     X("sscanf", x_sscanf), X("snprintf", x_snprintf), X("sprintf", x_sprintf),
