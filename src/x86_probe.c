@@ -64,6 +64,38 @@ static void probe_syscalls(const char *path) {
     free(b);
 }
 
+// A missing import called: its name in the log (written out at once) and in a notice, then 0 back.
+// Each name gets a stub of its own: mov rdi, name; mov rax, probe_called; jmp rax.
+void *droid_jit_alloc(size_t size); // arm_cpu.cpp: executable memory
+static uint64_t probe_called(const char *name) {
+    static int told;
+    if (told++ < 200) droid_log("X86Probe: CALLED missing import %s (returns 0)", name);
+    if (told == 1) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "X86Probe: first missing import called: %s", name);
+        droid_notice(msg);
+    }
+    return 0;
+}
+static void *probe_stub(const char *name) {
+    static uint8_t *page;
+    static size_t used;
+    if (!page || used + 32 > 0x10000) {
+        page = droid_jit_alloc(0x10000);
+        used = 0;
+        if (!page) return NULL;
+    }
+    char *kept = strdup(name);
+    if (!kept) return NULL;
+    uint8_t *p = page + used;
+    used += 32;
+    const uint64_t a = (uint64_t)(uintptr_t)kept, f = (uint64_t)(uintptr_t)probe_called;
+    p[0] = 0x48, p[1] = 0xBF, memcpy(p + 2, &a, 8);  // mov rdi, imm64
+    p[10] = 0x48, p[11] = 0xB8, memcpy(p + 12, &f, 8); // mov rax, imm64
+    p[20] = 0xFF, p[21] = 0xE0;                       // jmp rax
+    return p;
+}
+
 // 1: the probe ran with "run" (the caller stops); 0: the game goes on
 int x86_probe(void) {
     if (!droid_tool("X86Probe")) return 0;
@@ -89,10 +121,12 @@ int x86_probe(void) {
     droid_notice("X86Probe: loading Roblox's x86_64 library natively...");
     probe_prev_missing = so_missing_import;
     so_missing_import = probe_missing_hook;
+    so_missing_stub = probe_stub;
     static so_module m;
     droid_log("X86Probe: so_load (its constructors run now, natively)");
     const int rc = so_load(path, &m);
     so_missing_import = probe_prev_missing;
+    so_missing_stub = NULL;
     droid_log("X86Probe: so_load = %d, %d missing import(s), %s, %llu MB", rc, probe_missing, m.arm64 ? "ARM64 (wrong file)" : "x86-64",
               (unsigned long long)(m.size >> 20));
     if (rc != 0) {

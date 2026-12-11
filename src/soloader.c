@@ -34,6 +34,7 @@ int sceKernelMprotect(const void *addr, size_t len, int prot);
 
 void *(*so_import_resolver)(const char *name);
 void (*so_missing_import)(const char *name);
+void *(*so_missing_stub)(const char *name);
 void *(*so_arm_import_resolver)(const char *name, int is_data);
 int so_arm_import_missed; // set by the resolver: it had nothing real for the last name (arm_imports.c)
 void *(*so_arm_interpose)(const char *name);
@@ -346,7 +347,8 @@ int so_load(const char *path, so_module *mod) {
                 found = so_import_resolver ? so_import_resolver(name) : NULL;
                 if (!found) {
                     if (so_missing_import) so_missing_import(name);
-                    found = (void *)missing_import;
+                    found = so_missing_stub ? so_missing_stub(name) : NULL; // (one that says its name when called)
+                    if (!found) found = (void *)missing_import;
                 }
                 value = (uint64_t)found;
             }
