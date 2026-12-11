@@ -1920,6 +1920,16 @@ static void xfx_init(void) {
     for (int i = 0; i < XFX_BUCKETS; i++) pthread_mutex_init(&xfx[i].m, NULL);
 }
 static __thread xfx_node *xfx_me;
+// Where this thread is in the x86 futex (a stall dump reads it, x86_imports.c): 0 out, 1 taking a
+// bucket's lock, 2 asleep on its condition, 3 waking others, 4 taking the counts' lock
+static __thread volatile int xfx_where;
+static __thread volatile int xfx_last_cmd = -1;
+int droid_xfx_state(char *o, int n) { // (from a signal handler on this thread: plain reads only)
+    const xfx_node *me = xfx_me;
+    return snprintf(o, (size_t)n, "futex place %d, last op %d, node %p: word %p slept on %d (now %d), woken %d",
+                    xfx_where, xfx_last_cmd, (const void *)me, me ? (const void *)me->addr : NULL, me ? me->val : 0,
+                    me && me->addr ? *me->addr : 0, me ? me->woken : 0);
+}
 static xfx_node *xfx_node_here(void) {
     if (xfx_me) return xfx_me;
     xfx_node *n = calloc(1, sizeof *n);
@@ -1936,6 +1946,7 @@ static int xfx_wake(const int *addr, int max) {
     if (max <= 0) return 0;
     const unsigned b = xfx_bucket(addr);
     int n = 0;
+    xfx_where = 3;
     pthread_mutex_lock(&xfx[b].m);
     for (xfx_node **pp = &xfx[b].head; *pp && n < max;) {
         xfx_node *w = *pp;
@@ -1946,6 +1957,7 @@ static int xfx_wake(const int *addr, int max) {
         n++;
     }
     pthread_mutex_unlock(&xfx[b].m);
+    xfx_where = 0;
     return n;
 }
 static long xfx_wait(int *uaddr, int op, int cmd, int val, const struct timespec *ts) {
@@ -1969,9 +1981,11 @@ static long xfx_wait(int *uaddr, int op, int cmd, int val, const struct timespec
         }
     }
     const unsigned b = xfx_bucket(uaddr);
+    xfx_where = 1;
     pthread_mutex_lock(&xfx[b].m);
     if (__atomic_load_n(uaddr, __ATOMIC_SEQ_CST) != val) {
         pthread_mutex_unlock(&xfx[b].m);
+        xfx_where = 0;
         errno = EAGAIN;
         return -1;
     }
@@ -1983,6 +1997,7 @@ static long xfx_wait(int *uaddr, int op, int cmd, int val, const struct timespec
     }
     me->addr = uaddr, me->val = val, me->woken = 0, me->next = xfx[b].head, xfx[b].head = me;
     int rc = 0;
+    xfx_where = 2;
     while (!me->woken && rc != ETIMEDOUT)
         rc = ts ? pthread_cond_timedwait(&me->cv, &xfx[b].m, &abs) : pthread_cond_wait(&me->cv, &xfx[b].m);
     if (!me->woken) // timed out: still queued, taken out
@@ -1990,6 +2005,7 @@ static long xfx_wait(int *uaddr, int op, int cmd, int val, const struct timespec
             if (*pp == me) { *pp = me->next; break; }
     const int woken = me->woken;
     pthread_mutex_unlock(&xfx[b].m);
+    xfx_where = 0;
     if (!woken) { errno = ETIMEDOUT; return -1; }
     return 0;
 }
@@ -2047,6 +2063,7 @@ static void xfx_report(void) {
 static long xfx_futex(int *uaddr, int op, int val, const struct timespec *ts, int *uaddr2, int val3) {
     pthread_once(&xfx_once, xfx_init);
     const int cmd = op & 0x7f;
+    xfx_last_cmd = op;
     switch (cmd) {
     case 0: case 9: return xfx_wait(uaddr, op, cmd, val, ts);             // WAIT / WAIT_BITSET
     case 1: case 10: return xfx_wake(uaddr, val);                          // WAKE / WAKE_BITSET

@@ -50,6 +50,7 @@ long droid_arm64_syscall(long n, long a, long b, long c, long d, long e, long f)
 int droid_epoll_ctl(int epfd, int op, int fd, const void *ev) { (void)epfd, (void)op, (void)fd, (void)ev; return 0; }
 int droid_epoll_wait(int epfd, void *out, int max, int timeout_ms) { (void)epfd, (void)out, (void)max, (void)timeout_ms; return 0; }
 pthread_t droid_x86_present_thread;
+int droid_xfx_state(char *o, int n) { return snprintf(o, (size_t)n, "-"); }
 void *vk_bridge_dlsym(const char *name) { return !strcmp(name, "vkGetInstanceProcAddr") ? (void *)0x1234 : NULL; }
 #include "../src/x86_imports.c"
 

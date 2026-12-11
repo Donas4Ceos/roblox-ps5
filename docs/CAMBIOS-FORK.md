@@ -411,3 +411,9 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
   - un hilo x86 que termina sale de la lista (su hueco se reutiliza), y X86Prof señala bajo el candado de la lista;
   - el `connect` en segundo plano, si una señal corta su espera, sigue esperando con `poll(POLLOUT)` y lee `SO_ERROR`;
   - `poll` de sockets con EINTR por una señal que no es del juego sigue esperando el tiempo restante, como Linux.
+
+### Prueba 25 (50a1170, limpia, sin X86Prof): el atasco del arranque sigue
+
+- Sin errores de red, pero se quedó en 0 frames tras los 22 del inicio durante 240 s, como en la 22A. El atasco no es culpa de X86Prof.
+- El hilo que presenta está en `arm_futex_real` (cond wait de libkernel), pero nunca aparece en la lista de durmientes del futex x86 ni tiene waits contados.
+- Siguiente: cada hilo marca su sitio dentro del futex x86 (0 fuera, 1 tomando el candado del bucket, 2 dormido en su condición, 3 despertando a otros), su última operación y su nodo (palabra, valor, despertado). El volcado de hilos (STALL en trace.txt) lo escribe para cada hilo.

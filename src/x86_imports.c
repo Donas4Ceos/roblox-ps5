@@ -1016,6 +1016,7 @@ static void x86_frames_out(uint64_t rip, uint64_t rsp, uint64_t rbp, const char 
         rbp = f[0];
     }
 }
+int droid_xfx_state(char *o, int n); // arm_imports.c: this thread's place in the x86 futex
 static void x86_dump_handler(int sig, siginfo_t *si, void *ctx) {
     (void)sig, (void)si;
     ucontext_t *uc = ctx;
@@ -1028,7 +1029,13 @@ static void x86_dump_handler(int sig, siginfo_t *si, void *ctx) {
 #endif
     char tag[48];
     snprintf(tag, sizeof tag, "STALL x86 thread %#llx", (unsigned long long)(uintptr_t)pthread_self());
-    if (x86_dump_out) x86_frames_out(rip, rsp, rbp, tag);
+    if (x86_dump_out) {
+        x86_frames_out(rip, rsp, rbp, tag);
+        char l[240], st[200];
+        droid_xfx_state(st, sizeof st);
+        const int k = snprintf(l, sizeof l, "%s %s\n", tag, st);
+        x86_dump_out(l, k);
+    }
     __atomic_store_n(&x86_dump_done, 1, __ATOMIC_RELEASE);
 }
 void x86_thread_note_self(void) { x86_thread_note(); } // (x86_probe.c: the thread that loads it)
