@@ -915,6 +915,16 @@ int apk_split_info(const char *path, char *split, size_t sn, char *pkg, size_t p
     return is_split;
 }
 
+int library_package(const char *path, char *pkg, size_t n) {
+    static lib_game g; // (read_game's work: its icon too, freed)
+    memset(&g, 0, sizeof(g));
+    snprintf(g.path, sizeof(g.path), "%s", path);
+    read_game(&g);
+    free(g.icon);
+    snprintf(pkg, n, "%s", g.id);
+    return pkg[0] != 0;
+}
+
 int library_loose_splits(const char *base_path, char paths[][256], char names[][64], int max) {
     char pkg[128];
     long long vc = 0;

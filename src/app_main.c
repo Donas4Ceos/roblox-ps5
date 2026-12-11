@@ -44,6 +44,7 @@
 #include "unity_patch.h"
 #include "apk_sign.h"
 #include "game_file.h"
+#include "game_update.h"
 #include "arm_modules.h"
 #include "jni_impl.h"
 #include "java_layer.h"
@@ -2118,6 +2119,10 @@ static int single_game_pick(lib_game *g) {
     // its folder) leaves alone: /data/hydroid/games - where a user puts the APK / XAPK they own
     static const char *const folders[2] = { APP0 "/game", "/data/hydroid/games" };
     mkdir("/data/hydroid", 0777);
+    // the game's newest version first, when /data/hydroid/update.txt says where from (checked:
+    // signed by the game's own certificate; anything wrong and the game stays as it was)
+    if (pkg[0] && game_update_check(pkg, "/data/hydroid/games", "/data/hydroid/update.txt", droid_show) > 0)
+        say(1, "New version of the game in");
     for (int k = 0; k < 2; k++) {
         const int n = library_scan_in(folders[k], games, LIB_MAX);
         int pick = -1;

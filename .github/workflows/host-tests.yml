@@ -5,7 +5,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y zlib1g-dev shellcheck
+      - run: sudo apt-get update && sudo apt-get install -y zlib1g-dev python3-cryptography
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/hydroid-mbedtls
+          key: mbedtls-3.6.2-${{ hashFiles('third_party/mbedtls_hydroid.h', 'third_party/build-mbedtls.sh') }}
       - name: unit tests (ASan + UBSan)
         run: sh tests/run.sh
       - name: fixes still in place
