@@ -14,6 +14,7 @@
 // turned into calls here at load time (x86_fixup), before its constructors run.
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -215,8 +216,20 @@ static void *x_thread_entry(void *p) {
         droid_log("x86: thread in: pthread %p, fs:0 %#llx, its keys at %p", (void *)pthread_self(),
                   (unsigned long long)fs0, (void *)xk_val);
     }
+    // its own signal stack (only the main thread had one): a fault on a full stack still reaches
+    // the crash handler (SA_ONSTACK) and leaves its CRASH lines instead of a silent end
+    stack_t ss = { .ss_sp = malloc(64 << 10), .ss_size = 64 << 10, .ss_flags = 0 };
+    if (ss.ss_sp && sigaltstack(&ss, NULL) != 0) {
+        free(ss.ss_sp);
+        ss.ss_sp = NULL;
+    }
     void *r = s.start(s.arg);
     xk_thread_end();
+    if (ss.ss_sp) {
+        stack_t off = { .ss_sp = NULL, .ss_size = 0, .ss_flags = SS_DISABLE };
+        sigaltstack(&off, NULL);
+        free(ss.ss_sp);
+    }
     return r;
 }
 static so_module *x86_mod; // the x86-64 library being loaded / run (X86Probe)

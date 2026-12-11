@@ -257,6 +257,15 @@ de Roblox al driver. Ahora cada comando con allocator pasa por un stub nativo qu
 (`native_null_alloc`), igual que ARM. `vkQueueSubmit` deja en el log las 3 primeras llamadas en
 X86Native y cualquier resultado que no sea VK_SUCCESS (DEVICE LOST incluido).
 
+Octava prueba (4b97413): mismo final a los ~3,6 s, otra vez reinicio de la interfaz del sistema y
+ninguna línea `vulkan: submit` (muere antes del primer envío a la GPU). No es memoria (336 MB de
+memoria perezosa como máximo, 11.7 GB de memoria directa libres). Para ver el paso exacto, en
+X86Native cada comando de Vulkan pasa por un stub propio (`native_stub`) que, además de anular el
+allocator, deja en el log `vulkan: first call of vkXxx` la primera vez que se llama (con SyncLog
+cada línea se escribe al momento): el último nombre es el que estaba en curso. Y cada hilo x86
+tiene su propia pila de señales (`sigaltstack`), para que un desbordamiento de pila llegue al
+manejador de CRASH en vez de cerrar en silencio.
+
 Argumentos opcionales: `X86Native notrace` quita el anillo de imports (más rápido, pero un CRASH ya
 no dice qué import se llamó al final); `X86Native /otra/ruta/libroblox.so` usa otro archivo.
 

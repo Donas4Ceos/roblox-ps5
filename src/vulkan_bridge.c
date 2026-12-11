@@ -1550,39 +1550,75 @@ static const struct { const char *name; void *fn; } ours[] = {
 #undef O
 };
 
-// X86Native: the host's function itself, with its VkAllocationCallbacks argument made NULL as the ARM
-// thunks do (arm_thunk_null_arg): the driver then uses its own allocator, never the game's callbacks
-// (stage 6's twelfth run: the console's system restarted 5 s after the first swapchain, Roblox's
-// allocator handed to the driver). A stub per command: xor <its register>; mov r11, host; jmp r11.
+// X86Native: the host's function behind a stub of its own per command. The stub makes the
+// VkAllocationCallbacks argument NULL as the ARM thunks do (arm_thunk_null_arg: the driver's own
+// allocator, never the game's), and the first time a command is called it says so in the log (each
+// line written out at once with SyncLog): stages 12 and 13 ended with the console's system UI
+// restarting and nothing in the log, before the first vkQueueSubmit - the last command named is the
+// one in flight. Stub: mov r11, &its flag; cmp byte [r11], 0; jne go; (the argument registers and
+// xmm0-3 kept around a call to vk_first_call(its index)); go: xor <the allocator's register>;
+// mov r11, host; jmp r11.
 void *droid_jit_alloc(size_t size); // arm_cpu.cpp: executable memory
-static void *native_null_alloc(const char *name, void *host) {
+#define NATIVE_STUBS 1024
+static struct { const char *name; void *host, *stub; } made[NATIVE_STUBS];
+static volatile uint8_t first_seen[NATIVE_STUBS];
+static int made_n;
+static void vk_first_call(uint64_t i) {
+    if (i >= NATIVE_STUBS || first_seen[i]) return;
+    first_seen[i] = 1;
+    static int told;
+    if (told++ < 300) droid_log("vulkan: first call of %s", made[i].name);
+}
+static void *native_stub(const char *name, void *host) {
     const int a = allocator_arg(name);
-    if (a < 0 || a > 5) return host;
     static const uint8_t xors[6][3] = { { 0x31, 0xFF }, { 0x31, 0xF6 }, { 0x31, 0xD2 }, { 0x31, 0xC9 },
                                         { 0x45, 0x31, 0xC0 }, { 0x45, 0x31, 0xC9 } }; // rdi rsi rdx rcx r8 r9
+    static const uint8_t save[] = {
+        0x57, 0x56, 0x52, 0x51, 0x41, 0x50, 0x41, 0x51, 0x50,       // push rdi rsi rdx rcx r8 r9 rax (aligned)
+        0x48, 0x83, 0xEC, 0x40,                                     // sub rsp, 64
+        0xF3, 0x0F, 0x7F, 0x04, 0x24, 0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x10, // movdqu [rsp], xmm0; [rsp+16], xmm1
+        0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x20, 0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x30, // [rsp+32], xmm2; [rsp+48], xmm3
+        0x48, 0xBF,                                                 // mov rdi, imm64 (its index)
+    };
+    static const uint8_t restore[] = {
+        0xFF, 0xD0,                                                 // call rax
+        0xF3, 0x0F, 0x6F, 0x04, 0x24, 0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x10, // movdqu xmm0, [rsp]; xmm1
+        0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x20, 0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x30, // xmm2; xmm3
+        0x48, 0x83, 0xC4, 0x40,                                     // add rsp, 64
+        0x58, 0x41, 0x59, 0x41, 0x58, 0x59, 0x5A, 0x5E, 0x5F,       // pop rax r9 r8 rcx rdx rsi rdi
+    };
     static uint8_t *page;
     static size_t used;
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static struct { const char *name; void *host, *stub; } made[512];
-    static int n;
     pthread_mutex_lock(&lock);
-    for (int i = 0; i < n; i++)
+    for (int i = 0; i < made_n; i++)
         if (made[i].host == host && !strcmp(made[i].name, name)) {
             pthread_mutex_unlock(&lock);
             return made[i].stub;
         }
-    if (n >= 512 || ((!page || used + 32 > 0x10000) && !(used = 0, page = droid_jit_alloc(0x10000)))) {
+    if (made_n >= NATIVE_STUBS || ((!page || used + 160 > 0x10000) && !(used = 0, page = droid_jit_alloc(0x10000)))) {
         pthread_mutex_unlock(&lock);
         return host;
     }
-    uint8_t *p = page + used, *q = p;
-    used += 32;
-    const int len = a >= 4 ? 3 : 2;
-    memcpy(q, xors[a], len), q += len;
-    const uint64_t h = (uint64_t)(uintptr_t)host;
-    *q++ = 0x49, *q++ = 0xBB, memcpy(q, &h, 8), q += 8; // mov r11, host
-    *q++ = 0x41, *q++ = 0xFF, *q++ = 0xE3;              // jmp r11
-    made[n].name = strdup(name), made[n].host = host, made[n].stub = p, n++;
+    const uint64_t idx = (uint64_t)made_n, flag = (uint64_t)(uintptr_t)&first_seen[made_n],
+                   logger = (uint64_t)(uintptr_t)vk_first_call, h = (uint64_t)(uintptr_t)host;
+    uint8_t *p = page + used, *q = p, *jne_at;
+    used += 160;
+    *q++ = 0x49, *q++ = 0xBB, memcpy(q, &flag, 8), q += 8;      // mov r11, &flag
+    *q++ = 0x41, *q++ = 0x80, *q++ = 0x3B, *q++ = 0x00;         // cmp byte [r11], 0
+    *q++ = 0x75, jne_at = q++;                                  // jne go
+    memcpy(q, save, sizeof save), q += sizeof save;
+    memcpy(q, &idx, 8), q += 8;
+    *q++ = 0x48, *q++ = 0xB8, memcpy(q, &logger, 8), q += 8;    // mov rax, vk_first_call
+    memcpy(q, restore, sizeof restore), q += sizeof restore;
+    *jne_at = (uint8_t)(q - (jne_at + 1));                      // go:
+    if (a >= 0 && a <= 5) {
+        const int len = a >= 4 ? 3 : 2;
+        memcpy(q, xors[a], len), q += len;
+    }
+    *q++ = 0x49, *q++ = 0xBB, memcpy(q, &h, 8), q += 8;         // mov r11, host
+    *q++ = 0x41, *q++ = 0xFF, *q++ = 0xE3;                      // jmp r11
+    made[made_n].name = strdup(name), made[made_n].host = host, made[made_n].stub = p, made_n++;
     pthread_mutex_unlock(&lock);
     return p;
 }
@@ -1596,7 +1632,7 @@ static void *thunk_for(const char *name, void *host) {
     static int traced;
     if (traced++ < 400) droid_log("vulkan: the game takes %s", name);
     extern int droid_x86_game; // x86_imports.c: X86Native - native code calls the host's own
-    if (droid_x86_game) return native_null_alloc(name, host);
+    if (droid_x86_game) return native_stub(name, host);
     uint64_t t = arm_thunk_set(name, host);
     int a = allocator_arg(name);
     if (a >= 0) arm_thunk_null_arg(name, a);
