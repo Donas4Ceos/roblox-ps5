@@ -342,3 +342,10 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 - Con las pilas de señales de 1 MB ya se ve la causa del cierre silencioso de las pruebas 12–18: `CRASH signal 11` en tres workers (A, C, F), siempre en la misma dirección (`…fe298`), con rip en `ib2_sixty` (linux_abi.c).
 - `ib2_sixty` (el ajuste de 60 fps de Infinity Blade II) corre en cada `fopen`/`open` de cualquier juego y tenía `char buf[65536]` en la pila. El prólogo sondea los 64 KB antes de mirar si el juego es IB2. Los workers de Roblox x86 hacen sus trabajos con poca pila, así que el sondeo cae en la página de guarda justo cuando la interfaz empieza a abrir archivos tras el primer frame.
 - Arreglo: el buffer de `ib2_sixty` y el de `copy_file` pasan al heap. La compilación del eboot lleva `-Wframe-larger-than=16384`, así que el log de compilación nombra cualquier otra función con un frame grande.
+
+### Prueba 15 (b2f1baa): 89 s de vida y el Home cargado; arreglo de los caracteres anchos
+
+- Gran avance: frames reales (ratos a 60), y a los 84–89 s el log muestra la interfaz del Home y `APP_READY … ExperienceDetail`. El juego se cerró 10 ms después de abrir la salida de audio de FMOD, con un abort del host.
+- La cadena x86 del abort pasa por libroblox+0x5d7c857, justo después de un `wmemchr` y un `memmove` dentro de un `std::wstring`. En modo x86 las funciones anchas (`wmemchr`, `wcslen`, `mbrtowc`…) venían de la libc de la consola, que usa `wchar_t` de 16 bits; Android usa 32 bits. El lado ARM ya usa `wide32.c` para eso, pero `x86_import` no lo consultaba.
+- Arreglo: `x86_import` pide primero a `wide32_resolve`. `wide32.c` gana `mbsnrtowcs` de 32 bits, que la libc++ de la x86 usa y que antes venía de `linux_abi.c` con el `wchar_t` de la consola. Test nuevo: `wmemchr` sale de wide32.
+- Diagnóstico de la espera de ~1 minuto antes del Home: a los 30 s del primer frame se escribe en trace.txt dónde está cada hilo x86 (`STALL --- 30 s …`).

@@ -19,6 +19,8 @@ void droid_log(const char *fmt, ...) {
     putchar('\n');
 }
 void *droid_resolve(const char *name) { (void)name; return NULL; }
+static int fake_wmemchr;
+void *wide32_resolve(const char *name) { return !strcmp(name, "wmemchr") ? (void *)&fake_wmemchr : NULL; }
 void droid_log_flush(void) {}
 long arm_linux_syscall(long n, const uint64_t *a) { return n == 63 ? 2000 + (long)a[0] : -(long)n; }
 void *so_sym(so_module *m, const char *name) { (void)m, (void)name; return NULL; }
@@ -237,6 +239,8 @@ int main(void) {
         CHECK(vfmt(out, sizeof out, "%s:%ld:%.2f", "a", 7L, 0.25) == 8 && !strcmp(out, "a:7:0.25"),
               "__vsnprintf_chk formats with a native va_list");
     }
+    // the wide-character functions: the 32-bit ones (wide32.c) before the console's 16-bit ones
+    CHECK(x86_import("wmemchr") == (void *)&fake_wmemchr, "wmemchr comes from wide32 (32-bit wchar_t)");
     // X86Native: arm_call_full's arguments, natively
     {
         const uint64_t x8[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, stk[9] = { 9, 10, 11, 12, 13, 14, 15, 16, 17 };

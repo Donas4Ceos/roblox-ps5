@@ -678,7 +678,12 @@ void *x86_import(const char *name) {
     // pthread_mutex_* came from bionic_shim (the host's, its attribute a pointer) and the
     // pthread_mutexattr_* from linux_abi (bionic's, an int): pthread_mutex_init read the type 1
     // as an address (stage 4's trace, 2026-12-11)
-    void *p = linux_abi_resolve(name);
+    // the wide-character functions with a 32-bit wchar_t (wide32.c), as the ARM side: the console's
+    // are 16-bit, and libc++'s wmemchr then found a character half way into another (stage 20: the
+    // abort in a std::wstring right after FMOD's audio output opened)
+    void *wide32_resolve(const char *name);
+    void *p = wide32_resolve(name);
+    if (!p) p = linux_abi_resolve(name);
     if (!p) p = droid_resolve(name);
     return p;
 }

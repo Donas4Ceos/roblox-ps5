@@ -156,6 +156,27 @@ static size_t w_mbsrtowcs(w32 *d, const char **src, size_t n, void *ps) {
     *src = (const char *)s;
     return i;
 }
+// (the x86-64 library's libc++ uses it: at most nms bytes of the source)
+static size_t w_mbsnrtowcs(w32 *d, const char **src, size_t nms, size_t n, void *ps) {
+    (void)ps;
+    const unsigned char *s = (const unsigned char *)*src, *end = s + nms;
+    size_t i = 0;
+    while ((!d || i < n) && s < end) {
+        w32 c;
+        const size_t left = (size_t)(end - s);
+        long r = utf8_get(s, left < 4 ? left : 4, &c);
+        if (r < 0) {
+            if (r == -2) break; // (a character cut at the end: left for the next call)
+            if (d) *src = (const char *)s;
+            return (size_t)-1;
+        }
+        if (d) d[i] = c;
+        if (!r) { if (d) *src = NULL; return i; }
+        s += r, i++;
+    }
+    if (d) *src = (const char *)s;
+    return i;
+}
 static size_t w_mbstowcs(w32 *d, const char *s, size_t n) { const char *p = s; return w_mbsrtowcs(d, &p, n, NULL); }
 static size_t w_wcrtomb(char *s, w32 c, void *ps) {
     (void)ps;
@@ -236,6 +257,7 @@ static const struct { const char *name; void *fn; } wide[] = {
     { "wmemchr", (void *)w_wmemchr }, { "wmemcmp", (void *)w_wmemcmp }, { "wmemcpy", (void *)w_wmemcpy },
     { "wmemmove", (void *)w_wmemmove }, { "wmemset", (void *)w_wmemset },
     { "mbtowc", (void *)w_mbtowc }, { "mbrtowc", (void *)w_mbrtowc }, { "mbsrtowcs", (void *)w_mbsrtowcs },
+    { "mbsnrtowcs", (void *)w_mbsnrtowcs },
     { "mbstowcs", (void *)w_mbstowcs }, { "wcrtomb", (void *)w_wcrtomb }, { "wcsnrtombs", (void *)w_wcsnrtombs },
     { "wcsrtombs", (void *)w_wcsrtombs }, { "wcstombs", (void *)w_wcstombs },
     { "btowc", (void *)w_btowc }, { "wctob", (void *)w_wctob },

@@ -1514,9 +1514,19 @@ static void *x86_frame_watch(void *arg) {
     VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (vkCreateFence(dev, &fi, NULL, &probe) != VK_SUCCESS) probe = VK_NULL_HANDLE;
     double told_at = 0;
+    const double began = pace_now();
     for (;;) {
         usleep(50000);
         const double now = pace_now(), gap = now - x86_last_present;
+        static int at30;
+        if (!at30 && now - began > 30) { // stage 20: a minute of almost nothing before the Home: who waits
+            at30 = 1;
+            void x86_dump_threads(pthread_t mark, void (*out)(const char *line, int n)); // x86_imports.c
+            void droid_trace_write(const char *line, int n);                            // arm_cpu.cpp
+            droid_trace_write("STALL --- 30 s after the first frame ---\n", 41);
+            x86_dump_threads(x86_present_thread, droid_trace_write);
+            droid_log("vulkan: 30 s in: each x86 thread's place written to trace.txt (STALL lines)");
+        }
         if (gap < 0.3 || now - told_at < 2.0) continue;
         told_at = now;
         const uint32_t l = vk_last_cmd;
