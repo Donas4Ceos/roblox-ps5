@@ -1942,7 +1942,18 @@ static xfx_node *xfx_node_here(void) {
     return xfx_me = n; // (one per thread, for its life: a thread waits on one word at a time)
 }
 static unsigned xfx_bucket(const int *a) { return (unsigned)((((uintptr_t)a >> 2) * 2654435761u) >> 8) % XFX_BUCKETS; }
+// the last 4096 wakes (word, waker, how many it woke, when): the report names who woke a sleeper's word
+#define XFX_RING 4096
+static struct { const int *addr; unsigned long thread; int woke; double at; } xfx_ring[XFX_RING];
+static volatile unsigned xfx_ring_pos;
 static int xfx_wake(const int *addr, int max) {
+    {
+        struct timespec t;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        const unsigned i = __atomic_fetch_add(&xfx_ring_pos, 1, __ATOMIC_RELAXED) % XFX_RING;
+        xfx_ring[i].addr = addr, xfx_ring[i].thread = (unsigned long)(uintptr_t)pthread_self();
+        xfx_ring[i].at = t.tv_sec + t.tv_nsec / 1e9, xfx_ring[i].woke = -1;
+    }
     if (max <= 0) return 0;
     const unsigned b = xfx_bucket(addr);
     int n = 0;
@@ -2050,9 +2061,23 @@ static void xfx_report(void) {
         for (xfx_node *w = xfx[b].head; w; w = w->next) {
             n++;
             const int word = __atomic_load_n(w->addr, __ATOMIC_SEQ_CST);
-            if (now - w->since >= 2.0 && long_told++ < 40) // (each sleeper of 2 s or more: its word and thread)
-                droid_log("futex: thread %#lx asleep %.1f s on %p (word %d, slept on %d)", w->thread, now - w->since,
-                          (void *)w->addr, word, w->val);
+            extern pthread_t droid_x86_present_thread; // vulkan_bridge.c
+            const int presenting = w->thread == (unsigned long)(uintptr_t)droid_x86_present_thread;
+            if ((now - w->since >= 2.0 || presenting) && long_told++ < 40) { // (each sleeper of 2 s or more: its word and thread)
+                droid_log("futex: thread %#lx%s asleep %.1f s on %p (word %d, slept on %d)", w->thread,
+                          presenting ? " (presenting frames)" : "", now - w->since, (void *)w->addr, word, w->val);
+                int told = 0; // and the last wakes of its word (or within 64 bytes), newest first
+                const unsigned end = xfx_ring_pos;
+                for (unsigned k = 0; k < XFX_RING && k < end && told < 4; k++) {
+                    const unsigned i = (end - 1 - k) % XFX_RING;
+                    const intptr_t d = (const char *)xfx_ring[i].addr - (const char *)w->addr;
+                    if (!xfx_ring[i].addr || d < -64 || d > 64) continue;
+                    droid_log("futex:   woken %.2f s ago on %p by thread %#lx", now - xfx_ring[i].at, (void *)xfx_ring[i].addr,
+                              xfx_ring[i].thread);
+                    told++;
+                }
+                if (!told) droid_log("futex:   no wake on that word among the last %d", XFX_RING);
+            }
             if (word != w->val && lost++ < 8)
                 droid_log("futex: an x86 wait on %p sleeps on: word %d, was %d - CHANGED, no wake came", (void *)w->addr, word, w->val);
         }

@@ -417,3 +417,9 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 - Sin errores de red, pero se quedó en 0 frames tras los 22 del inicio durante 240 s, como en la 22A. El atasco no es culpa de X86Prof.
 - El hilo que presenta está en `arm_futex_real` (cond wait de libkernel), pero nunca aparece en la lista de durmientes del futex x86 ni tiene waits contados.
 - Siguiente: cada hilo marca su sitio dentro del futex x86 (0 fuera, 1 tomando el candado del bucket, 2 dormido en su condición, 3 despertando a otros), su última operación y su nodo (palabra, valor, despertado). El volcado de hilos (STALL en trace.txt) lo escribe para cada hilo.
+
+### Prueba 26 (dc726d4): el hilo que presenta espera un contador que sube 1–2 veces por segundo
+
+- Atasco al arrancar desde la primera corrida. Todos los hilos están dormidos en su condición (sitio 2) y ninguno tiene la palabra cambiada sin wake: no hay candados atorados ni wakes perdidos.
+- El hilo que presenta duerme en `FUTEX_WAIT_BITSET|PRIVATE` (op 137) sobre una palabra que sube despacio (262 → 316 en ~30 s). Lo despiertan, pero apenas 1–2 veces por segundo: espera un aviso que llega muy lento, como un contador de frames o de trabajos.
+- Siguiente: un anillo con los últimos 4096 wakes (palabra, hilo, momento). El informe lista siempre la espera del hilo que presenta y los últimos wakes sobre su palabra (±64 bytes), con el hilo que los hizo.
