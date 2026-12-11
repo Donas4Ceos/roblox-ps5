@@ -215,6 +215,13 @@ funciones JNI (`arm_imports.c`) lo filtran. Ahora el código x86 recibe la misma
 (`x86_jni_setup`: las funciones de la ARM sin thunks, y las `...V` con el va_list del host), un
 JNIEnv por hilo como en ARM, y su propio JavaVM (`AttachCurrentThread`/`GetEnv`/`GetJavaVM`).
 
+Tercera prueba (3527303): pasó el JNI, `RbxStorage::init`, arrancaron sus hilos y llegó a
+`gameActivity_onFlagsLoaded`; luego 8 hilos se cayeron en la consola (libkernel+0x41aeb, dirección
+0x70). Para no adivinar, el diagnóstico ahora da más: el anillo (256) guarda de qué hilo es cada
+llamada y el CRASH lista las del hilo que falló (`CRASH x86 mine`), la cadena de marcos por rbp
+(`CRASH x86 frame N: libroblox+...`), y el log dice dónde empieza cada hilo que crea la librería
+(`x86: thread N: start libroblox+...`).
+
 Argumentos opcionales: `X86Native notrace` quita el anillo de imports (más rápido, pero un CRASH ya
 no dice qué import se llamó al final); `X86Native /otra/ruta/libroblox.so` usa otro archivo.
 

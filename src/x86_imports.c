@@ -149,9 +149,15 @@ static void *x_signal(int sig, void *handler) {
     (void)sig, (void)handler;
     return NULL; // SIG_DFL
 }
+static so_module *x86_mod; // the x86-64 library being loaded / run (X86Probe)
 static int x_pthread_create(pthread_t *t, const void *attr, void *(*start)(void *), void *arg) {
     // (linux_abi.c's pthread_attr_* keep the host's attribute at the start of the game's own)
-    return pthread_create(t, (const pthread_attr_t *)attr, start, arg);
+    const int r = pthread_create(t, (const pthread_attr_t *)attr, start, arg);
+    static int told;
+    if (told++ < 64)
+        droid_log("x86: thread %d: start libroblox+%#llx, arg %p, attr %p -> %d", told,
+                  (unsigned long long)((uint64_t)(uintptr_t)start - (x86_mod ? x86_mod->bias : 0)), arg, attr, r);
+    return r;
 }
 static void x_pthread_exit(void *v) { pthread_exit(v); }
 static int x_pthread_key_create(pthread_key_t *k, void (*dtor)(void *)) { return pthread_key_create(k, dtor); }
@@ -314,7 +320,6 @@ static int x_dladdr(const void *addr, void *info) {
 
 // dlopen / dlsym: answered by this resolver (bionic_shim's dlsym gives droid_resolve's alone: Roblox
 // asked dlsym(getauxval) and called what came back), then the library's own exports
-static so_module *x86_mod; // the x86-64 library being loaded / run (X86Probe)
 // X86Native: the game itself is the x86-64 library (no ARM code at all). arm_cpu.cpp's calls and
 // callbacks, arm_jni_env and the Vulkan bridge's thunks then give / call native code directly.
 int droid_x86_game;
@@ -477,11 +482,15 @@ static void x86_fixup(uint8_t *base, uint64_t lo, const void *phdrs, int phnum, 
 }
 
 // ---- crash diagnosis: every function import through a stub that notes it in a ring -------------
-// stub: mov r11, &pos; mov r10d, 1; lock xadd [r11], r10d; and r10d, 31; mov r11, ring;
-//       mov dword [r11 + r10*4], idx; mov r11, target; jmp r11   (r10 / r11: free at a call)
-#define X86_RING 32
+// stub: mov r11, &pos; mov r10d, 1; lock xadd [r11], r10d; and r10d, 255; push rax;
+//       mov rax, fs:[0]; shl rax, 32; or rax, idx; mov r11, ring; mov [r11 + r10*8], rax; pop rax;
+//       mov r11, target; jmp r11   (r10 / r11: free at a call; rax - a vararg call's %al - kept)
+// Each entry: the thread (its TCB address, low 32 bits) and the import, so a crash shows the
+// faulting thread's own last calls (stage 6's third run: 8 threads, one shared ring said nothing).
+#define X86_RING 256
 #define X86_TRACED 2048
-static volatile uint32_t ring_pos, ring[X86_RING];
+static volatile uint32_t ring_pos;
+static volatile uint64_t ring[X86_RING];
 static const char *traced_name[X86_TRACED];
 static uint64_t traced_fn[X86_TRACED];
 static int traced_n;
@@ -490,7 +499,7 @@ static void *trace_stub(const char *name, void *target) {
     static uint8_t *page;
     static size_t used;
     if (traced_n >= X86_TRACED) return target;
-    if (!page || used + 64 > 0x10000) {
+    if (!page || used + 96 > 0x10000) {
         page = droid_jit_alloc(0x10000);
         used = 0;
         if (!page) return target;
@@ -500,17 +509,31 @@ static void *trace_stub(const char *name, void *target) {
     traced_fn[idx] = (uint64_t)(uintptr_t)target;
     traced_n++;
     uint8_t *p = page + used, *q = p;
-    used += 64;
+    used += 96;
     const uint64_t pos = (uint64_t)(uintptr_t)&ring_pos, rg = (uint64_t)(uintptr_t)ring, t = (uint64_t)(uintptr_t)target;
+    const uint32_t mask = X86_RING - 1;
     *q++ = 0x49, *q++ = 0xBB, memcpy(q, &pos, 8), q += 8;                 // mov r11, &ring_pos
     *q++ = 0x41, *q++ = 0xBA, *q++ = 1, *q++ = 0, *q++ = 0, *q++ = 0;     // mov r10d, 1
     *q++ = 0xF0, *q++ = 0x45, *q++ = 0x0F, *q++ = 0xC1, *q++ = 0x13;      // lock xadd [r11], r10d
-    *q++ = 0x41, *q++ = 0x83, *q++ = 0xE2, *q++ = X86_RING - 1;           // and r10d, 31
+    *q++ = 0x41, *q++ = 0x81, *q++ = 0xE2, memcpy(q, &mask, 4), q += 4;   // and r10d, 255
+    *q++ = 0x50;                                                          // push rax
+    *q++ = 0x64, *q++ = 0x48, *q++ = 0x8B, *q++ = 0x04, *q++ = 0x25;      // mov rax, fs:[0]
+    *q++ = 0, *q++ = 0, *q++ = 0, *q++ = 0;
+    *q++ = 0x48, *q++ = 0xC1, *q++ = 0xE0, *q++ = 0x20;                   // shl rax, 32
+    *q++ = 0x48, *q++ = 0x0D, memcpy(q, &idx, 4), q += 4;                 // or rax, idx
     *q++ = 0x49, *q++ = 0xBB, memcpy(q, &rg, 8), q += 8;                  // mov r11, ring
-    *q++ = 0x43, *q++ = 0xC7, *q++ = 0x04, *q++ = 0x93, memcpy(q, &idx, 4), q += 4; // mov [r11+r10*4], idx
+    *q++ = 0x4B, *q++ = 0x89, *q++ = 0x04, *q++ = 0xD3;                   // mov [r11 + r10*8], rax
+    *q++ = 0x58;                                                          // pop rax
     *q++ = 0x49, *q++ = 0xBB, memcpy(q, &t, 8), q += 8;                   // mov r11, target
     *q++ = 0x41, *q++ = 0xFF, *q++ = 0xE3;                                // jmp r11
     return p;
+}
+static uint32_t this_thread_tag(void) {
+    uint64_t fs0 = 0;
+#if defined(__x86_64__)
+    __asm__ volatile("mov %%fs:0, %0" : "=r"(fs0));
+#endif
+    return (uint32_t)fs0;
 }
 static void *x86_import_traced(const char *name) {
     void *p = x86_import(name);
@@ -518,26 +541,58 @@ static void *x86_import_traced(const char *name) {
     const char *kept = strdup(name);
     return kept ? trace_stub(kept, p) : p;
 }
-// From the crash handler (app_main.c), with a bare writer: the last imports called (any thread,
-// oldest first), the import the faulting address is nearest above, the x86-64 library's return
-// addresses on the stack (library+offset)
-void x86_crash_report(uint64_t rip, const uint64_t *sp, void (*out)(const char *line, int n)) {
+// From the crash handler (app_main.c), with a bare writer: the faulting thread's own last imports
+// (oldest first), the last ones of any thread, the import the faulting address is nearest above, the
+// frame chain (rbp) and the x86-64 library's return addresses on the stack (library+offset)
+static void x86_name_addr(char *o, size_t n, uint64_t a) {
+    extern int main(void);
+    if (x86_mod && x86_mod->base && a >= (uint64_t)(uintptr_t)x86_mod->base &&
+        a < (uint64_t)(uintptr_t)x86_mod->base + x86_mod->size)
+        snprintf(o, n, "libroblox+%#llx", (unsigned long long)(a - x86_mod->bias));
+    else if (a >= 0x800000000ull && a < 0x800100000ull)
+        snprintf(o, n, "libkernel?+%#llx", (unsigned long long)(a - 0x800000000ull));
+    else
+        snprintf(o, n, "%#llx (eboot%+lld)", (unsigned long long)a, (long long)(a - (uint64_t)(uintptr_t)&main));
+}
+void x86_crash_report(uint64_t rip, const uint64_t *sp, uint64_t rbp, void (*out)(const char *line, int n)) {
     if (!traced_n) return;
-    char l[200];
+    char l[220], w[80];
     int k;
-    const uint32_t end = ring_pos;
+    const uint32_t end = ring_pos, me = this_thread_tag();
+    k = snprintf(l, sizeof l, "CRASH x86 thread %#x: its last imports (oldest first)\n", me);
+    out(l, k);
     for (uint32_t i = end > X86_RING ? end - X86_RING : 0; i < end; i++) {
-        const uint32_t idx = ring[i % X86_RING];
-        k = snprintf(l, sizeof l, "CRASH x86 import call %u: %s\n", i, idx < (uint32_t)traced_n ? traced_name[idx] : "?");
+        const uint64_t e = ring[i % X86_RING];
+        if ((uint32_t)(e >> 32) != me) continue;
+        const uint32_t idx = (uint32_t)e;
+        k = snprintf(l, sizeof l, "CRASH x86 mine %u: %s\n", i, idx < (uint32_t)traced_n ? traced_name[idx] : "?");
+        out(l, k);
+    }
+    for (uint32_t i = end > 24 ? end - 24 : 0; i < end; i++) {
+        const uint64_t e = ring[i % X86_RING];
+        const uint32_t idx = (uint32_t)e;
+        k = snprintf(l, sizeof l, "CRASH x86 import call %u (thread %#x): %s\n", i, (uint32_t)(e >> 32),
+                     idx < (uint32_t)traced_n ? traced_name[idx] : "?");
         out(l, k);
     }
     int best = -1;
     for (int i = 0; i < traced_n; i++)
         if (traced_fn[i] <= rip && (best < 0 || traced_fn[i] > traced_fn[best])) best = i;
-    if (best >= 0) {
-        k = snprintf(l, sizeof l, "CRASH x86 rip %#llx = %s+%#llx (nearest import below)\n", (unsigned long long)rip,
-                     traced_name[best], (unsigned long long)(rip - traced_fn[best]));
+    x86_name_addr(w, sizeof w, rip);
+    k = best >= 0 ? snprintf(l, sizeof l, "CRASH x86 rip %s, nearest import below %s+%#llx\n", w, traced_name[best],
+                             (unsigned long long)(rip - traced_fn[best]))
+                  : snprintf(l, sizeof l, "CRASH x86 rip %s\n", w);
+    out(l, k);
+    // the frame chain: [rbp] = the caller's rbp, [rbp + 8] = the return address (Roblox keeps frame
+    // pointers); only while rbp climbs within 8 MB above the stack pointer
+    const uint64_t lo_sp = (uint64_t)(uintptr_t)sp;
+    for (int i = 0; i < 40 && rbp >= lo_sp && rbp < lo_sp + (8u << 20) && !(rbp & 7); i++) {
+        const uint64_t *f = (const uint64_t *)(uintptr_t)rbp;
+        x86_name_addr(w, sizeof w, f[1]);
+        k = snprintf(l, sizeof l, "CRASH x86 frame %d: %s\n", i, w);
         out(l, k);
+        if (f[0] <= rbp) break;
+        rbp = f[0];
     }
     if (x86_mod && x86_mod->base) {
         const uint64_t lo = (uint64_t)(uintptr_t)x86_mod->base, hi = lo + x86_mod->size;

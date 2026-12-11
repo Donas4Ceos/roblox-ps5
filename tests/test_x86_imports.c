@@ -66,6 +66,12 @@ static int vfmt(char *b, size_t n, const char *f, ...) {
     va_end(ap);
     return r;
 }
+static int report_frames, report_mine;
+static void report_line(const char *l, int n) {
+    (void)n;
+    if (strstr(l, "CRASH x86 frame")) report_frames++;
+    if (strstr(l, "CRASH x86 mine")) report_mine++;
+}
 static uint64_t hz_seen;
 static void rate(void *e, void *c, float hz) { (void)e, (void)c; hz_seen = (uint64_t)hz; }
 
@@ -122,7 +128,16 @@ int main(void) {
     int (*f_sum)(int, ...) = (int (*)(int, ...))x86_import_traced("sum_va");
     CHECK(f_add != (void *)add3 && f_add(1, 2, 3) == 321, "a traced import keeps its arguments");
     CHECK(f_sum(3, 4, 5, 6) == 15, "a traced vararg import works");
-    CHECK(ring_pos == 2 && !strcmp(traced_name[ring[0]], "add3") && !strcmp(traced_name[ring[1]], "sum_va"), "the ring notes the calls");
+    CHECK(ring_pos == 2 && !strcmp(traced_name[(uint32_t)ring[0]], "add3") && !strcmp(traced_name[(uint32_t)ring[1]], "sum_va"), "the ring notes the calls");
+    CHECK((uint32_t)(ring[0] >> 32) == this_thread_tag() && this_thread_tag() != 0, "each entry names its thread");
+    {   // the crash report: this thread's own calls, the rbp chain followed to its end
+        static uint64_t fake[2048];
+        fake[0] = (uint64_t)(uintptr_t)&fake[4], fake[1] = 0x1111;
+        fake[4] = 0, fake[5] = 0x2222;
+        report_frames = report_mine = 0;
+        x86_crash_report(0x10, fake, (uint64_t)(uintptr_t)fake, report_line);
+        CHECK(report_frames == 2 && report_mine == 2, "crash report: 2 frames, this thread's 2 imports");
+    }
     so_import_is_data = 1;
     CHECK(x86_import_traced("add3") == (void *)add3, "data imports are not wrapped");
     so_import_is_data = 0;

@@ -1951,9 +1951,11 @@ static void run_apk(const char *file) {
 #ifdef __linux__ // the PC test runner
 #define UC_RIP(uc) ((uc)->uc_mcontext.gregs[REG_RIP])
 #define UC_RSP(uc) ((uc)->uc_mcontext.gregs[REG_RSP])
+#define UC_RBP(uc) ((uc)->uc_mcontext.gregs[REG_RBP])
 #else
 #define UC_RIP(uc) ((uc)->uc_mcontext.mc_rip)
 #define UC_RSP(uc) ((uc)->uc_mcontext.mc_rsp)
+#define UC_RBP(uc) ((uc)->uc_mcontext.mc_rbp)
 #endif
 
 int main(void);
@@ -2008,8 +2010,8 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
             }
         }
         { // an x86-64 library run natively (X86Probe): its last imports, where rip is, its frames
-            void x86_crash_report(uint64_t rip, const uint64_t *sp, void (*out)(const char *line, int n));
-            x86_crash_report(rip, (const uint64_t *)UC_RSP(uc), droid_trace_write);
+            void x86_crash_report(uint64_t rip, const uint64_t *sp, uint64_t rbp, void (*out)(const char *line, int n));
+            x86_crash_report(rip, (const uint64_t *)UC_RSP(uc), (uint64_t)UC_RBP(uc), droid_trace_write);
         }
         // return addresses on the stack: values inside our own code (eboot+...), the JIT's, or the
         // console's libraries (0x8000...); the callers of abort()
