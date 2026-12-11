@@ -435,3 +435,4 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 
 - La causa probable: la caché se marcaba como "por guardar" en cada pipeline, aunque saliera de la caché, así que se guardaba cada 20 s mientras se jugaba. `vkGetPipelineCacheData` copia toda la caché bajo el candado del driver y frena cualquier pipeline que se esté creando en ese momento.
 - Arreglo: solo cuenta como nuevo un pipeline que tardó 30 ms o más (una compilación de verdad). El guardado ocurre como mucho cada 2 minutos, y solo después de 10 s sin pipelines nuevos.
+- Además, como en Android: "Close Game" del quick menu primero le avisa al juego que se va (foco perdido, `onPauseNative`, `onStopNative`) y le da 2 s antes de cerrar, para que Roblox escriba sus cachés (su `shadercachevk.bin`: archivo temporal y rename). Antes la app se cerraba de golpe y Roblox nunca llegaba a guardarlo. Nuestra caché de pipelines queda como respaldo para cuando la consola mata el juego.

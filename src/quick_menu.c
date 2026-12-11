@@ -1463,6 +1463,10 @@ void quick_menu_relaunch(const char *what) { relaunch_msg(what, NULL); } // (app
 void quick_menu_relaunch_msg(const char *what, const char *msg) { relaunch_msg(what, msg); }
 static void relaunch_msg(const char *what, const char *msg) {
     droid_log("quick menu: %s (%s): the app closes (%s)", what, game_id, msg ? msg : "");
+    if (!strcmp(what, "back")) { // (Close Game, the player's choice: the game told first, so it saves - gameactivity_host.c)
+        void droid_game_going_away(void) __attribute__((weak));
+        if (droid_game_going_away) droid_game_going_away();
+    }
     fflush(NULL);
     _exit(0);
 }

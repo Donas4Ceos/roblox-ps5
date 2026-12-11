@@ -207,6 +207,30 @@ static void *registered(const char *name) {
     return p;
 }
 
+// The game told it goes away, as Android does before an app ends (Close Game in the quick menu):
+// focus lost, paused, stopped. Roblox writes its own caches then - its compiled Vulkan pipelines
+// (shadercachevk.bin: a temp file renamed) among them - which a console title killed outright never
+// did. Then 2 s for its threads to write, and the caller ends the app.
+static void *ga_activity;
+static int64_t ga_handle;
+extern int droid_x86_game;
+void droid_log_flush(void);
+void droid_game_going_away(void) {
+    if (!ga_handle || !game) return;
+    typedef void (*h_fn)(void *, void *, int64_t);
+    typedef void (*h_bool_fn)(void *, void *, int64_t, int32_t);
+    h_bool_fn on_focus = (h_bool_fn)jni_find_native("onWindowFocusChangedNative");
+    h_fn on_pause = (h_fn)jni_find_native("onPauseNative"), on_stop = (h_fn)jni_find_native("onStopNative");
+    void *e = game->arm64 || droid_x86_game ? arm_jni_env() : env; // (this thread's own JNI env)
+    if (on_focus) on_focus(e, ga_activity, ga_handle, 0);
+    if (on_pause) on_pause(e, ga_activity, ga_handle);
+    if (on_stop) on_stop(e, ga_activity, ga_handle);
+    droid_log("gameactivity: the game told it goes away (focus lost%s%s): 2 s for it to save", on_pause ? ", paused" : "",
+              on_stop ? ", stopped" : "");
+    droid_log_flush();
+    usleep(2000000);
+}
+
 // the ARM address behind a registered native (our trampoline: mov r10, <guest>; mov r11, ...)
 static uint64_t guest_of(void *tramp) {
     const uint8_t *p = tramp;
@@ -255,8 +279,6 @@ static void rbx_mouse_move(float x, float y, float dx, float dy) {
 }
 static int rbx_gp_mode; // 1: the pad is a gamepad for Roblox, 0: the cursor / touchpad as touchscreen
 static void rbx_gp_tick(void);
-static void *ga_activity;
-static int64_t ga_handle;
 static int64_t now_ms_i(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
