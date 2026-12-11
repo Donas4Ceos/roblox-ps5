@@ -456,3 +456,16 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 - Causa: `vulkan_bridge.c` guardaba y leía `vk_pipeline_cache.bin` con `game_path()` (`/app0/data/games/com.roblox.client/`). Al iniciar el siguiente arranque, `game_data_prepare()` (`move_data_out()` en `src/game_settings.c`) movía automáticamente cualquier archivo que no esté en `kept()` a `game_data_dir` (`/data/android-fast/games/com.roblox.client/vk_pipeline_cache.bin`, donde seguía intacto con `796,864` bytes), así que `pc_file_read()` ya no lo encontraba en `game_path()`.
 - Arreglo: cambiar `game_path` por `data_path` en `pc_file_read()` y `pc_save()` (`src/vulkan_bridge.c`). Así `move_data_out()` nunca la mueve, se reutiliza la caché de `778 KB` ya guardada en `/data/android-fast/games/com.roblox.client/`, y escribirla ahí es mucho más rápido que en `/app0`.
 - Siguiente: subir y comprobar en un arranque que aparezca `the game's pipeline cache started with 778 KB of ours -> 0` (o similar >0 KB) y confirmar con el usuario cómo se siente.
+
+### Arreglo de carga lenta del Home: `FFlagSlowDownRendering=False` + caché local de `client_settings.json`
+
+- Qué se vio en los logs (`pid 122` y `pid 124`):
+  - En `pid 124` (`3db0a17`), la caché de pipelines ya cargó desde el arranque (`the game's pipeline cache started with 774 KB of ours -> 0`, `our pipeline cache -> 0, 774 KB from the last sessions`), entrando a place `17625359962` en 22 s con 0 compilaciones ≥100 ms.
+  - El usuario confirmó que va mucho mejor, pero pidió acelerar la carga del Home porque tardaba demasiado.
+- Causa (medida en `pid 122` y `pid 124` + desmontaje de `libroblox.so`):
+  1. `client_settings.json` trae `"FFlagSlowDownRendering":"True"`. Al arrancar (`t = 1,72 s`), Roblox activa `SurfaceController::RenderJob::setStartupThrottle: true`, que limita el render a **1 fps durante 10 s completos** hasta que salta `startup throttle safety timeout triggered, restoring normal rendering` (`FIntRenderThrottleTimeout`, `t = 11,66 s`). Una vez liberado, el Home queda listo en ~1,4 s.
+  2. `rbx_client_settings()` bloqueaba el arranque descargando 1,57 MB de `client_settings.json` por HTTPS y escribiéndolos en `/app0` en cada inicio (~625 ms en `pid 124`).
+- Arreglo (`src/gameactivity_host.c`, `rbx_client_settings()`):
+  - Pone `"FFlagSlowDownRendering":"False"` al pasar los settings a `nativeInitClientSettings` (desactivable con `RbxSlowStartup` en `tools.txt`).
+  - Reutiliza `client_settings.json` en disco inmediatamente si tiene menos de 6 h (con refresco en segundo plano tras 5 s si tiene >30 min, escritura atómica `.new` + `rename`; forzar descarga con `RbxFreshSettings`).
+- Siguiente: probar en la PS5 y medir el tiempo hasta que el Home dibuje a 60 fps (esperado: ~4–5 s en vez de ~14–16 s).

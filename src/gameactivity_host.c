@@ -905,9 +905,38 @@ static void tap_tick(int look) {
 // Lua app that is the home screen. Without these the library only polls its looper and draws nothing.
 static void *ga_surface_obj;
 void *gameactivity_surface_object(void) { return ga_surface_obj; } // java_layer.c: StartAppParams.surface()
-static char *rbx_client_settings(void) {
-    char cache[500];
-    snprintf(cache, sizeof(cache), "%s/client_settings.json", game_dir);
+static int rbx_settings_write_atomic(const char *path, const char *data, size_t len) {
+    char tmp[520];
+    snprintf(tmp, sizeof(tmp), "%s.new", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return -1;
+    const int ok = fwrite(data, 1, len, f) == len;
+    fclose(f);
+    if (ok && rename(tmp, path) == 0) return 0;
+    unlink(tmp);
+    return -1;
+}
+static char *rbx_settings_read_file(const char *path, long *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *json = n > 100 && n < (32L << 20) ? malloc((size_t)n + 1) : NULL;
+    if (json && fread(json, 1, (size_t)n, f) == (size_t)n) {
+        json[n] = 0;
+        if (out_len) *out_len = n;
+    } else {
+        free(json);
+        json = NULL;
+    }
+    fclose(f);
+    return json;
+}
+// Refresh cached client_settings.json in the background so startup doesn't block ~0.6-1.5 s on HTTPS.
+static void *rbx_settings_refresh(void *arg) {
+    char *cache = arg;
+    sleep(5); // let Home's own initial network burst go first
     https_req rq;
     memset(&rq, 0, sizeof(rq));
     rq.method = "GET";
@@ -915,28 +944,99 @@ static char *rbx_client_settings(void) {
     rq.headers = "Accept: application/json\r\nUser-Agent: Roblox/AndroidApp\r\n";
     https_resp rs;
     memset(&rs, 0, sizeof(rs));
-    char *json = NULL;
     if (https_request(&rq, &rs) && rs.status == 200 && rs.body && rs.len > 100) {
-        json = strdup(rs.body);
-        FILE *f = fopen(cache, "wb");
-        if (f) { fwrite(rs.body, 1, rs.len, f); fclose(f); }
-        droid_log("roblox: client settings downloaded (%zu bytes)", rs.len);
-    } else {
-        droid_log("roblox: client settings download failed (status %d)", rs.status);
-        FILE *f = fopen(cache, "rb");
-        if (f) {
-            fseek(f, 0, SEEK_END);
-            long n = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            json = n > 0 ? malloc((size_t)n + 1) : NULL;
-            if (json && fread(json, 1, (size_t)n, f) == (size_t)n) { json[n] = 0; droid_log("roblox: client settings from the cache (%ld bytes)", n); }
-            else { free(json); json = NULL; }
-            fclose(f);
-        }
+        if (rbx_settings_write_atomic(cache, rs.body, rs.len) == 0)
+            droid_log("roblox: client settings refreshed in background (%zu bytes)", rs.len);
     }
     https_resp_free(&rs);
-    // tools.txt "RbxFLog": Roblox's own log categories on (FLog levels are fast flags: put them in the settings it gets)
+    free(cache);
+    return NULL;
+}
+// Replace or insert a string fast-flag inside "applicationSettings":{...}.
+static char *rbx_json_set_flag(char *json, const char *key, const char *val) {
+    if (!json) return NULL;
+    char pat[160];
+    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    const size_t plen = strlen(pat), vlen = strlen(val), jlen = strlen(json);
+    char *hit = strstr(json, pat);
+    if (hit) {
+        char *vs = hit + plen, *ve = strchr(vs, '"');
+        if (ve) {
+            const size_t head = (size_t)(vs - json), tail = jlen - (size_t)(ve - json);
+            char *out = malloc(head + vlen + tail + 1);
+            if (!out) return json;
+            memcpy(out, json, head);
+            memcpy(out + head, val, vlen);
+            memcpy(out + head + vlen, ve, tail + 1);
+            free(json);
+            return out;
+        }
+    }
+    const char *at = strstr(json, "\"applicationSettings\":{");
+    if (!at) return json;
+    at += strlen("\"applicationSettings\":{");
+    char add[200];
+    const int alen = snprintf(add, sizeof(add), "\"%s\":\"%s\",", key, val);
+    if (alen <= 0) return json;
+    const size_t head = (size_t)(at - json);
+    char *out = malloc(jlen + (size_t)alen + 1);
+    if (!out) return json;
+    memcpy(out, json, head);
+    memcpy(out + head, add, (size_t)alen);
+    memcpy(out + head + (size_t)alen, json + head, jlen - head + 1);
+    free(json);
+    return out;
+}
+static char *rbx_client_settings(void) {
     extern int droid_tool(const char *name); // game_settings.c
+    char cache[500];
+    snprintf(cache, sizeof(cache), "%s/client_settings.json", game_dir);
+    char *json = NULL;
+    struct stat st;
+    const time_t now = time(NULL);
+    if (!droid_tool("RbxFreshSettings") && stat(cache, &st) == 0 && st.st_size > 100 &&
+        now >= st.st_mtime && (now - st.st_mtime) < 6 * 3600) {
+        long n = 0;
+        json = rbx_settings_read_file(cache, &n);
+        if (json) {
+            const long age = (long)(now - st.st_mtime);
+            droid_log("roblox: client settings from cache (%ld bytes, %ld s old)", n, age);
+            if (age > 1800) {
+                char *cp = strdup(cache);
+                pthread_t t;
+                if (cp && pthread_create(&t, NULL, rbx_settings_refresh, cp) == 0) pthread_detach(t);
+                else free(cp);
+            }
+        }
+    }
+    if (!json) {
+        https_req rq;
+        memset(&rq, 0, sizeof(rq));
+        rq.method = "GET";
+        rq.url = "https://clientsettingscdn.roblox.com/v2/settings/application/AndroidApp";
+        rq.headers = "Accept: application/json\r\nUser-Agent: Roblox/AndroidApp\r\n";
+        https_resp rs;
+        memset(&rs, 0, sizeof(rs));
+        if (https_request(&rq, &rs) && rs.status == 200 && rs.body && rs.len > 100) {
+            json = strdup(rs.body);
+            rbx_settings_write_atomic(cache, rs.body, rs.len);
+            droid_log("roblox: client settings downloaded (%zu bytes)", rs.len);
+        } else {
+            droid_log("roblox: client settings download failed (status %d)", rs.status);
+            long n = 0;
+            json = rbx_settings_read_file(cache, &n);
+            if (json) droid_log("roblox: client settings from the cache (%ld bytes)", n);
+        }
+        https_resp_free(&rs);
+    }
+    // FFlagSlowDownRendering=True throttles RenderJob to 1 fps for 10 s at startup until the safety
+    // timeout fires ("startup throttle safety timeout triggered"), making Home take ~13-16 s to load
+    // instead of ~4-5 s. tools.txt "RbxSlowStartup": keep Roblox's server value.
+    if (json && !droid_tool("RbxSlowStartup")) {
+        json = rbx_json_set_flag(json, "FFlagSlowDownRendering", "False");
+        droid_log("roblox: FFlagSlowDownRendering=False (no 10 s startup throttle)");
+    }
+    // tools.txt "RbxFLog": Roblox's own log categories on (FLog levels are fast flags: put them in the settings it gets)
     if (json && droid_tool("RbxFLog")) {
         static const char add[] = "\"FLogNativeDM\":\"7\",\"FLogAppBridge\":\"7\",\"FLogGraphics\":\"7\",\"FLogVulkan\":\"7\","
                                   "\"FLogRender\":\"7\",\"FLogTaskScheduler\":\"7\",\"FLogAppShell\":\"7\",\"FLogNative\":\"7\","
