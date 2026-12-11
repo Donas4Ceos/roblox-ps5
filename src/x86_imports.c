@@ -1,0 +1,323 @@
+// x86_imports.c: what an x86-64 Android library (Roblox's lib/x86_64/libroblox.so, run natively:
+// the console's CPU is x86-64) imports from Android's libc and NDK - X86Probe's resolver.
+//
+// The ARM libraries get theirs from arm_imports.c, whose functions take ARM things (guest code
+// addresses for callbacks, ARM va_lists). An x86-64 library calls us natively: its callbacks are
+// our own kind of function pointers, its va_lists are the host's. So here:
+//   1. the few calls whose Android x86-64 layout differs from arm64's (what linux_abi.c serves):
+//      struct stat, struct epoll_event (packed on x86-64), syscall() numbers; callbacks taken
+//      natively (pthread_create, qsort, atexit...); setjmp / longjmp as bionic's x86-64 jmp_buf;
+//      signal handlers (not delivered: the ARM side's machinery is for ARM code) answered "done";
+//   2. android_shim.c's tables (droid_resolve: bionic's FILE / mutex layouts, EGL, GLES, audio...);
+//   3. linux_abi.c's (paths, mmap, sockets, the rest of libc), minus those in 1.
+// And the library's own system calls (mov $n, %eax; syscall: gettid and getpid in Roblox) are
+// turned into calls here at load time (x86_fixup), before its constructors run.
+#include <errno.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "soloader.h"
+
+void droid_log(const char *fmt, ...);
+void *droid_resolve(const char *name);     // android_shim.c
+void *linux_abi_resolve(const char *name); // linux_abi.c
+long droid_arm64_syscall(long n, long a, long b, long c, long d, long e, long f); // arm_imports.c
+
+// ---- struct stat: linux_abi.c's answer (arm64's layout) into x86-64's -------------------------
+// arm64 (generic): dev 0, ino 8, mode u32 16, nlink u32 20, uid 24, gid 28, rdev 32, size 48,
+// blksize i32 56, blocks 64, atime 72/80, mtime 88/96, ctime 104/112 (128 bytes)
+// x86-64: dev 0, ino 8, nlink u64 16, mode u32 24, uid 28, gid 32, rdev 40, size 48, blksize i64 56,
+// blocks 64, times 72-119 as arm64's (144 bytes)
+static void stat_to_x86(const uint8_t *a, uint8_t *x) {
+    uint32_t mode, nlink, uid, gid;
+    int32_t blksize;
+    memcpy(&mode, a + 16, 4), memcpy(&nlink, a + 20, 4), memcpy(&uid, a + 24, 4), memcpy(&gid, a + 28, 4);
+    memcpy(&blksize, a + 56, 4);
+    memset(x, 0, 144);
+    memcpy(x, a, 16); // dev, ino
+    const uint64_t nl = nlink, bs = (uint64_t)(int64_t)blksize;
+    memcpy(x + 16, &nl, 8);
+    memcpy(x + 24, &mode, 4), memcpy(x + 28, &uid, 4), memcpy(x + 32, &gid, 4);
+    memcpy(x + 40, a + 32, 8); // rdev
+    memcpy(x + 48, a + 48, 8); // size
+    memcpy(x + 56, &bs, 8);
+    memcpy(x + 64, a + 64, 56); // blocks, the three times
+}
+typedef int (*stat_fn)(const char *, void *);
+typedef int (*fstat_fn)(int, void *);
+typedef int (*fstatat_fn)(int, const char *, void *, int);
+static int x_stat_by(const char *which, const char *path, void *out) {
+    stat_fn f = (stat_fn)linux_abi_resolve(which);
+    uint8_t a[160];
+    if (!f) {
+        errno = ENOSYS;
+        return -1;
+    }
+    const int r = f(path, a);
+    if (r == 0) stat_to_x86(a, out);
+    return r;
+}
+static int x_stat(const char *path, void *out) { return x_stat_by("stat", path, out); }
+static int x_lstat(const char *path, void *out) { return x_stat_by("lstat", path, out); }
+static int x_fstat(int fd, void *out) {
+    fstat_fn f = (fstat_fn)linux_abi_resolve("fstat");
+    uint8_t a[160];
+    if (!f) {
+        errno = ENOSYS;
+        return -1;
+    }
+    const int r = f(fd, a);
+    if (r == 0) stat_to_x86(a, out);
+    return r;
+}
+static int x_fstatat(int dirfd, const char *path, void *out, int flags) {
+    fstatat_fn f = (fstatat_fn)linux_abi_resolve("fstatat");
+    uint8_t a[160];
+    if (!f) {
+        errno = ENOSYS;
+        return -1;
+    }
+    const int r = f(dirfd, path, a, flags);
+    if (r == 0) stat_to_x86(a, out);
+    return r;
+}
+
+// ---- epoll: x86-64's struct epoll_event is packed (12 bytes), arm64's 16 ----------------------
+typedef struct {
+    uint32_t events;
+    uint32_t pad;
+    uint64_t data;
+} a_epoll_event;
+int droid_epoll_ctl(int epfd, int op, int fd, const void *ev);
+int droid_epoll_wait(int epfd, void *out, int max, int timeout_ms);
+static int x_epoll_ctl(int epfd, int op, int fd, const uint8_t *ev) {
+    a_epoll_event a = { 0, 0, 0 };
+    if (ev) memcpy(&a.events, ev, 4), memcpy(&a.data, ev + 4, 8);
+    return droid_epoll_ctl(epfd, op, fd, ev ? &a : NULL);
+}
+static int x_epoll_wait(int epfd, uint8_t *out, int max, int timeout_ms) {
+    if (max <= 0 || !out) {
+        errno = EINVAL;
+        return -1;
+    }
+    a_epoll_event a[64];
+    const int n = droid_epoll_wait(epfd, a, max < 64 ? max : 64, timeout_ms);
+    for (int i = 0; i < n; i++) memcpy(out + 12 * i, &a[i].events, 4), memcpy(out + 12 * i + 4, &a[i].data, 8);
+    return n;
+}
+static int x_epoll_pwait(int epfd, uint8_t *out, int max, int timeout_ms, const void *sigmask) {
+    (void)sigmask;
+    return x_epoll_wait(epfd, out, max, timeout_ms);
+}
+
+// ---- syscall(): x86-64's numbers to arm64's (arm_imports.c answers by those) -----------------
+static const struct { short x86, arm; } sys_map[] = {
+    { 0, 63 },    { 1, 64 },    { 3, 57 },    { 8, 62 },    { 9, 222 },   { 10, 226 },  { 11, 215 },  { 16, 29 },
+    { 17, 67 },   { 18, 68 },   { 19, 65 },   { 20, 66 },   { 24, 124 },  { 25, 216 },  { 26, 227 },  { 28, 233 },
+    { 35, 101 },  { 39, 172 },  { 63, 160 },  { 72, 25 },   { 77, 46 },   { 79, 17 },   { 96, 169 },  { 102, 174 },
+    { 104, 176 }, { 107, 175 }, { 108, 177 }, { 110, 173 }, { 157, 167 }, { 186, 178 }, { 200, 130 }, { 202, 98 },
+    { 203, 122 }, { 204, 123 }, { 217, 61 },  { 228, 113 }, { 229, 114 }, { 230, 115 }, { 234, 131 }, { 257, 56 },
+    { 262, 79 },  { 267, 78 },  { 283, 85 },  { 286, 86 },  { 287, 87 },  { 309, 168 }, { 318, 278 }, { 324, 283 },
+};
+static long x_syscall(long n, long a, long b, long c, long d, long e, long f) {
+    if (n == 13 || n == 14) return 0; // rt_sigaction / rt_sigprocmask: see x_sigaction
+    for (size_t i = 0; i < sizeof sys_map / sizeof sys_map[0]; i++)
+        if (sys_map[i].x86 == n) return droid_arm64_syscall(sys_map[i].arm, a, b, c, d, e, f);
+    static unsigned char said[512];
+    if (n >= 0 && n < 512 && !said[n]++) droid_log("x86: syscall(%ld) not mapped (ENOSYS)", n);
+    errno = ENOSYS;
+    return -1;
+}
+// the library's own "syscall" instructions (x86_fixup): gettid, getpid
+static long x_raw_gettid(void) { return (long)((uintptr_t)pthread_self() & 0x7fffffff); }
+static long x_raw_getpid(void) { return (long)getpid(); }
+
+// ---- callbacks taken natively -------------------------------------------------------------------
+static int x_sigaction(int sig, const void *act, void *old) {
+    static int told;
+    if (told++ < 20) droid_log("x86: sigaction(%d): not delivered to x86-64 code yet (answered done)", sig);
+    if (old) memset(old, 0, 32);
+    (void)act;
+    return 0;
+}
+static void *x_signal(int sig, void *handler) {
+    (void)sig, (void)handler;
+    return NULL; // SIG_DFL
+}
+static int x_pthread_create(pthread_t *t, const void *attr, void *(*start)(void *), void *arg) {
+    // (linux_abi.c's pthread_attr_* keep the host's attribute at the start of the game's own)
+    return pthread_create(t, (const pthread_attr_t *)attr, start, arg);
+}
+static void x_pthread_exit(void *v) { pthread_exit(v); }
+static int x_pthread_key_create(pthread_key_t *k, void (*dtor)(void *)) { return pthread_key_create(k, dtor); }
+static int x_pthread_key_delete(pthread_key_t k) { return pthread_key_delete(k); }
+static void *x_pthread_getspecific(pthread_key_t k) { return pthread_getspecific(k); }
+static int x_pthread_setspecific(pthread_key_t k, const void *v) { return pthread_setspecific(k, v); }
+static pthread_t x_pthread_self(void) { return pthread_self(); }
+static void x_qsort(void *b, size_t n, size_t s, int (*c)(const void *, const void *)) { qsort(b, n, s, c); }
+static void *x_bsearch(const void *k, const void *b, size_t n, size_t s, int (*c)(const void *, const void *)) {
+    return bsearch(k, b, n, s, c);
+}
+static int x_atexit(void (*f)(void)) { return atexit(f); }
+static int x_vsnprintf(char *b, size_t n, const char *f, va_list ap) { return vsnprintf(b, n, f, ap); }
+static int x_vsprintf(char *b, const char *f, va_list ap) { return vsprintf(b, f, ap); }
+static int x_vasprintf(char **b, const char *f, va_list ap) { return vasprintf(b, f, ap); }
+static int x_vsscanf(const char *s, const char *f, va_list ap) { return vsscanf(s, f, ap); }
+static int x_sscanf(const char *s, const char *f, ...) {
+    va_list ap;
+    va_start(ap, f);
+    const int r = vsscanf(s, f, ap);
+    va_end(ap);
+    return r;
+}
+static int x_snprintf(char *b, size_t n, const char *f, ...) {
+    va_list ap;
+    va_start(ap, f);
+    const int r = vsnprintf(b, n, f, ap);
+    va_end(ap);
+    return r;
+}
+static int x_sprintf(char *b, const char *f, ...) {
+    va_list ap;
+    va_start(ap, f);
+    const int r = vsprintf(b, f, ap);
+    va_end(ap);
+    return r;
+}
+
+// ---- setjmp / longjmp: bionic x86-64's jmp_buf (11 longs + mask: room for the 8 kept here) ------
+// rbx, rbp, r12-r15, rsp (after the return), the return address. sigsetjmp's mask is not kept.
+int x86_setjmp(void *env);
+void x86_longjmp(void *env, int v);
+__asm__(".text\n"
+        ".globl x86_setjmp\n"
+        "x86_setjmp:\n"
+        "  movq %rbx, 0(%rdi)\n"
+        "  movq %rbp, 8(%rdi)\n"
+        "  movq %r12, 16(%rdi)\n"
+        "  movq %r13, 24(%rdi)\n"
+        "  movq %r14, 32(%rdi)\n"
+        "  movq %r15, 40(%rdi)\n"
+        "  leaq 8(%rsp), %rdx\n"
+        "  movq %rdx, 48(%rdi)\n"
+        "  movq (%rsp), %rdx\n"
+        "  movq %rdx, 56(%rdi)\n"
+        "  xorl %eax, %eax\n"
+        "  ret\n"
+        ".globl x86_longjmp\n"
+        "x86_longjmp:\n"
+        "  movl %esi, %eax\n"
+        "  testl %eax, %eax\n"
+        "  jnz 1f\n"
+        "  incl %eax\n"
+        "1:\n"
+        "  movq 0(%rdi), %rbx\n"
+        "  movq 8(%rdi), %rbp\n"
+        "  movq 16(%rdi), %r12\n"
+        "  movq 24(%rdi), %r13\n"
+        "  movq 32(%rdi), %r14\n"
+        "  movq 40(%rdi), %r15\n"
+        "  movq 48(%rdi), %rsp\n"
+        "  jmpq *56(%rdi)\n");
+
+#define X(n, f) { n, (void *)(f) }
+static const struct { const char *name; void *fn; } x86_table[] = {
+    X("stat", x_stat), X("stat64", x_stat), X("lstat", x_lstat), X("lstat64", x_lstat),
+    X("fstat", x_fstat), X("fstat64", x_fstat), X("fstatat", x_fstatat), X("fstatat64", x_fstatat),
+    X("newfstatat", x_fstatat),
+    X("epoll_ctl", x_epoll_ctl), X("epoll_wait", x_epoll_wait), X("epoll_pwait", x_epoll_pwait),
+    X("syscall", x_syscall),
+    X("sigaction", x_sigaction), X("signal", x_signal), X("bsd_signal", x_signal),
+    X("pthread_create", x_pthread_create), X("pthread_exit", x_pthread_exit),
+    X("pthread_key_create", x_pthread_key_create), X("pthread_key_delete", x_pthread_key_delete),
+    X("pthread_getspecific", x_pthread_getspecific), X("pthread_setspecific", x_pthread_setspecific),
+    X("pthread_self", x_pthread_self),
+    X("qsort", x_qsort), X("bsearch", x_bsearch), X("atexit", x_atexit),
+    X("vsnprintf", x_vsnprintf), X("vsprintf", x_vsprintf), X("vasprintf", x_vasprintf), X("vsscanf", x_vsscanf),
+    X("sscanf", x_sscanf), X("snprintf", x_snprintf), X("sprintf", x_sprintf),
+    X("setjmp", x86_setjmp), X("_setjmp", x86_setjmp), X("sigsetjmp", x86_setjmp),
+    X("longjmp", x86_longjmp), X("_longjmp", x86_longjmp), X("siglongjmp", x86_longjmp),
+};
+
+void *x86_import(const char *name) {
+    for (size_t i = 0; i < sizeof x86_table / sizeof x86_table[0]; i++)
+        if (!strcmp(x86_table[i].name, name)) return x86_table[i].fn;
+    void *p = droid_resolve(name);
+    if (!p) p = linux_abi_resolve(name);
+    return p;
+}
+
+// ---- the library's own system calls -------------------------------------------------------------
+// "mov $n, %eax; syscall" (b8 n 00 00 00 0f 05, 7 bytes) becomes "call stub; xchg %ax, %ax"; the stub
+// (in the slack after the library) keeps what a system call keeps (all but rax, rcx, r11), lines the
+// stack up, calls ours. Only where the function makes calls of its own (no red zone in use): Roblox's
+// are in functions that call __errno right after.
+static int fix_put(uint8_t *slack, size_t len, size_t *used, uint64_t fn) {
+    static const uint8_t head[] = {
+        0x57, 0x56, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, // push rdi, rsi, rdx, r8, r9, r10
+        0x55, 0x48, 0x89, 0xE5,                               // push rbp; mov rbp, rsp
+        0x48, 0x83, 0xE4, 0xF0,                               // and rsp, -16
+        0x48, 0xB8,                                           // mov rax, imm64
+    };
+    static const uint8_t tail[] = {
+        0xFF, 0xD0,                                           // call rax
+        0x48, 0x89, 0xEC, 0x5D,                               // mov rsp, rbp; pop rbp
+        0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x5E, 0x5F, // pop r10, r9, r8, rdx, rsi, rdi
+        0xC3,                                                 // ret
+    };
+    const size_t need = sizeof head + 8 + sizeof tail;
+    if (*used + need > len) return -1;
+    const int at = (int)*used;
+    memcpy(slack + *used, head, sizeof head);
+    memcpy(slack + *used + sizeof head, &fn, 8);
+    memcpy(slack + *used + sizeof head + 8, tail, sizeof tail);
+    *used += (need + 15) & ~(size_t)15;
+    return at;
+}
+static void x86_fixup(uint8_t *base, uint64_t lo, const void *phdrs, int phnum, uint8_t *slack, size_t slack_len) {
+    const struct { uint32_t type, flags; uint64_t off, vaddr, paddr, filesz, memsz, align; } *ph = phdrs;
+    size_t used = 0;
+    const int s_tid = fix_put(slack, slack_len, &used, (uint64_t)(uintptr_t)x_raw_gettid);
+    const int s_pid = fix_put(slack, slack_len, &used, (uint64_t)(uintptr_t)x_raw_getpid);
+    int fixed = 0, left = 0;
+    for (int i = 0; i < phnum; i++) {
+        if (ph[i].type != 1 || !(ph[i].flags & 1)) continue; // PT_LOAD, executable
+        uint8_t *c = base + (ph[i].vaddr - lo);
+        for (uint64_t k = 0; k + 7 <= ph[i].filesz; k++) {
+            if (c[k] != 0xb8 || c[k + 5] != 0x0f || c[k + 6] != 0x05 || c[k + 3] || c[k + 4]) continue;
+            const unsigned nr = c[k + 1] | (unsigned)c[k + 2] << 8;
+            const int stub = nr == 186 ? s_tid : nr == 39 ? s_pid : -1;
+            if (stub < 0) {
+                if (left++ < 16) droid_log("x86: its own syscall %u at %#llx left as it is", nr, (unsigned long long)(ph[i].vaddr + k));
+                continue;
+            }
+            const int64_t rel = (int64_t)((slack + stub) - (c + k + 5));
+            if (rel != (int32_t)rel) continue;
+            const int32_t r32 = (int32_t)rel;
+            c[k] = 0xE8;
+            memcpy(c + k + 1, &r32, 4);
+            c[k + 5] = 0x66, c[k + 6] = 0x90;
+            fixed++;
+            k += 6;
+        }
+    }
+    droid_log("x86: %d of its own system calls (gettid / getpid) turned into calls, %d others left", fixed, left);
+}
+
+// X86Probe's loading: this resolver and the fixup in, then the loader's own back
+void x86_imports_use(int on) {
+    static void *(*was)(const char *);
+    if (on) {
+        was = so_import_resolver;
+        so_import_resolver = x86_import;
+        so_x86_fixup = x86_fixup;
+    } else {
+        so_import_resolver = was;
+        so_x86_fixup = NULL;
+    }
+}

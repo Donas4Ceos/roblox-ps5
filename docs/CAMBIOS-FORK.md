@@ -152,6 +152,20 @@ nativa no haría falta traducir ARM. `src/x86_probe.c` es la primera prueba:
 3. En `android.log`, las líneas `X86Probe:` dicen qué imports faltan, dónde llama al kernel
    (números de Linux) y si `JNI_OnLoad` volvió.
 
+Primera prueba en la consola (2026-12-11): la librería cargó y se reubicó, solo llama directo al
+kernel para `gettid` y `getpid`, pero le faltaban 250 funciones y se cerró en sus constructores.
+
+Etapa 1 (`src/x86_imports.c`, usado solo por X86Probe):
+- Resolver propio: primero lo que cambia entre arm64 y x86-64 (struct stat, struct epoll_event
+  empaquetada, los números de `syscall()`, callbacks nativos como `pthread_create` o `qsort`, va_list
+  del host para `vsnprintf` y compañía, `setjmp`/`longjmp` con el jmp_buf de bionic x86-64, señales
+  respondidas sin entregar), luego las tablas de `droid_resolve` y luego las de `linux_abi.c`.
+- Las instrucciones `syscall` propias de la librería (gettid, getpid) se cambian al cargarla por
+  llamadas a un stub puesto justo después de la librería (`so_x86_fixup` en `soloader.c`).
+- Cada import que siga faltando dice su nombre en el log cuando se llama (`X86Probe: CALLED ...`).
+- `tests/test_x86_imports.c` prueba setjmp/longjmp, el parche de las llamadas al kernel y la
+  conversión de struct stat en la PC.
+
 Lo que falta después, si la prueba pasa: que el resto de Hydroid (Java simulado, control, pantalla,
 audio, hilos) llame a la librería nativa en vez de a la ARM, y parchear sus llamadas al kernel.
 

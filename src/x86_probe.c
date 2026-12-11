@@ -122,11 +122,14 @@ int x86_probe(void) {
     probe_prev_missing = so_missing_import;
     so_missing_import = probe_missing_hook;
     so_missing_stub = probe_stub;
+    void x86_imports_use(int on); // x86_imports.c: the x86-64 resolver and the syscall fixup
+    x86_imports_use(1);
     static so_module m;
     droid_log("X86Probe: so_load (its constructors run now, natively)");
     const int rc = so_load(path, &m);
     so_missing_import = probe_prev_missing;
     so_missing_stub = NULL;
+    x86_imports_use(0);
     droid_log("X86Probe: so_load = %d, %d missing import(s), %s, %llu MB", rc, probe_missing, m.arm64 ? "ARM64 (wrong file)" : "x86-64",
               (unsigned long long)(m.size >> 20));
     if (rc != 0) {

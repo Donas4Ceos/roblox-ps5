@@ -1886,6 +1886,10 @@ static long arm_syscall(long n, long a, long b, long c, long d, long e, long f) 
     return -1;
 }
 
+// libc's syscall() by its arm64 number, for x86_imports.c (an x86-64 library's syscall(), its
+// numbers turned into arm64's first)
+long droid_arm64_syscall(long n, long a, long b, long c, long d, long e, long f) { return arm_syscall(n, a, b, c, d, e, f); }
+
 // A raw Linux system call (svc #0 in the game's own code: packers and anti-cheat skip libc):
 // by its arm64 number to the function our layer has for it; Linux's -errno on failure.
 void *linux_abi_resolve(const char *name);

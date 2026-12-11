@@ -41,3 +41,8 @@ build test_droid_locale -DDROID_PC "$repo/tests/test_droid_locale.c" "$repo/src/
 
 build test_guest_sort "$repo/tests/test_guest_sort.c"
 "$work/test_guest_sort"
+
+if [ "$(uname -m)" = x86_64 ]; then
+    build test_x86_imports -pthread "$repo/tests/test_x86_imports.c"
+    "$work/test_x86_imports"
+fi
