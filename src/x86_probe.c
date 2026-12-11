@@ -166,6 +166,8 @@ so_module *x86_native_load(void) {
     droid_notice("X86Native: Roblox's x86_64 library, natively...");
     extern int droid_x86_game;
     droid_x86_game = 1;
+    void x86_thread_note_self(void); // x86_imports.c: a stall's dump names this thread too
+    x86_thread_note_self();
     probe_prev_missing = so_missing_import;
     so_missing_import = probe_missing_hook;
     so_missing_stub = probe_stub;

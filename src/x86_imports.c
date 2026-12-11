@@ -208,9 +208,11 @@ static void xk_thread_end(void) { // POSIX: values set again by a destructor get
 }
 typedef struct { void *(*start)(void *); void *arg; } x_thread_start;
 static uint32_t this_thread_tag(void);
+static void x86_thread_note(void);
 static void *x_thread_entry(void *p) {
     x_thread_start s = *(x_thread_start *)p;
     free(p);
+    x86_thread_note();
     static int told;
     if (told++ < 16) {
         uint64_t fs0 = 0;
@@ -823,6 +825,73 @@ void x86_crash_report(uint64_t rip, const uint64_t *sp, uint64_t rbp, void (*out
                 out(l, k);
                 shown++;
             }
+    }
+}
+
+
+// ---- a stall: where every x86 thread is ----------------------------------------------------------
+// The frames stopped after the first one (stage 16: the GPU answered, the game waits on something).
+// x86_dump_threads sends each of the library's threads SIGXCPU in turn; the handler writes the
+// thread's rip and frame chain (rbp, library+offset) to trace.txt with bare writes, as the crash
+// report does. Threads: those x_pthread_create made, and the one that loaded the library.
+#include <ucontext.h>
+#define X86_THREADS 256
+static pthread_t x86_threads[X86_THREADS];
+static volatile int x86_thread_n;
+static void x86_thread_note(void) {
+    const int i = __atomic_fetch_add(&x86_thread_n, 1, __ATOMIC_ACQ_REL);
+    if (i < X86_THREADS) x86_threads[i] = pthread_self();
+}
+static void (*x86_dump_out)(const char *line, int n);
+static volatile int x86_dump_done;
+static void x86_frames_out(uint64_t rip, uint64_t rsp, uint64_t rbp, const char *tag) {
+    char l[200], w[80];
+    x86_name_addr(w, sizeof w, rip);
+    int k = snprintf(l, sizeof l, "%s rip %s\n", tag, w);
+    x86_dump_out(l, k);
+    for (int i = 0; i < 24 && rbp >= rsp && rbp < rsp + (8u << 20) && !(rbp & 7); i++) {
+        const uint64_t *f = (const uint64_t *)(uintptr_t)rbp;
+        x86_name_addr(w, sizeof w, f[1]);
+        k = snprintf(l, sizeof l, "%s frame %d: %s\n", tag, i, w);
+        x86_dump_out(l, k);
+        if (f[0] <= rbp) break;
+        rbp = f[0];
+    }
+}
+static void x86_dump_handler(int sig, siginfo_t *si, void *ctx) {
+    (void)sig, (void)si;
+    ucontext_t *uc = ctx;
+#ifdef __linux__ // (REG_RIP 16, REG_RSP 15, REG_RBP 10)
+    const uint64_t rip = (uint64_t)uc->uc_mcontext.gregs[16], rsp = (uint64_t)uc->uc_mcontext.gregs[15],
+                   rbp = (uint64_t)uc->uc_mcontext.gregs[10];
+#else
+    const uint64_t rip = (uint64_t)uc->uc_mcontext.mc_rip, rsp = (uint64_t)uc->uc_mcontext.mc_rsp,
+                   rbp = (uint64_t)uc->uc_mcontext.mc_rbp;
+#endif
+    char tag[48];
+    snprintf(tag, sizeof tag, "STALL x86 thread %#llx", (unsigned long long)(uintptr_t)pthread_self());
+    if (x86_dump_out) x86_frames_out(rip, rsp, rbp, tag);
+    __atomic_store_n(&x86_dump_done, 1, __ATOMIC_RELEASE);
+}
+void x86_thread_note_self(void) { x86_thread_note(); } // (x86_probe.c: the thread that loads it)
+void x86_dump_threads(pthread_t mark, void (*out)(const char *line, int n)) {
+    x86_dump_out = out;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = x86_dump_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGXCPU, &sa, NULL);
+    char l[120];
+    const int n = x86_thread_n < X86_THREADS ? x86_thread_n : X86_THREADS;
+    int k = snprintf(l, sizeof l, "STALL x86: %d thread(s); the one presenting frames is %#llx\n", n,
+                     (unsigned long long)(uintptr_t)mark);
+    out(l, k);
+    for (int i = 0; i < n; i++) {
+        if (pthread_equal(x86_threads[i], pthread_self())) continue;
+        __atomic_store_n(&x86_dump_done, 0, __ATOMIC_RELEASE);
+        if (pthread_kill(x86_threads[i], SIGXCPU) != 0) continue; // (ended)
+        for (int t = 0; t < 100 && !__atomic_load_n(&x86_dump_done, __ATOMIC_ACQUIRE); t++) usleep(1000);
     }
 }
 

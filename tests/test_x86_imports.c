@@ -75,6 +75,10 @@ static void *key_thread(void *arg) {
     x_pthread_setspecific(key_a, (void *)0x5a);
     return x_pthread_getspecific(key_a) == (void *)0x5a ? NULL : (void *)2;
 }
+static int stall_lines;
+static void stall_line(const char *l, int n) { (void)n; if (strstr(l, "STALL x86 thread") && strstr(l, " rip ")) stall_lines++; }
+static volatile int sleeper_go = 1;
+static void *sleeper(void *a) { (void)a; while (sleeper_go) usleep(1000); return NULL; }
 static int report_frames, report_mine;
 static void report_line(const char *l, int n) {
     (void)n;
@@ -112,6 +116,15 @@ __attribute__((noinline)) static void later_checks(void) {
         CHECK(dtor_runs == 1, "the key's destructor ran when the thread ended");
         CHECK(x_pthread_getspecific(key_a) == (void *)0x77, "this thread's value kept");
         CHECK(x_pthread_key_delete(key_a) == 0, "pthread_key_delete");
+    }
+    {   // a stall's dump: each thread made through x_pthread_create says where it is
+        pthread_t th;
+        CHECK(x_pthread_create(&th, NULL, sleeper, NULL) == 0, "a sleeper thread");
+        usleep(20000);
+        x86_dump_threads(th, stall_line);
+        sleeper_go = 0;
+        pthread_join(th, NULL);
+        CHECK(stall_lines >= 1, "STALL: the sleeping thread's rip written");
     }
     {   // %fs:0 reads (mov / cmp / xor) as calls to stubs giving pthread_self(), registers and flags kept
         uint8_t *code = droid_jit_alloc(0x10000);

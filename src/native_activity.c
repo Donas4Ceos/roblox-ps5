@@ -59,7 +59,8 @@ static __thread droid_looper *my_looper;
 
 static int looper_trace(void) {
     static int on = -1;
-    if (on < 0) on = getenv("DROID_LOOPER_TRACE") != NULL;
+    extern int droid_x86_game; // X86Native: on while its frames stop after the first (stage 16)
+    if (on < 0) on = getenv("DROID_LOOPER_TRACE") != NULL || droid_x86_game;
     static int lines;
     return on && lines++ < 300;
 }
@@ -437,7 +438,8 @@ static int choreo_due(droid_looper *l, int64_t *wait_ns) {
     for (int i = 0; i < n; i++) __atomic_add_fetch(&choreo_ran[run[i].kind], 1, __ATOMIC_RELAXED);
     {
         static int64_t said;
-        if (now - said > 5000000000LL) {
+        extern int droid_x86_game;
+        if (now - said > (droid_x86_game ? 1000000000LL : 5000000000LL)) {
             said = now;
             droid_log("choreographer: callbacks posted / run so far: frame %lu / %lu, vsync %lu / %lu, refresh-rate %lu / %lu (thread %lu)",
                       choreo_posted[0], choreo_ran[0], choreo_posted[1], choreo_ran[1], choreo_posted[2], choreo_ran[2],

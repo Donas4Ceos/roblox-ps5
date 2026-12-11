@@ -283,6 +283,13 @@ idéntico al de la ruta ARM. Ahora, en X86Native:
 - un vigilante (`x86_frame_watch`) que, si pasan 300 ms sin present, dice cuál fue el último
   comando de Vulkan llamado y prueba la GPU con una fence propia (responde, colgada o DEVICE LOST).
 
+Prueba 11 (f78183d): el vigilante respondió "the GPU runs, the game waits on something": la GPU
+no está colgada; el hilo de render terminó el present 1 y se quedó esperando. Ahora, cuando el
+vigilante dispara por primera vez, cada hilo x86 (los de `x_pthread_create` y el que cargó la
+librería) recibe SIGXCPU y escribe en `trace.txt` dónde está: líneas `STALL x86 thread ... rip` y
+`frame N: libroblox+...`. En X86Native además se registran el looper (addFd, poll, prepare) y el
+resumen del Choreographer (callbacks pedidos / ejecutados) cada segundo.
+
 Argumentos opcionales: `X86Native notrace` quita el anillo de imports (más rápido, pero un CRASH ya
 no dice qué import se llamó al final); `X86Native /otra/ruta/libroblox.so` usa otro archivo.
 

@@ -1503,6 +1503,7 @@ static void idle_stop(void) {
 // Vulkan command was and asks the GPU with a fence of its own (empty submit, 250 ms): answered, hung
 // (timeout) or DEVICE LOST. Once, then every 2 s while it lasts.
 static volatile double x86_last_present;
+static pthread_t x86_present_thread;
 static void *x86_frame_watch(void *arg) {
     scaled_chain *c = arg;
     VkDevice dev = c->dev;
@@ -1521,6 +1522,13 @@ static void *x86_frame_watch(void *arg) {
         const uint32_t l = vk_last_cmd;
         droid_log("vulkan: no present for %.0f ms; last Vulkan command called: %s", gap * 1000,
                   l < (uint32_t)made_n ? made[l].name : "?");
+        static int dumped;
+        if (!dumped++) { // where each x86 thread is, to trace.txt (STALL lines)
+            void x86_dump_threads(pthread_t mark, void (*out)(const char *line, int n)); // x86_imports.c
+            void droid_trace_write(const char *line, int n);                            // arm_cpu.cpp
+            x86_dump_threads(x86_present_thread, droid_trace_write);
+            droid_log("vulkan: each x86 thread's place written to trace.txt (STALL lines)");
+        }
         if (probe && idle_queue) {
             VkResult r;
             if (pthread_mutex_trylock(&q_lock) == 0) {
@@ -1593,6 +1601,7 @@ static VkResult VKAPI_CALL b_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR
     {
         extern int droid_x86_game;
         x86_last_present = pace_now();
+        x86_present_thread = pthread_self();
         static int watching;
         if (droid_x86_game && c && !watching++) {
             pthread_t w;
