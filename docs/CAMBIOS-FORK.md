@@ -457,7 +457,7 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 - Arreglo: cambiar `game_path` por `data_path` en `pc_file_read()` y `pc_save()` (`src/vulkan_bridge.c`). Así `move_data_out()` nunca la mueve, se reutiliza la caché de `778 KB` ya guardada en `/data/android-fast/games/com.roblox.client/`, y escribirla ahí es mucho más rápido que en `/app0`.
 - Siguiente: subir y comprobar en un arranque que aparezca `the game's pipeline cache started with 778 KB of ours -> 0` (o similar >0 KB) y confirmar con el usuario cómo se siente.
 
-### Arreglo de carga lenta del Home: `FFlagSlowDownRendering=False` + caché local de `client_settings.json`
+### Arreglo (`35ca8f3`) de carga lenta del Home: `FFlagSlowDownRendering=False` + caché local de `client_settings.json`
 
 - Qué se vio en los logs (`pid 122` y `pid 124`):
   - En `pid 124` (`3db0a17`), la caché de pipelines ya cargó desde el arranque (`the game's pipeline cache started with 774 KB of ours -> 0`, `our pipeline cache -> 0, 774 KB from the last sessions`), entrando a place `17625359962` en 22 s con 0 compilaciones ≥100 ms.
@@ -470,7 +470,7 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
   - Reutiliza `client_settings.json` en disco inmediatamente si tiene menos de 6 h (con refresco en segundo plano tras 5 s si tiene >30 min, escritura atómica `.new` + `rename`; forzar descarga con `RbxFreshSettings`).
 - Siguiente: probar en la PS5 y medir el tiempo hasta que el Home dibuje a 60 fps (esperado: ~4–5 s en vez de ~14–16 s).
 
-### Control al salir de un juego de vuelta al Home (`returnToLuaApp`)
+### Arreglo (`0ee8067`): control al salir de un juego de vuelta al Home (`returnToLuaApp`)
 
 - Qué se vio (`android-53-x86native35-3db0a17.log`, 3 salidas de juego en `pid 124`–`126`):
   - Al salir de una experiencia hacia el Home (`returnToLuaApp: (stage:UGCGame)` → `setStage: (stage:LuaApp)`), el usuario reportó que el control dejó de navegar el Home, mientras el cursor con touchpad sí funcionaba.
@@ -483,7 +483,7 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
   - `rbx_gp_resync()` (para teleports reales o reconexión física del control) ahora se hace en dos pasos: desconecta y espera 150 ms (tickeado desde `rbx_gp_tick()`) antes de volver a anunciar teclas, ejes y conexión; y `rbx_gp_switch(1)` limpia cualquier `rbx_gp_rejoin_at` pendiente tras conectar.
 - Siguiente: probar en la PS5 (junto con la aceleración del Home de `35ca8f3`) entrando a un juego, saliendo al Home y verificando que el control siga navegando sin tener que usar el cursor ni reiniciar.
 
-### Sonido en segundas partidas, tirones en juegos pesados y vibración del DualSense (solo fork)
+### Arreglo (`ca730e4`): sonido en segundas partidas, tirones en juegos pesados y vibración del DualSense (solo fork)
 
 - Qué se vio (`android-53-x86native35-3db0a17.log`, `placeId:107778070777162` «Roba un huevo» y `placeId:95082159892680`):
   1. **Sin sonido al cambiar de juego o tras abrir varios streams:** `AAudioStream_close()` (`src/android_shim.c`) paraba el hilo del stream pero **nunca llamaba a `sceAudioOutClose(s->port)`**. Al iniciar FMOD en cada juego se abren y cierran 4–5 puertos de prueba (`0x20000000`–`0x20000004`), más otros durante la partida (`0x20000005`–`0x20000006`) y el puerto activo al salir. Al superar el límite de 8 puertos `MAIN` de `libSceAudioOut` en PS5, `sceAudioOutOpen` falla y la siguiente partida queda muda.
