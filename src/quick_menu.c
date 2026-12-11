@@ -25,6 +25,7 @@
 #include "ui_sound.h"
 #include "ui_icons.h"
 #include "keymap.h"
+#include "game_update.h"
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #define STBTT_STATIC
@@ -318,9 +319,14 @@ static void icon(layer *L, float x, float y, float s, float r) {
 }
 
 // ---- the menu --------------------------------------------------------------------------------
-enum { IT_RESUME, IT_STATS, IT_RES, IT_AUDIO, IT_CONTROLS, IT_CLOSE, IT_COUNT };
-static const char *const item_names[IT_COUNT] = { "Resume", "Stats overlay", "Resolution", "Audio output", "Keymap Editor",
-                                                  "Close Game" };
+enum { IT_RESUME, IT_STATS, IT_RES, IT_AUDIO, IT_UPDATE, IT_CONTROLS, IT_CLOSE, IT_COUNT };
+static const char *const item_names[IT_COUNT] = { "Resume", "Stats overlay", "Resolution", "Audio output", "Game updates",
+                                                  "Keymap Editor", "Close Game" };
+// Game updates (game_update.h): the console's /data/hydroid/update.txt - on, off, or no source yet;
+// from the game's next start
+#define UPDATE_CFG "/data/hydroid/update.txt"
+static const char *const update_names[3] = { "Not set", "Off", "On" };
+static int update_on = -2; // update_state(): -1 / 0 / 1; -2 not read yet
 static const char *const stats_names[3] = { "Off", "FPS", "Full" };
 // the Resolution setting (game_settings.h RES_*): from the game's next start
 static const char *const res_names[4] = { "Game's", "1080p", "1440p", "4K" };
@@ -329,7 +335,7 @@ static const char *const audio_names[3] = { "TV", "Controller", "Both" };
 
 // the card's size in the 1080p screen's pixels; the pictures have room around it for its shadow
 #define CW 640
-#define CH 746
+#define CH 826
 #define MARGIN 64
 #define ITEM_Y 184
 #define ITEM_STEP 80
@@ -386,7 +392,7 @@ static struct {
     layer glass, words, card;
     unsigned card_ver;
     float drawn_sel, drawn_kick, drawn_press;
-    int drawn_stats, drawn_selected, drawn_res, drawn_audio;
+    int drawn_stats, drawn_selected, drawn_res, drawn_audio, drawn_update;
     int kick_item; // the row whose value slid (IT_STATS / IT_RES / IT_AUDIO)
     // the keymap editor (Edit controls): its mode, the switch to and from it, what's being placed
     int mode;           // 0 the menu, 1 the editor
@@ -572,7 +578,8 @@ static void face_button(layer *L, float cx, float cy, int which, float S) {
 // cell's area under it averaged (a sharp line at any size)
 static void item_glyph(layer *L, int item, float cx, float cy, float S, rgb c, float a) {
     // (Audio output: the set has no speaker icon - the settings gear)
-    static const int ids[IT_COUNT] = { UI_ICON_PLAY, UI_ICON_CHART, UI_ICON_STAR, UI_ICON_SETTINGS, UI_ICON_GAMEPAD, UI_ICON_HOME };
+    static const int ids[IT_COUNT] = { UI_ICON_PLAY, UI_ICON_CHART, UI_ICON_STAR, UI_ICON_SETTINGS, UI_ICON_DOWNLOAD, UI_ICON_GAMEPAD,
+                                       UI_ICON_HOME };
     const int id = ids[item], cell = UI_ICONS_B_CELL;
     const uint8_t *m0 = ui_icons_big + (size_t)(id / UI_ICON_COLS) * cell * UI_ICONS_B_W + (size_t)(id % UI_ICON_COLS) * cell;
     const int size = (int)(36 * S + 0.5f), x0 = (int)(cx - size / 2.0f), y0 = (int)(cy - size / 2.0f);
@@ -622,14 +629,19 @@ static void draw_words(void) {
         rgb c = rgb_mix(C_DIMTEXT, C_TEXT, lit);
         item_glyph(L, k, x + 76 * S, cy, S, rgb_mix(C_SOFT, C_TEXT, lit), 1);
         text(L, &f_body, x + 112 * S, cy + 10 * S, item_names[k], c, 1);
-        if (k == IT_STATS || k == IT_RES || k == IT_AUDIO) { // the value in a pill on the right, < > around it; a change slides it in
+        if (k == IT_STATS || k == IT_RES || k == IT_AUDIO || k == IT_UPDATE) { // the value in a pill on the right, < > around it; a change slides it in
             int v = app_settings.stats < 0 ? 0 : app_settings.stats > 2 ? 2 : app_settings.stats;
             if (k == IT_RES) v = settings.resolution < 0 ? 0 : settings.resolution > 3 ? 3 : settings.resolution;
             if (k == IT_AUDIO) v = settings.audio_out < 0 ? 0 : settings.audio_out > 2 ? 2 : settings.audio_out;
+            if (k == IT_UPDATE) {
+                char repo[200];
+                if (update_on == -2) update_on = update_state(UPDATE_CFG, repo, sizeof(repo));
+                v = update_on + 1;
+            }
             const float vw = 184 * S, vh = 50 * S, vx = x + (CW - 44) * S - vw, vy = cy - vh / 2;
             rgb chip = rgb_mix(P->chip, P->chip_on, lit); // a solid chip (lighter on the filled row)
             rrect(L, vx, vy, vw, vh, 25 * S, 1, chip, chip, 1);
-            const char *s = k == IT_RES ? res_names[v] : k == IT_AUDIO ? audio_names[v] : stats_names[v];
+            const char *s = k == IT_RES ? res_names[v] : k == IT_AUDIO ? audio_names[v] : k == IT_UPDATE ? update_names[v] : stats_names[v];
             float kick = k == m.kick_item ? m.kick : 0, tw = text_w(&f_small, s);
             text(L, &f_small, vx + vw / 2 - tw / 2 + kick * 30 * S, cy + 8 * S, s, C_TEXT, 1 - fabsf(kick));
             rgb ac = rgb_mix(C_SOFT, C_TEXT, lit);
@@ -656,11 +668,11 @@ static void draw_words(void) {
 static void card_update(void) {
     int stats = app_settings.stats;
     int words_stale = m.sel_anim != m.drawn_sel || m.kick != m.drawn_kick || stats != m.drawn_stats ||
-                      settings.resolution != m.drawn_res || settings.audio_out != m.drawn_audio || !m.card_ver;
+                      settings.resolution != m.drawn_res || settings.audio_out != m.drawn_audio || update_on != m.drawn_update || !m.card_ver;
     if (!words_stale && m.press == m.drawn_press && m.sel == m.drawn_selected) return;
     if (words_stale) draw_words();
     m.drawn_sel = m.sel_anim, m.drawn_kick = m.kick, m.drawn_stats = stats, m.drawn_press = m.press, m.drawn_selected = m.sel;
-    m.drawn_res = settings.resolution, m.drawn_audio = settings.audio_out;
+    m.drawn_res = settings.resolution, m.drawn_audio = settings.audio_out, m.drawn_update = update_on;
     layer *C = &m.card;
     memcpy(C->p, m.glass.p, (size_t)C->w * C->h * 4);
     const float S = m.s, x = MARGIN * S, y = MARGIN * S;
@@ -1183,6 +1195,31 @@ static void set_audio(int dir) {
     m.kick_item = IT_AUDIO;
     fx(SND_CHANGE, 1.0f, 0.28f, 26);
 }
+// Game updates: left / right turn them on or off; Cross asks for the source (owner/repo) on the
+// console's keyboard (a console without one: where to write it, on screen)
+static void set_update(int ask) {
+    char repo[200];
+    const int st = update_state(UPDATE_CFG, repo, sizeof(repo));
+    if (ask || st < 0) {
+        char typed[200];
+        const int got = droid_keyboard_ask("Game updates: GitHub repository (owner/repo)", repo, 120, typed, sizeof(typed));
+        if (got < 0) {
+            droid_show("Game updates: write \"github owner/repo\" in /data/hydroid/update.txt");
+            return;
+        }
+        if (got == 0 || !typed[0]) return;
+        if (update_set(UPDATE_CFG, 1, typed) != 0) {
+            droid_show("Game updates: that isn't owner/repo");
+            return;
+        }
+    } else if (update_set(UPDATE_CFG, !st, NULL) != 0) {
+        return;
+    }
+    update_on = update_state(UPDATE_CFG, repo, sizeof(repo));
+    m.kick = 1;
+    m.kick_item = IT_UPDATE;
+    fx(SND_CHANGE, 1.0f, 0.28f, 26);
+}
 static void set_stats(int dir) {
     int v = app_settings.stats < 0 ? 0 : app_settings.stats > 2 ? 2 : app_settings.stats;
     app_settings.stats = (v + (dir < 0 ? 2 : 1)) % 3;
@@ -1239,6 +1276,7 @@ int quick_menu_frame(void) {
         if (m.sel == IT_STATS && (pressed & (PB_LEFT | PB_RIGHT))) set_stats((pressed & PB_LEFT) ? -1 : 1);
         if (m.sel == IT_RES && (pressed & (PB_LEFT | PB_RIGHT))) set_res((pressed & PB_LEFT) ? -1 : 1);
         if (m.sel == IT_AUDIO && (pressed & (PB_LEFT | PB_RIGHT))) set_audio((pressed & PB_LEFT) ? -1 : 1);
+        if (m.sel == IT_UPDATE && (pressed & (PB_LEFT | PB_RIGHT))) set_update(0);
         if (pressed & PB_CROSS) {
             m.press = 1;
             if (m.sel == IT_STATS) {
@@ -1247,6 +1285,8 @@ int quick_menu_frame(void) {
                 set_res(1);
             } else if (m.sel == IT_AUDIO) {
                 set_audio(1);
+            } else if (m.sel == IT_UPDATE) {
+                set_update(1);
             } else if (m.sel == IT_CONTROLS) {
                 m.switching = 1; // the card goes, the editor comes
                 fx(SND_OPEN, 1.0f, 0.3f, 36);

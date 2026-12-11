@@ -138,6 +138,36 @@ int main(int argc, char **argv) {
     // the same release again: nothing to do
     CHECK(game_update_check("com.example.game", games, cfg, shown) == 0);
 
+    // the Quick menu's switch: off (the source and the certificate kept), on again
+    CHECK(update_state(cfg, repo, sizeof repo) == 1 && !strcmp(repo, "example/releases"));
+    CHECK(update_set(cfg, 0, NULL) == 0);
+    CHECK(update_state(cfg, repo, sizeof repo) == 0 && !strcmp(repo, "example/releases"));
+    const int before = requests;
+    CHECK(game_update_check("com.example.game", games, cfg, shown) == 0 && requests == before); // off: not asked
+    CHECK(update_set(cfg, 1, "other/repo") == 0);
+    CHECK(update_state(cfg, repo, sizeof repo) == 1 && !strcmp(repo, "other/repo"));
+    {
+        char text[2048] = "";
+        FILE *t = fopen(cfg, "r");
+        text[fread(text, 1, sizeof text - 1, t)] = 0;
+        fclose(t);
+        CHECK(strstr(text, cert) != NULL); // the trusted certificate still there
+    }
+    CHECK(update_set(cfg, 1, "not a repo") == -1);
+
+    // no console file: the app's own (a release of the app brings its source)
+    char app_cfg[420];
+    snprintf(app_cfg, sizeof app_cfg, "%s/app-update.txt", dir);
+    f = fopen(app_cfg, "w");
+    fprintf(f, "github app/default\n");
+    fclose(f);
+    update_default_config = app_cfg;
+    char none[420];
+    snprintf(none, sizeof none, "%s/none.txt", dir);
+    CHECK(update_state(none, repo, sizeof repo) == 1 && !strcmp(repo, "app/default"));
+    update_default_config = "/nonexistent/update.txt";
+    CHECK(update_state(none, repo, sizeof repo) == -1);
+
     if (failures) fprintf(stderr, "%d check(s) failed\n", failures);
     else printf("test_game_update: all checks passed\n");
     return failures != 0;

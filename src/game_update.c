@@ -15,6 +15,10 @@
 #include "game_file.h"
 #include "https.h"
 
+#ifndef APP0
+#define APP0 "/app0"
+#endif
+
 void droid_log(const char *fmt, ...);
 
 // The signing certificates a package's own files carry (SHA-256 of the certificate): the
@@ -102,7 +106,7 @@ int update_parse_release(const char *json, update_release *r) {
 
 int update_parse_config(const char *text, char *repo, size_t repo_n, unsigned char certs[][32], int max) {
     repo[0] = 0;
-    int n = 0;
+    int n = 0, off = 0;
     for (const char *line = text; line && *line;) {
         const char *next = strchr(line, '\n');
         char l[256];
@@ -112,6 +116,7 @@ int update_parse_config(const char *text, char *repo, size_t repo_n, unsigned ch
         l[len] = 0;
         l[strcspn(l, "\r#")] = 0;
         char word[16], value[200];
+        if (sscanf(l, "%15s", word) == 1 && !strcmp(word, "off")) off = 1;
         if (sscanf(l, "%15s %199s", word, value) == 2) {
             if (!strcmp(word, "github") && strchr(value, '/') && !strchr(value, '?') && !strstr(value, ".."))
                 snprintf(repo, repo_n, "%s", value);
@@ -120,7 +125,7 @@ int update_parse_config(const char *text, char *repo, size_t repo_n, unsigned ch
         }
         line = next ? next + 1 : NULL;
     }
-    return repo[0] ? n : -1;
+    return off ? -2 : repo[0] ? n : -1;
 }
 
 // ---- the download ---------------------------------------------------------------------------
@@ -228,16 +233,68 @@ static long long installed_version(const char *folder, const char *pkg) {
     return best;
 }
 
-int game_update_check(const char *pkg, const char *games_dir, const char *config, void (*show)(const char *)) {
+const char *update_default_config = APP0 "/update.txt";
+
+// update.txt's text: the console's own (it outlives the app's updates), else the app's
+static int load_config(const char *config, char *text, size_t n) {
     FILE *cf = fopen(config, "r");
-    if (!cf) return 0; // not asked for
-    char text[4096];
-    const size_t tn = fread(text, 1, sizeof(text) - 1, cf);
+    if (!cf) cf = fopen(update_default_config, "r");
+    if (!cf) return 0;
+    const size_t tn = fread(text, 1, n - 1, cf);
     fclose(cf);
     text[tn] = 0;
+    return 1;
+}
+
+int update_state(const char *config, char *repo, size_t repo_n) {
+    char text[4096];
+    unsigned char certs[8][32];
+    repo[0] = 0;
+    if (!load_config(config, text, sizeof(text))) return -1;
+    const int n = update_parse_config(text, repo, repo_n, certs, 8);
+    return n == -2 ? 0 : n < 0 ? -1 : 1;
+}
+
+int update_set(const char *config, int on, const char *repo) {
+    char text[4096] = "", cur[200], out[4600];
+    unsigned char certs[8][32];
+    load_config(config, text, sizeof(text));
+    for (char *o = text; (o = strstr(o, "off"));) { // (its "off" line set aside: the rest kept)
+        const int line_start = o == text || o[-1] == '\n', line_end = !o[3] || o[3] == '\n' || o[3] == '\r';
+        if (line_start && line_end) o[0] = '#';
+        o += 3;
+    }
+    const int nc = update_parse_config(text, cur, sizeof(cur), certs, 8);
+    if (repo && *repo) {
+        char probe[300];
+        unsigned char c[1][32];
+        snprintf(probe, sizeof(probe), "github %s\n", repo);
+        if (update_parse_config(probe, cur, sizeof(cur), c, 1) < 0) return -1; // not owner/repo
+    }
+    int at = snprintf(out, sizeof(out), "# Hydroid: where the game's new versions come from (see game_update.h)\n");
+    if (cur[0]) at += snprintf(out + at, sizeof(out) - (size_t)at, "github %s\n", cur);
+    for (int i = 0; i < (nc > 0 ? nc : 0) && at < (int)sizeof(out) - 80; i++) {
+        char hex[65];
+        apk_cert_hex(certs[i], hex);
+        at += snprintf(out + at, sizeof(out) - (size_t)at, "cert %s\n", hex);
+    }
+    if (!on) snprintf(out + at, sizeof(out) - (size_t)at, "off\n");
+    FILE *f = fopen(config, "w");
+    if (!f) return -1;
+    const int ok = fputs(out, f) >= 0;
+    return fclose(f) == 0 && ok ? 0 : -1;
+}
+
+int game_update_check(const char *pkg, const char *games_dir, const char *config, void (*show)(const char *)) {
+    char text[4096];
+    if (!load_config(config, text, sizeof(text))) return 0; // not asked for
     char repo[200];
     unsigned char trusted[8 + sizeof(known_certs) / sizeof(known_certs[0])][32];
     int nt = update_parse_config(text, repo, sizeof(repo), trusted, 8);
+    if (nt == -2) {
+        droid_log("update: turned off (update.txt says off)");
+        return 0;
+    }
     if (nt < 0) {
         droid_log("update: %s names no source (a line: github <owner>/<repo>)", config);
         return -1;

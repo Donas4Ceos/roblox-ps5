@@ -14,8 +14,19 @@
 // version, base or split as named. Anything wrong (no network, a bad file): the game stays as it
 // was. The version it replaces goes to <games>/old/ (the one before that is deleted).
 //
+// The console's update.txt (config) is read first; without it, the app's own (APP0/update.txt:
+// a release of the app can bring its source; update_default_config). A line "off" turns it off.
+//
 // show: progress for the screen. 1 when a new version was put in, 0 nothing to do, -1 failed.
 int game_update_check(const char *pkg, const char *games_dir, const char *config, void (*show)(const char *text));
+
+// For the Quick menu: 1 on (repo: its source), 0 turned off (repo: the source it would use), -1
+// no source anywhere
+int update_state(const char *config, char *repo, size_t repo_n);
+// On or off, and the source when repo isn't NULL / "" (owner/repo): written to the console's
+// update.txt (the certificates it named kept). 0, or -1 (not owner/repo, can't write)
+int update_set(const char *config, int on, const char *repo);
+extern const char *update_default_config; // APP0 "/update.txt"
 
 // ---- the pieces, for tests ----------------------------------------------------------------
 
@@ -32,7 +43,7 @@ typedef struct {
 int update_parse_release(const char *json, update_release *r);
 
 // update.txt's text: its source ("owner/repo"), its trusted certificates (as 32-byte SHA-256s).
-// How many certificates; -1 when it names no source.
+// How many certificates; -1 when it names no source; -2 when a line says "off".
 int update_parse_config(const char *text, char *repo, size_t repo_n, unsigned char certs[][32], int max);
 
 // A config split this console wants: arm64_v8a, a screen density, English
