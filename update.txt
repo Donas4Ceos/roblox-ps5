@@ -1,0 +1,4 @@
+# Where this app takes the game's new versions from (src/game_update.h).
+# Each APK must be signed by Roblox's certificate (checked before use). The console's
+# /data/hydroid/update.txt wins over this one; a line "off" there turns it off.
+github Roblox-DeployHistory-Updates/android-runner
