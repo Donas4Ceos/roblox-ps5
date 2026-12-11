@@ -272,6 +272,42 @@ static int x_dladdr(const void *addr, void *info) {
     return 0;
 }
 
+// dlopen / dlsym: answered by this resolver (bionic_shim's dlsym gives droid_resolve's alone: Roblox
+// asked dlsym(getauxval) and called what came back), then the library's own exports
+static so_module *x86_mod; // the x86-64 library being loaded / run (X86Probe)
+void x86_imports_module(so_module *m) { x86_mod = m; }
+void *x86_import(const char *name);
+static void *x_dlopen(const char *name, int flags) {
+    (void)flags;
+    static int told;
+    if (told++ < 20) droid_log("x86: dlopen(%s)", name ? name : "(self)");
+    return (void *)1;
+}
+static void *x_dlsym(void *handle, const char *name) {
+    (void)handle;
+    void *p = x86_import(name);
+    if (!p && x86_mod && x86_mod->base) p = so_sym(x86_mod, name);
+    static int told;
+    if (!p && told++ < 40) droid_log("x86: dlsym(%s): not found", name);
+    return p;
+}
+// dl_iterate_phdr: the x86-64 library itself (the C++ unwinder finds its .eh_frame_hdr so: an
+// exception thrown with nothing reported has nowhere to go and the program ends)
+typedef struct {
+    uint64_t addr;
+    const char *name;
+    const void *phdr;
+    uint16_t phnum;
+    unsigned long long adds, subs;
+    size_t tls_modid;
+    void *tls_data;
+} x_phdr_info;
+static int x_dl_iterate_phdr(int (*cb)(x_phdr_info *, size_t, void *), void *data) {
+    if (!x86_mod || !x86_mod->phdr) return 0;
+    x_phdr_info i = { x86_mod->bias, "libroblox.so", x86_mod->phdr, (uint16_t)x86_mod->phnum, 1, 0, 0, NULL };
+    return cb(&i, sizeof i, data);
+}
+
 #define X(n, f) { n, (void *)(f) }
 static const struct { const char *name; void *fn; } x86_table[] = {
     X("stat", x_stat), X("stat64", x_stat), X("lstat", x_lstat), X("lstat64", x_lstat),
@@ -291,6 +327,7 @@ static const struct { const char *name; void *fn; } x86_table[] = {
     X("longjmp", x86_longjmp), X("_longjmp", x86_longjmp), X("siglongjmp", x86_longjmp),
     X("getauxval", x_getauxval), X("__system_property_get", x_system_property_get),
     X("__cxa_thread_atexit_impl", x_cxa_thread_atexit_impl), X("dladdr", x_dladdr),
+    X("dlopen", x_dlopen), X("dlsym", x_dlsym), X("dl_iterate_phdr", x_dl_iterate_phdr),
 };
 
 void *x86_import(const char *name) {

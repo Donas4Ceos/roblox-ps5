@@ -19,6 +19,7 @@ void droid_log(const char *fmt, ...) {
     putchar('\n');
 }
 void *droid_resolve(const char *name) { (void)name; return NULL; }
+void *so_sym(so_module *m, const char *name) { (void)m, (void)name; return NULL; }
 void *linux_abi_resolve(const char *name) { (void)name; return NULL; }
 int droid_system_property_get(const char *n, char *v) { (void)n; v[0] = 0; return 0; }
 long droid_arm64_syscall(long n, long a, long b, long c, long d, long e, long f) { (void)a, (void)b, (void)c, (void)d, (void)e, (void)f; return 1000 + n; }
