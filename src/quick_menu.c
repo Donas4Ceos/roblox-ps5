@@ -1,8 +1,8 @@
-// quick_menu.c — the in-game Quick menu (quick_menu.h). In a game app it opens only while
-// /app0/keyedit.txt is there (making the game's keymap). Hold Options: the game pauses at its
+// quick_menu.c — the in-game Quick menu (quick_menu.h). In a game app Options is held 1.5 s
+// (0.45 s in the library). Hold Options: the game pauses at its
 // next swap, its frame frozen behind frosted glass, a dark green glass card fading up over it:
-// the game's icon and name, then Resume, Stats overlay (Off / FPS / Full), Keymap Editor and
-// Close Game.
+// the game's icon and name, then Resume, Stats overlay (Off / FPS / Full), Resolution, Audio
+// output, Game updates (On / Off / Not set), Keymap Editor and Close Game.
 //
 // All of it drawn on the CPU (the card with Outfit, as the stats panel): the swaps of GL,
 // ANGLE and Vulkan only put two pictures on the screen. The card's parts that don't move (its
@@ -81,7 +81,8 @@ int quick_menu_wanted(void) {
         keyedit = droid_single_game && stat(APP0 "/keyedit.txt", &st) == 0;
         if (keyedit) droid_log("quick menu: on in this game app (keyedit.txt: the Keymap Editor)");
     }
-    if (droid_single_game && !keyedit) return 0;
+    // (a one-game app had none unless keyedit.txt was there; it has one now - Options held 1.5 s,
+    //  app_main.c - for its settings: Game updates, Resolution, Audio output)
     static double test_at = -1; // PC tests: DROID_QM_TEST=<s> opens it that long after the first frame
     if (test_at < 0) {
         const char *e = getenv("DROID_QM_TEST");

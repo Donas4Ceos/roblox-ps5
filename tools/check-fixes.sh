@@ -40,6 +40,14 @@ chk src/jni_impl.c 'int jni_build_sdk_int(void) {' FIX-304.md \
     "el nivel de SDK sale de un solo sitio         [FIX-304]"
 chk src/game_settings.c 'static const char *const cands[]' ARBOL-UNICO.md \
     "el área rápida se crea si no existe           [ARBOL-UNICO]"
+chk src/app_main.c 'library_loose_splits(file, loose, loose_names, APK_MAX)' docs/CAMBIOS-FORK.md \
+    "los splits sueltos se cargan con su base      [FORK]"
+chk src/net_shim.c 'static unsigned short shadow_n[NB_FDS];' docs/CAMBIOS-FORK.md \
+    "el contador UDP no se desborda en 256         [FORK]"
+chk src/game_update.c 'apk_verify(path[i], sha, why, sizeof(why)) == 0' docs/CAMBIOS-FORK.md \
+    "cada APK descargado se verifica por firma     [FORK]"
+chk src/java_layer.c 'return L(jstr(droid_roblox_locale()));' docs/CAMBIOS-FORK.md \
+    "Roblox recibe el idioma de la consola         [FORK]"
 
 if [ $bad = 0 ]; then
     echo "todo en su sitio."

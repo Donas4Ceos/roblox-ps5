@@ -65,6 +65,7 @@ int scePadSetVibrationMode(int32_t handle, int32_t mode);
 int scePadSetMotionSensorState(int32_t handle, int32_t enable);
 int scePadSetVibration(int32_t handle, const pad_vibration *vibration);
 int droid_import_missing(const char *name); // below: an import the console gave no code
+extern int droid_single_game; // below: a one-game app (single_game.txt)
 int scePadRead(int32_t handle, void *samples, int32_t capacity);
 
 #define LOG_PATH APP0 "/android.log"
@@ -669,7 +670,8 @@ static void pad_poll(input_sink sink) {
     } else if (buttons & PAD_OPTIONS) {
         double t = pad_now_s();
         if (!options_state) options_state = 1, options_at = t;
-        if (options_state == 1 && t - options_at >= 0.45) {
+        // (a one-game app: held longer - its game's own Options is never taken by a slow press)
+        if (options_state == 1 && t - options_at >= (droid_single_game ? 1.5 : 0.45)) {
             options_state = 2;
             quick_menu_request();
             droid_log("pad: Options held: the Quick menu");
@@ -1400,7 +1402,12 @@ static int prepare_apk(const char *file) {
                 //  l_open, which EAC's raw openat bypasses too - see arm_syscall)
                 if (pass == 0) {
                     snprintf(base_path, sizeof(base_path), "%s", path);
-                    if (strcmp(inner.names[i], "base.apk") != 0) { // xapk: <package>.apk
+                    char own[128];
+                    if (apk_split_info(path, NULL, 0, own, sizeof(own), NULL) == 0 && own[0]) {
+                        // the base's own manifest says it (an .apks with no manifest.json: the package
+                        // was taken from the bundle's file name, "roblox-2.749.1427.apks")
+                        snprintf(package, sizeof(package), "%s", own);
+                    } else if (strcmp(inner.names[i], "base.apk") != 0) { // xapk: <package>.apk
                         snprintf(package, sizeof(package), "%s", inner.names[i]);
                         package[strlen(package) - 4] = 0;
                     }

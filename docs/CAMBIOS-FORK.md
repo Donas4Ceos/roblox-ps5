@@ -1,0 +1,93 @@
+# Cambios de este fork (Donas4Ceos/roblox-ps5)
+
+Sobre la versión 01.001.000 del proyecto original. Cada cambio va en su propio commit en la rama
+`claude/project-thread-ofm1cy`; el commit "Fork only" (el `update.txt` con el espejo) se deja fuera
+de un PR al proyecto original.
+
+## Por qué no arrancaba (2026-12-11)
+
+Roblox ya no se publica como un APK completo: viene partido en una **base** (sin librerías, con las
+assets) y un **split por CPU** (`config.arm64_v8a`, con las librerías). Hydroid solo juntaba las
+partes si venían dentro de un paquete (`.xapk`, `.apks`, `.apkm`). Con los `.apk` sueltos en
+`/data/hydroid/games/`, cada uno se tomaba como un juego distinto:
+
+- la base sola: `Android: no game entry point in the APK libraries`;
+- el `config.arm64_v8a` solo: Roblox arranca y aborta a los 3,5 s
+  (`boost::filesystem::canonical: ... app_assets/android`), porque las assets están en la base.
+
+Sin cambiar código basta un `.apks` (un zip con `base.apk` y `split_config.arm64_v8a.apk`).
+
+## Cambios
+
+| Cambio | Archivos | Pruebas |
+|---|---|---|
+| Los splits sueltos junto a su base se cargan como splits (mismo paquete y versión; otras CPU e idiomas fuera). Un split suelto ya no aparece como juego. | `src/game_file.c`, `src/app_main.c` | `tests/test_game_file.c` |
+| UDP: el contador de sockets por dirección era `unsigned char` con límite 320: a los 256 volvía a 0. | `src/net_shim.c` | — |
+| Descarga del último release del juego antes de arrancar, opcional (ver abajo). | `src/game_update.c` | `tests/test_game_update.c` |
+| Verificación completa de firmas APK v2 / v3 / v3.1, como la hace Android al instalar. | `src/apk_verify.c` | `tests/test_apk_verify.c` |
+| El idioma de la consola para el juego (antes siempre inglés). | `src/droid_locale.c` y las respuestas de idioma | `tests/test_droid_locale.c` |
+| Menú rápido en la app de un solo juego (Options 1,5 s) con la fila "Game updates". | `src/quick_menu.c`, `src/app_main.c` | — (solo en consola) |
+
+## Actualización automática
+
+Se activa solo si hay un `update.txt`:
+
+1. `/data/hydroid/update.txt` en la consola (sobrevive a las actualizaciones de la app), si no
+2. `/app0/update.txt`, el que trae la app (`tools/make_release.sh` copia el `update.txt` de la raíz
+   del repo si existe; en el proyecto original no existe).
+
+```
+github Roblox-DeployHistory-Updates/android-runner
+cert <sha256 de un certificado, 64 hex>   (opcional; si no hay, los de Roblox que trae el código)
+off                                       (apaga la descarga sin borrar lo demás)
+```
+
+Al arrancar consulta `https://api.github.com/repos/<owner>/<repo>/releases/latest` (el tag es el
+versionCode). Si es más nuevo que lo instalado, baja la base y los splits que hacen falta
+(`arm64_v8a`, densidades, inglés) a `/data/hydroid/games/.update/` con reanudación, y revisa cada
+APK antes de usarlo:
+
+- la firma v2/v3/v3.1 verificada criptográficamente (firma del firmante, digest del contenido en
+  bloques de 1 MB, el certificado con la misma clave);
+- el certificado es uno de confianza: Roblox v2/v3 `44932ea35a17a267372d71b54d1a0cb3da0dca5113e94406ae2fe18090ba1477`,
+  Roblox v3.1 (clave rotada) `2bebd189e8d3106401347056c93d045b61e20e22d0c3cbed85474aeb00a3d12a`;
+- paquete, versión y base/split como dice el release.
+
+Si algo falla (sin red, firma mala, otro paquete), el juego se queda como estaba. Si todo está bien,
+la versión anterior pasa a `/data/hydroid/games/old/` (la que había ahí antes se borra) y la nueva
+queda en `/data/hydroid/games/`.
+
+El espejo `Roblox-DeployHistory-Updates/android-runner` no es de Roblox: copia cada hora los archivos
+de Google Play. Por eso la firma se revisa siempre, venga de donde venga.
+
+En el menú rápido, "Game updates" cambia entre On y Off (escribe `/data/hydroid/update.txt`); ✕ pide
+el repositorio con el teclado de la consola (en una consola sin teclado del sistema, dice dónde
+escribirlo).
+
+## Idioma
+
+Al arrancar se lee el idioma del sistema de la PS5 (`sceSystemServiceParamGetInt`, parámetro 1) y se
+convierte a Android (`20` → `es-419`, `3` → `es-ES`, `17` → `pt-BR`, ...). Para forzar otro: una línea
+como `es-419` en `/data/hydroid/language.txt`. Roblox recibe su propio nombre (`es_es` para todo el
+español, `pt_br` para el portugués; un idioma que Roblox no tiene queda en `en_us`). El log dice
+`locale: ...` con el resultado.
+
+Pendiente de confirmar en la consola: que el número que da la PS5 para español de Latinoamérica es
+el 20, y si Roblox prefiere el idioma de la cuenta una vez iniciada la sesión.
+
+## Pruebas
+
+```bash
+sh tests/run.sh
+```
+
+En Linux con gcc o clang, zlib y Python con `cryptography`. Compila mbedTLS para la PC la primera vez.
+Todo corre con AddressSanitizer y UndefinedBehaviorSanitizer. Los APK de prueba se generan y se
+firman ahí mismo con llaves desechables; no se usa ningún archivo de Roblox. GitHub Actions corre lo
+mismo en cada push (`.github/workflows/host-tests.yml`), junto con `tools/check-fixes.sh`.
+
+La verificación de firmas también se probó con un APK real de GitHub (NewPipe 0.27.6: certificado
+`cb84069b...5cab`, el publicado) y con ese mismo APK con un byte cambiado (rechazado).
+
+Lo que solo se puede probar en la consola, compilando Hydroid (`title/build-title.sh`, que necesita
+el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.

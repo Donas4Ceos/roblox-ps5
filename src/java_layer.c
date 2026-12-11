@@ -2790,9 +2790,9 @@ static jvalue beacon_platform_ids(jobject self, const jvalue *a) {
              "{\"androidId\":\"%s\",\"buildId\":\"Build/RQ3A.211001.001\",\"installSource\":\"com.android.vending\","
              "\"bundleId\":\"%s\",\"carrierName\":\"\",\"networkType\":\"wifi\",\"installationTime\":1760000000000,"
              "\"lastUpdatedTime\":1760000000000,\"displayWidth\":1920,\"displayHeight\":1080,\"displayPPI\":160,"
-             "\"locale\":\"en_US\",\"osName\":\"Android\",\"osVersion\":\"11\",\"deviceModel\":\"Pixel 5\","
+             "\"locale\":\"%s\",\"osName\":\"Android\",\"osVersion\":\"11\",\"deviceModel\":\"Pixel 5\","
              "\"deviceManufacturer\":\"Google\",\"isChromeOS\":false,\"isDemoMode\":false}",
-             android_device_id(), java_package ? java_package : "");
+             android_device_id(), java_package ? java_package : "", droid_locale_id());
     return L(jstr(j));
 }
 
@@ -3322,7 +3322,7 @@ static jvalue uno_country(jobject self, const jvalue *a) { (void)self; (void)a; 
 // and BoomDeviceIdentifier, a file of the game's files folder ("" if none). Null / false: an
 // ArgumentNullException and "Failed to save the boom server identifier on device"
 static jvalue boom_locale(jobject self, const jvalue *a) { (void)self; (void)a; return I(2); }
-static jvalue boom_locale_text(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("en_US")); }
+static jvalue boom_locale_text(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr(droid_locale_id())); }
 static jvalue boom_country(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("US")); }
 static void boom_id_path(char *out, size_t n) { game_path(out, n, "files/sonic_boom_device_identifier"); }
 static jvalue boom_id_get(jobject self, const jvalue *a) {
@@ -6058,7 +6058,7 @@ static jvalue fb_init(jobject self, const jvalue *a) {
     return V();
 }
 static jvalue fb_sdk_version(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("18.0.0")); }
-static jvalue beacon_locale(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("en_US")); }
+static jvalue beacon_locale(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr(droid_locale_id())); }
 static jvalue beacon_empty(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("")); }
 
 static jvalue billing_start(jobject self, const jvalue *a) { // BillingClientStateListener.onBillingSetupFinished

@@ -10,6 +10,7 @@
 // call, and offline too; a fresh one is fetched in the background each launch.
 // Made with the user's permission to send the game's own Firebase requests (2026-10-27).
 #include "firebase_rc.h"
+#include "droid_locale.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -212,10 +213,11 @@ static void *fetch_thread(void *arg) {
         headers(h, sizeof(h), cert);
         snprintf(url, sizeof(url), "/v1/projects/%s/namespaces/firebase:fetch", ids.project_number);
         snprintf(body, sizeof(body),
-                 "{\"appInstanceId\":\"%s\",\"appInstanceIdToken\":\"%s\",\"appId\":\"%s\",\"countryCode\":\"US\","
-                 "\"languageCode\":\"en-US\",\"platformVersion\":\"30\",\"timeZone\":\"UTC\",\"appVersion\":\"%s\","
+                 "{\"appInstanceId\":\"%s\",\"appInstanceIdToken\":\"%s\",\"appId\":\"%s\",\"countryCode\":\"%s\","
+                 "\"languageCode\":\"%s\",\"platformVersion\":\"30\",\"timeZone\":\"UTC\",\"appVersion\":\"%s\","
                  "\"packageName\":\"%s\",\"sdkVersion\":\"22.0.0\",\"analyticsUserProperties\":{}}",
-                 fid, token, ids.app_id, app_version, java_package);
+                 fid, token, ids.app_id, strlen(droid_country()) == 2 ? droid_country() : "US", droid_locale_tag(), app_version,
+                 java_package);
         resp = https_post("firebaseremoteconfig.googleapis.com", url, h, body, &st);
     }
     table t = { 0 };
