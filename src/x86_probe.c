@@ -1,0 +1,111 @@
+// X86Probe (tools.txt "X86Probe [path] [run]"): the proof of concept for running a game's x86_64
+// Android library natively on the console (its CPU is x86-64), no ARM translation. Loads the
+// library (default /data/hydroid/x86/libroblox.so: lib/x86_64/libroblox.so out of Roblox's
+// config.x86_64 split) with so_load, the same loader as the ARM ones, and reports:
+// - the imports nothing here answers (each logged by so_load's missing hook, counted here),
+// - the places the code calls the kernel itself (mov $n, %eax; syscall: Linux numbers, which the
+//   console's kernel would take as its own),
+// - with "run": its constructors (so_load runs an x86-64 library's at once) and JNI_OnLoad,
+//   natively, with this app's JavaVM; then it stops (the ARM game is not started after it).
+// Without "run" only the file is read (no code of the library runs) and the game goes on as ever.
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "FalsoJNI.h"
+#include "soloader.h"
+
+void droid_log(const char *fmt, ...);
+int droid_tool(const char *name);
+const char *droid_tool_args(const char *name);
+void droid_notice(const char *text); // app_main.c
+
+static int probe_missing;
+static void (*probe_prev_missing)(const char *name);
+static void probe_missing_hook(const char *name) {
+    probe_missing++;
+    if (probe_missing <= 400) droid_log("X86Probe: missing import %s", name);
+}
+
+// mov $imm32, %eax (b8 imm32) right before syscall (0f 05): the number the code means (Linux's)
+static void probe_syscalls(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return;
+    }
+    uint8_t *b = malloc((size_t)st.st_size);
+    size_t got = 0;
+    while (b && got < (size_t)st.st_size) {
+        ssize_t r = read(fd, b + got, (size_t)st.st_size - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (!b) return;
+    int sites = 0, plain = 0;
+    for (size_t i = 0; i + 1 < got; i++) {
+        if (b[i] != 0x0f || b[i + 1] != 0x05) continue;
+        plain++;
+        if (i >= 5 && b[i - 5] == 0xb8) {
+            uint32_t n;
+            memcpy(&n, b + i - 4, 4);
+            if (sites++ < 64) droid_log("X86Probe: syscall %u at file offset %#zx", n, i);
+        }
+    }
+    droid_log("X86Probe: %d 'mov $n, %%eax; syscall' sites, %d syscall byte pairs in all (some are data)", sites, plain);
+    free(b);
+}
+
+// 1: the probe ran with "run" (the caller stops); 0: the game goes on
+int x86_probe(void) {
+    if (!droid_tool("X86Probe")) return 0;
+    char args[160] = "", path[160] = "/data/hydroid/x86/libroblox.so";
+    const char *a = droid_tool_args("X86Probe");
+    if (a) snprintf(args, sizeof args, "%s", a);
+    int run = 0;
+    for (char *t = strtok(args, " \t"); t; t = strtok(NULL, " \t")) {
+        if (!strcmp(t, "run")) run = 1;
+        else snprintf(path, sizeof path, "%s", t);
+    }
+    droid_log("X86Probe: %s (%s)", path, run ? "load and run JNI_OnLoad" : "read only");
+    char needed[32][64];
+    const int nn = so_needed(path, needed, 32);
+    if (nn <= 0) {
+        droid_log("X86Probe: %s not readable as an ELF library", path);
+        return 0;
+    }
+    for (int i = 0; i < nn; i++) droid_log("X86Probe: needs %s", needed[i]);
+    probe_syscalls(path);
+    if (!run) return 0;
+
+    droid_notice("X86Probe: loading Roblox's x86_64 library natively...");
+    probe_prev_missing = so_missing_import;
+    so_missing_import = probe_missing_hook;
+    static so_module m;
+    droid_log("X86Probe: so_load (its constructors run now, natively)");
+    const int rc = so_load(path, &m);
+    so_missing_import = probe_prev_missing;
+    droid_log("X86Probe: so_load = %d, %d missing import(s), %s, %llu MB", rc, probe_missing, m.arm64 ? "ARM64 (wrong file)" : "x86-64",
+              (unsigned long long)(m.size >> 20));
+    if (rc != 0) {
+        droid_notice("X86Probe: the library did not load (see android.log)");
+        return 1;
+    }
+    typedef jint (*onload_fn)(JavaVM *, void *);
+    onload_fn onload = (onload_fn)so_sym(&m, "JNI_OnLoad");
+    droid_log("X86Probe: JNI_OnLoad at %p: calling it", (void *)onload);
+    const jint v = onload ? onload(&jvm, NULL) : -1;
+    droid_log("X86Probe: JNI_OnLoad returned %#x", v);
+    char msg[160];
+    snprintf(msg, sizeof msg, "X86Probe: x86_64 library loaded, JNI_OnLoad = %#x, %d missing imports. Close the app.", v, probe_missing);
+    droid_notice(msg);
+    return 1;
+}

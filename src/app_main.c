@@ -2287,6 +2287,13 @@ int main(void) {
             say(1, "Android: %s", g.name);
             droid_startup_begin();
             game_settings_load(g.dir);
+            { // tools.txt "X86Probe": Roblox's x86_64 library natively (x86_probe.c); with "run" it stops here
+                int x86_probe(void);
+                if (x86_probe()) {
+                    log_flush_now();
+                    halt();
+                }
+            }
             run_marker_set();
             void droid_fd_limits(void); // linux_abi.c: the open-file limit
             droid_fd_limits();

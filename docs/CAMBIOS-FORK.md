@@ -134,6 +134,27 @@ una llamada ARM normal. `tools/guest/build.sh` lo compila con clang para aarch64
 `tests/test_guest_sort.c` lo compara con el `qsort` de libc. Para volver al de la consola:
 `HostQsort` en tools.txt. El log dice `arm: qsort / bsearch run as ARM code`.
 
+## Prueba de concepto: Roblox x86_64 nativo (X86Probe)
+
+El CPU de la PS5 es x86-64. Roblox publica también su librería para Android x86_64
+(`com.roblox.client-config.x86_64-<versión>.apk`, en el mismo release del espejo). Corriéndola
+nativa no haría falta traducir ARM. `src/x86_probe.c` es la primera prueba:
+
+1. Sacar `lib/x86_64/libroblox.so` del split x86_64 y subirlo a la PS5 como
+   `/data/hydroid/x86/libroblox.so`.
+2. En el `tools.txt` de Roblox (`/data/homebrew/PPSA26384/data/games/com.roblox.client/tools.txt`):
+   - `X86Probe` (solo lee el archivo: anota sus librerías y sus llamadas directas al kernel; el
+     juego ARM arranca como siempre), o
+   - `X86Probe run` (además lo carga con el mismo cargador, corre sus constructores y su
+     `JNI_OnLoad` nativos y se detiene: el juego ARM no arranca). Con `SyncLog` en otra línea, el
+     log se escribe al instante por si se cierra.
+   - Otra ruta: `X86Probe /otra/ruta/libroblox.so run`.
+3. En `android.log`, las líneas `X86Probe:` dicen qué imports faltan, dónde llama al kernel
+   (números de Linux) y si `JNI_OnLoad` volvió.
+
+Lo que falta después, si la prueba pasa: que el resto de Hydroid (Java simulado, control, pantalla,
+audio, hilos) llame a la librería nativa en vez de a la ARM, y parchear sus llamadas al kernel.
+
 ## Pruebas
 
 ```bash
