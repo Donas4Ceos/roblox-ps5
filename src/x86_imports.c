@@ -168,6 +168,46 @@ static int x_vsnprintf(char *b, size_t n, const char *f, va_list ap) { return vs
 static int x_vsprintf(char *b, const char *f, va_list ap) { return vsprintf(b, f, ap); }
 static int x_vasprintf(char **b, const char *f, va_list ap) { return vasprintf(b, f, ap); }
 static int x_vsscanf(const char *s, const char *f, va_list ap) { return vsscanf(s, f, ap); }
+// the fortified ones (bionic's __vsnprintf_chk / __vsprintf_chk): linux_abi.c's and libc_extra.c's read
+// an AArch64 va_list - Roblox's first one crashed stage 6 (eboot+0x2b96a, right after NativeSettingsInterface)
+static int x_vsnprintf_chk(char *b, size_t n, int flag, size_t slen, const char *f, va_list ap) {
+    (void)flag, (void)slen;
+    return vsnprintf(b, n, f, ap);
+}
+static int x_vsprintf_chk(char *b, int flag, size_t slen, const char *f, va_list ap) {
+    (void)flag;
+    return vsnprintf(b, slen ? slen : (size_t)-1 >> 1, f, ap);
+}
+static int x_snprintf_chk(char *b, size_t n, int flag, size_t slen, const char *f, ...) {
+    (void)flag, (void)slen;
+    va_list ap;
+    va_start(ap, f);
+    const int r = vsnprintf(b, n, f, ap);
+    va_end(ap);
+    return r;
+}
+static int x_sprintf_chk(char *b, int flag, size_t slen, const char *f, ...) {
+    (void)flag;
+    va_list ap;
+    va_start(ap, f);
+    const int r = vsnprintf(b, slen ? slen : (size_t)-1 >> 1, f, ap);
+    va_end(ap);
+    return r;
+}
+// printf / vprintf: into the log (the console has no stdout to read)
+static int x_vprintf(const char *f, va_list ap) {
+    char t[1024];
+    const int r = vsnprintf(t, sizeof t, f, ap);
+    droid_log("[x86 printf] %s", t);
+    return r;
+}
+static int x_printf(const char *f, ...) {
+    va_list ap;
+    va_start(ap, f);
+    const int r = x_vprintf(f, ap);
+    va_end(ap);
+    return r;
+}
 static int x_sscanf(const char *s, const char *f, ...) {
     va_list ap;
     va_start(ap, f);
@@ -357,6 +397,8 @@ static const struct { const char *name; void *fn; } x86_table[] = {
     X("qsort", x_qsort), X("bsearch", x_bsearch), X("atexit", x_atexit),
     X("vsnprintf", x_vsnprintf), X("vsprintf", x_vsprintf), X("vasprintf", x_vasprintf), X("vsscanf", x_vsscanf),
     X("sscanf", x_sscanf), X("snprintf", x_snprintf), X("sprintf", x_sprintf),
+    X("__vsnprintf_chk", x_vsnprintf_chk), X("__vsprintf_chk", x_vsprintf_chk), X("__snprintf_chk", x_snprintf_chk),
+    X("__sprintf_chk", x_sprintf_chk), X("printf", x_printf), X("vprintf", x_vprintf),
     X("setjmp", x86_setjmp), X("_setjmp", x86_setjmp), X("sigsetjmp", x86_setjmp),
     X("longjmp", x86_longjmp), X("_longjmp", x86_longjmp), X("siglongjmp", x86_longjmp),
     X("getauxval", x_getauxval), X("__system_property_get", x_system_property_get),

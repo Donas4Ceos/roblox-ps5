@@ -201,6 +201,13 @@ GameActivity que usa la versión ARM (`gameactivity_run`). Para eso, con `droid_
 - Vulkan: `dlsym(libvulkan.so, "vk...")` pasa por el puente (`vk_bridge_dlsym`), que en este modo
   entrega las funciones del host directamente, sin thunks ARM y sin anular el allocator.
 
+Primera prueba (44a3caf, 2026-12-11): cargó, `JNI_OnLoad = 0x10006`, restauró la sesión y corrió
+NativeSettingsInterface; luego se cerró dentro de Hydroid porque `__vsnprintf_chk` venía de
+`linux_abi.c`, que lee un va_list de AArch64. Ahora `x86_table` tiene versiones nativas de
+`__vsnprintf_chk`, `__vsprintf_chk`, `__snprintf_chk`, `__sprintf_chk`, `printf` y `vprintf`, y el test
+comprueba que todas las funciones con va_list o `...` que importa Roblox salen de esa tabla (las
+demás que usa, como `fprintf`, `syslog` o `__android_log_print`, ya son C variádico del host).
+
 Argumentos opcionales: `X86Native notrace` quita el anillo de imports (más rápido, pero un CRASH ya
 no dice qué import se llamó al final); `X86Native /otra/ruta/libroblox.so` usa otro archivo.
 

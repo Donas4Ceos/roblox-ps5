@@ -57,6 +57,15 @@ static uint64_t touch17(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint
     touch_prec[0] = px, touch_prec[1] = py;
     return 0xC0FFEE;
 }
+static int vfmt(char *b, size_t n, const char *f, ...) {
+    int (*v)(char *, size_t, int, size_t, const char *, va_list) =
+        (int (*)(char *, size_t, int, size_t, const char *, va_list))x86_import("__vsnprintf_chk");
+    va_list ap;
+    va_start(ap, f);
+    const int r = v ? v(b, n, 0, n, f, ap) : -1;
+    va_end(ap);
+    return r;
+}
 static uint64_t hz_seen;
 static void rate(void *e, void *c, float hz) { (void)e, (void)c; hz_seen = (uint64_t)hz; }
 
@@ -117,6 +126,27 @@ int main(void) {
     so_import_is_data = 1;
     CHECK(x86_import_traced("add3") == (void *)add3, "data imports are not wrapped");
     so_import_is_data = 0;
+    // every import of Roblox's that takes a va_list or "...": x86_table's own (the other tables' read an
+    // AArch64 va_list, or are this test's stubs) - stage 6 crashed in linux_abi.c's __vsnprintf_chk
+    {
+        static const char *const va_names[] = { "vsnprintf", "vsprintf", "vasprintf", "vsscanf", "sscanf", "snprintf",
+                                                "sprintf", "__vsnprintf_chk", "__vsprintf_chk", "__snprintf_chk",
+                                                "__sprintf_chk", "printf", "vprintf" };
+        for (size_t i = 0; i < sizeof va_names / sizeof va_names[0]; i++) {
+            int in = 0;
+            for (size_t j = 0; j < sizeof x86_table / sizeof x86_table[0]; j++) in |= !strcmp(x86_table[j].name, va_names[i]);
+            char what[80];
+            snprintf(what, sizeof what, "%s comes from x86_table (a native va_list)", va_names[i]);
+            CHECK(in, what);
+        }
+        char out[64];
+        int (*schk)(char *, size_t, int, size_t, const char *, ...) =
+            (int (*)(char *, size_t, int, size_t, const char *, ...))x86_import("__snprintf_chk");
+        CHECK(schk && schk(out, sizeof out, 0, sizeof out, "%d-%s-%.1f", 42, "rbx", 2.5) == 10 && !strcmp(out, "42-rbx-2.5"),
+              "__snprintf_chk formats with a native va_list");
+        CHECK(vfmt(out, sizeof out, "%s:%ld:%.2f", "a", 7L, 0.25) == 8 && !strcmp(out, "a:7:0.25"),
+              "__vsnprintf_chk formats with a native va_list");
+    }
     // X86Native: arm_call_full's arguments, natively
     {
         const uint64_t x8[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, stk[9] = { 9, 10, 11, 12, 13, 14, 15, 16, 17 };
