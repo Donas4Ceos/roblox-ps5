@@ -430,3 +430,8 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 - Sonido: la salida abre bien (AAudio 2 canales, float, 48000 Hz → sceAudioOut). Dos sonidos de la interfaz no cargaron al inicio ("Unable to start loading sound in to fmod", antes de abrir la salida) y está el `getDriverInfo FMOD_RESULT:13` de siempre. Sin underruns. Falta saber cómo sonaba para buscar más.
 - Tirones: la mayor parte a 285–300 frames por 5 s. Los congelones más largos van tras `vkCreateGraphicsPipelines` (10 veces, promedio 3 s, máximo 8,4 s): el driver compila un pipeline nuevo cuando aparece algo en pantalla. `vkGetQueryPoolResults` sale como último comando, pero se pide sin WAIT y vuelve en 0 ms (medido en las pruebas 17 y 18).
 - Arreglo: caché de pipelines entre sesiones. Hay un `VkPipelineCache` nuestro por dispositivo, que se carga de `<juego>/vk_pipeline_cache.bin`. Lo usan los pipelines que el juego crea sin caché propia, sirve de dato inicial a las cachés que crea el juego y recibe con merge las que destruye. Un hilo lo guarda 20 s después de cada pipeline nuevo (archivo temporal y rename). Cada creación de 100 ms o más se registra. Se apaga con tools.txt `NoPipelineCache`.
+
+### f3c5990 se sintió peor que 2714b2f (dicho por el usuario)
+
+- La causa probable: la caché se marcaba como "por guardar" en cada pipeline, aunque saliera de la caché, así que se guardaba cada 20 s mientras se jugaba. `vkGetPipelineCacheData` copia toda la caché bajo el candado del driver y frena cualquier pipeline que se esté creando en ese momento.
+- Arreglo: solo cuenta como nuevo un pipeline que tardó 30 ms o más (una compilación de verdad). El guardado ocurre como mucho cada 2 minutos, y solo después de 10 s sin pipelines nuevos.

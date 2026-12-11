@@ -1728,9 +1728,16 @@ static void pc_save(void) {
 }
 static void *pc_saver(void *arg) {
     (void)arg;
+    // Every 2 minutes at most, and only once no new pipeline has come for 10 s: the cache's whole data
+    // is copied out under the driver's lock, which stalls a pipeline being made meanwhile (f3c5990 saved
+    // every 20 s after any pipeline, hit or not: the game felt worse than before it)
     for (;;) {
-        sleep(20);
-        if (pc_dirty) pc_save();
+        sleep(120);
+        while (pc_dirty) {
+            pc_dirty = 0;
+            sleep(10);
+            if (!pc_dirty) { pc_dirty = 1; pc_save(); break; }
+        }
     }
     return NULL;
 }
@@ -1769,7 +1776,7 @@ static VkResult VKAPI_CALL b_vkCreateGraphicsPipelines(VkDevice dev, VkPipelineC
     const double t0 = vk_secs();
     VkResult r = real(dev, cache, n, ci, NULL, out);
     const double ms = (vk_secs() - t0) * 1000;
-    pc_dirty = 1;
+    if (ms >= 30) pc_dirty = 1; // (a real compile: worth saving; a cache hit is not)
     static int told;
     if (ms >= 100 && told++ < 60) droid_log("vulkan: %u graphics pipeline(s) took %.0f ms (%s cache)", n, ms, ours ? "our" : "the game's");
     return r;
@@ -1781,8 +1788,10 @@ static VkResult VKAPI_CALL b_vkCreateComputePipelines(VkDevice dev, VkPipelineCa
     static PFN_vkCreateComputePipelines real;
     if (!real) real = (PFN_vkCreateComputePipelines)host_gdpa(dev, "vkCreateComputePipelines");
     if (cache == VK_NULL_HANDLE) cache = pc_for(dev);
-    pc_dirty = 1;
-    return real(dev, cache, n, ci, NULL, out);
+    const double t0 = vk_secs();
+    VkResult r = real(dev, cache, n, ci, NULL, out);
+    if ((vk_secs() - t0) * 1000 >= 30) pc_dirty = 1;
+    return r;
 }
 // The game's own cache: started from what we kept (its own initial data, if any, wins), and merged
 // into ours at the end so the file has it.
