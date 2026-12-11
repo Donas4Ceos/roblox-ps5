@@ -53,7 +53,7 @@ mbedtls_lib=${MBEDTLS_OUT:-$HOME/ps5/ps5droid/build-mbedtls}/ps5/libmbedtls_all.
 ffmpeg=${FFMPEG_PREFIX:-$HOME/ps5/vlc-ps5/prefix-ps5}
 ffmpeg_libs=("$ffmpeg/lib/libavformat.a" "$ffmpeg/lib/libavcodec.a" "$ffmpeg/lib/libswscale.a"
     "$ffmpeg/lib/libswresample.a" "$ffmpeg/lib/libavutil.a")
-cflags=(-O2 -march=znver2 -Wall -std=gnu11 -I"$repo/src" -I"$fjni" -I"$repo/src/compat" -I"$mbedtls_src/include"
+cflags=(-O2 -march=znver2 -Wall -Wframe-larger-than=16384 -std=gnu11 -I"$repo/src" -I"$fjni" -I"$repo/src/compat" -I"$mbedtls_src/include"
     -I"$repo/third_party" -idirafter "$ffmpeg/include" '-DMBEDTLS_USER_CONFIG_FILE="mbedtls_hydroid.h"')
 cc "${cflags[@]}" -c "$repo/src/app_main.c" -o "$work/obj/app_main.o"
 cc "${cflags[@]}" -c "$repo/src/soloader.c" -o "$work/obj/soloader.o"

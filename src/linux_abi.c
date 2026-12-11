@@ -1372,13 +1372,18 @@ void ib2_sixty(const char *path, int flags) {
     if (on < 0) on = droid_game_in("com.ib2port.") != 0;
     const size_t n = strlen(path), k = strlen("/Library/Caches/port/Commands.txt");
     if (!on || (flags & 3) != 0 || n < k || strcmp(path + n - k, "/Library/Caches/port/Commands.txt")) return;
+    // (the buffer is on the heap: this runs in every fopen/open of every game, and Roblox's x86
+    // workers run their jobs on small stacks - 64 KB here walked off them, test 19)
     FILE *f = fopen(path, "rb");
     if (!f) return;
-    char buf[65536];
-    const size_t got = fread(buf, 1, sizeof(buf) - 1, f);
+    char *buf = malloc(65536);
+    if (!buf) { fclose(f); return; }
+    const size_t got = fread(buf, 1, 65535, f);
     fclose(f);
     buf[got] = 0;
-    if (strstr(buf, "MaxSmoothedFrameRate")) return; // (the player's own .ipa or setting says)
+    const int has = strstr(buf, "MaxSmoothedFrameRate") != NULL;
+    free(buf);
+    if (has) return; // (the player's own .ipa or setting says)
     if ((f = fopen(path, "ab"))) {
         fputs("\n; Added by Hydroid: 60 fps, as the Community Patch\nSet Engine MaxSmoothedFrameRate 62\n", f);
         fclose(f);
@@ -2234,10 +2239,11 @@ static int l_truncate(const char *p, long len) { ABS(p, b1); return truncate(p, 
 // even that is refused), the old one removed
 static int copy_file(const char *a, const char *b) {
     int in = open(a, O_RDONLY), out = in >= 0 ? open(b, O_WRONLY | O_CREAT | O_TRUNC, 0666) : -1;
-    char buf[65536];
-    ssize_t r = 0;
-    while (out >= 0 && (r = read(in, buf, sizeof(buf))) > 0)
+    char *buf = malloc(65536); // (heap: the x86 library's workers call in on small stacks)
+    ssize_t r = buf ? 0 : -1;
+    while (buf && out >= 0 && (r = read(in, buf, 65536)) > 0)
         if (write(out, buf, (size_t)r) != r) { r = -1; break; }
+    free(buf);
     if (in >= 0) close(in);
     if (out >= 0) close(out);
     return out >= 0 && r == 0 ? 0 : -1;

@@ -336,3 +336,9 @@ La verificación de firmas también se probó con un APK real de GitHub (NewPipe
 
 Lo que solo se puede probar en la consola, compilando Hydroid (`title/build-title.sh`, que necesita
 el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
+
+### Prueba 14 (2e79b1e) y arreglo: 64 KB de pila en cada fopen/open
+
+- Con las pilas de señales de 1 MB ya se ve la causa del cierre silencioso de las pruebas 12–18: `CRASH signal 11` en tres workers (A, C, F), siempre en la misma dirección (`…fe298`), con rip en `ib2_sixty` (linux_abi.c).
+- `ib2_sixty` (el ajuste de 60 fps de Infinity Blade II) corre en cada `fopen`/`open` de cualquier juego y tenía `char buf[65536]` en la pila. El prólogo sondea los 64 KB antes de mirar si el juego es IB2. Los workers de Roblox x86 hacen sus trabajos con poca pila, así que el sondeo cae en la página de guarda justo cuando la interfaz empieza a abrir archivos tras el primer frame.
+- Arreglo: el buffer de `ib2_sixty` y el de `copy_file` pasan al heap. La compilación del eboot lleva `-Wframe-larger-than=16384`, así que el log de compilación nombra cualquier otra función con un frame grande.
