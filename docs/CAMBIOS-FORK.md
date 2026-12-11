@@ -274,6 +274,15 @@ nativos y dejan en el log quién los llamó (`libroblox+offset`) antes de termin
 `pthread_kill` iban a la emulación de señales de ARM. Y en X86Native el log tiene los primeros 60
 `vkQueueSubmit` y los primeros 40 `vkQueuePresentKHR` con su resultado (DEVICE LOST incluido).
 
+Décima prueba (9a900ab): ninguna salida voluntaria (ni abort, ni exit, ni raise). submit 1-3 y
+present 1 dan 0 y luego ya no hay submit 4 ni present 2; los demás hilos siguen ~0.5 s y el proceso
+desaparece sin señal (la interfaz del sistema esta vez no se reinició). El arranque de Vulkan es
+idéntico al de la ruta ARM. Ahora, en X86Native:
+- el hilo que presenta los frames ya no se mueve a un núcleo propio con prioridad máxima (en ARM
+  sí): código nativo que espera girando con esa prioridad puede dejar sin CPU a los demás;
+- un vigilante (`x86_frame_watch`) que, si pasan 300 ms sin present, dice cuál fue el último
+  comando de Vulkan llamado y prueba la GPU con una fence propia (responde, colgada o DEVICE LOST).
+
 Argumentos opcionales: `X86Native notrace` quita el anillo de imports (más rápido, pero un CRASH ya
 no dice qué import se llamó al final); `X86Native /otra/ruta/libroblox.so` usa otro archivo.
 

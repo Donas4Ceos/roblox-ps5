@@ -70,6 +70,13 @@ static int allocator_arg(const char *n) {
     return -1;
 }
 
+// X86Native's per-command stubs (native_stub, below)
+#define NATIVE_STUBS 1024
+static struct { const char *name; void *host, *stub; } made[NATIVE_STUBS];
+static volatile uint8_t first_seen[NATIVE_STUBS];
+static volatile uint32_t vk_last_cmd = 0xFFFFFFFFu; // the last command any thread called (the stub writes it)
+static int made_n;
+
 // ---- the commands done here -----------------------------------------------------------
 
 static int is_platform_surface_ext(const char *e) {
@@ -1491,6 +1498,58 @@ static void idle_stop(void) {
     idle_chain = NULL;
 }
 
+// X86Native: the frames stop after the first one (stage 15: no submit 4, no present 2, the process gone
+// ~0.5 s later with no signal). A watcher: once 300 ms pass without a present it says what the last
+// Vulkan command was and asks the GPU with a fence of its own (empty submit, 250 ms): answered, hung
+// (timeout) or DEVICE LOST. Once, then every 2 s while it lasts.
+static volatile double x86_last_present;
+static void *x86_frame_watch(void *arg) {
+    scaled_chain *c = arg;
+    VkDevice dev = c->dev;
+    DEV(vkCreateFence);
+    DEV(vkWaitForFences);
+    DEV(vkQueueSubmit);
+    VkFence probe = VK_NULL_HANDLE;
+    VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (vkCreateFence(dev, &fi, NULL, &probe) != VK_SUCCESS) probe = VK_NULL_HANDLE;
+    double told_at = 0;
+    for (;;) {
+        usleep(50000);
+        const double now = pace_now(), gap = now - x86_last_present;
+        if (gap < 0.3 || now - told_at < 2.0) continue;
+        told_at = now;
+        const uint32_t l = vk_last_cmd;
+        droid_log("vulkan: no present for %.0f ms; last Vulkan command called: %s", gap * 1000,
+                  l < (uint32_t)made_n ? made[l].name : "?");
+        if (probe && idle_queue) {
+            VkResult r;
+            if (pthread_mutex_trylock(&q_lock) == 0) {
+                VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                r = vkQueueSubmit(idle_queue, 1, &si, probe);
+                pthread_mutex_unlock(&q_lock);
+                if (r == VK_SUCCESS) {
+                    r = vkWaitForFences(dev, 1, &probe, VK_TRUE, 250000000ULL);
+                    droid_log("vulkan: GPU probe: %s (%d)", r == VK_SUCCESS ? "answered - the GPU runs, the game waits on something"
+                                                               : r == VK_TIMEOUT ? "no answer in 250 ms - the GPU is hung"
+                                                               : r == VK_ERROR_DEVICE_LOST ? "DEVICE LOST" : "error", r);
+                    if (r == VK_SUCCESS) {
+                        DEV(vkResetFences);
+                        vkResetFences(dev, 1, &probe);
+                    } else {
+                        probe = VK_NULL_HANDLE; // (not reused: still pending)
+                    }
+                } else {
+                    droid_log("vulkan: GPU probe: submit -> %d%s", r, r == VK_ERROR_DEVICE_LOST ? " (DEVICE LOST)" : "");
+                }
+            } else {
+                droid_log("vulkan: GPU probe: the queue's lock is held (a submit / present / acquire is in progress)");
+            }
+        }
+        droid_log_flush();
+    }
+    return NULL;
+}
+
 static VkResult VKAPI_CALL b_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *info) {
     static PFN_vkQueuePresentKHR f;
     static unsigned long presents;
@@ -1501,7 +1560,11 @@ static VkResult VKAPI_CALL b_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR
         // the thread presenting the game's frames: a core of its own and the top priority when
         // settings.txt cores=1 (Roblox renders and steps its game on a thread no name tells apart)
         void thread_place_role_if_free(int role, const char *why); // thread_place.c
-        thread_place_role_if_free(1, "the thread presenting the game's frames (Vulkan)");
+        // (X86Native: not moved - native code that waits by spinning, at the top priority on its own
+        // core, stopped after its first frame and the console ended it, stage 15: kept as it was)
+        extern int droid_x86_game;
+        if (!droid_x86_game) thread_place_role_if_free(1, "the thread presenting the game's frames (Vulkan)");
+        else droid_log("cores: X86Native - the thread presenting frames left where it is (no top priority)");
     }
     pace_frame();
     VkResult r;
@@ -1526,6 +1589,15 @@ static VkResult VKAPI_CALL b_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR
         static int bad;
         if ((droid_x86_game && presents < 40) || (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && bad++ < 10))
             droid_log("vulkan: present %d -> %d%s", presents + 1, r, r == VK_ERROR_DEVICE_LOST ? " (DEVICE LOST)" : "");
+    }
+    {
+        extern int droid_x86_game;
+        x86_last_present = pace_now();
+        static int watching;
+        if (droid_x86_game && c && !watching++) {
+            pthread_t w;
+            if (pthread_create(&w, NULL, x86_frame_watch, c) == 0) pthread_detach(w);
+        }
     }
     if (presents++ == 0) {
         droid_log("vulkan: first frame presented (%d)", r);
@@ -1565,10 +1637,6 @@ static const struct { const char *name; void *fn; } ours[] = {
 // xmm0-3 kept around a call to vk_first_call(its index)); go: xor <the allocator's register>;
 // mov r11, host; jmp r11.
 void *droid_jit_alloc(size_t size); // arm_cpu.cpp: executable memory
-#define NATIVE_STUBS 1024
-static struct { const char *name; void *host, *stub; } made[NATIVE_STUBS];
-static volatile uint8_t first_seen[NATIVE_STUBS];
-static int made_n;
 static void vk_first_call(uint64_t i) {
     if (i >= NATIVE_STUBS || first_seen[i]) return;
     first_seen[i] = 1;
@@ -1602,14 +1670,18 @@ static void *native_stub(const char *name, void *host) {
             pthread_mutex_unlock(&lock);
             return made[i].stub;
         }
-    if (made_n >= NATIVE_STUBS || ((!page || used + 160 > 0x10000) && !(used = 0, page = droid_jit_alloc(0x10000)))) {
+    if (made_n >= NATIVE_STUBS || ((!page || used + 192 > 0x10000) && !(used = 0, page = droid_jit_alloc(0x10000)))) {
         pthread_mutex_unlock(&lock);
         return host;
     }
     const uint64_t idx = (uint64_t)made_n, flag = (uint64_t)(uintptr_t)&first_seen[made_n],
                    logger = (uint64_t)(uintptr_t)vk_first_call, h = (uint64_t)(uintptr_t)host;
     uint8_t *p = page + used, *q = p, *jne_at;
-    used += 160;
+    used += 192;
+    const uint64_t last = (uint64_t)(uintptr_t)&vk_last_cmd;
+    const uint32_t idx32 = (uint32_t)idx;
+    *q++ = 0x49, *q++ = 0xBB, memcpy(q, &last, 8), q += 8;      // mov r11, &vk_last_cmd
+    *q++ = 0x41, *q++ = 0xC7, *q++ = 0x03, memcpy(q, &idx32, 4), q += 4; // mov dword [r11], idx
     *q++ = 0x49, *q++ = 0xBB, memcpy(q, &flag, 8), q += 8;      // mov r11, &flag
     *q++ = 0x41, *q++ = 0x80, *q++ = 0x3B, *q++ = 0x00;         // cmp byte [r11], 0
     *q++ = 0x75, jne_at = q++;                                  // jne go
