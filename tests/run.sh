@@ -38,3 +38,6 @@ build test_game_update "$repo/tests/test_game_update.c" "$repo/src/game_update.c
 
 build test_droid_locale -DDROID_PC "$repo/tests/test_droid_locale.c" "$repo/src/droid_locale.c"
 "$work/test_droid_locale"
+
+build test_guest_sort "$repo/tests/test_guest_sort.c"
+"$work/test_guest_sort"

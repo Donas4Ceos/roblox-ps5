@@ -121,6 +121,19 @@ Arreglo:
   entera se suelta. Un `mmap` fijo encima vuelve a marcarla en uso.
 - La tabla pasa de 256 a 1024, y el log dice cuándo se llena y cuántas hay abiertas.
 
+## Lag en partidas con muchos jugadores: qsort como código ARM
+
+ArmProf en una 5 vs 5 (2026-12-11): cinco hilos de Roblox pasaban ~60 % de su tiempo en `qsort`
+(unos 3 núcleos). El `qsort` era el de la consola, y cada comparación saltaba del código nativo al
+ARM emulado de Roblox y volvía: ese salto, no ordenar, era lo caro.
+
+Ahora, en Roblox, `qsort` y `bsearch` corren como código ARM dentro del juego
+(`tools/guest/sort.c`, un introsort sin llamadas ni datos externos), así que cada comparación es
+una llamada ARM normal. `tools/guest/build.sh` lo compila con clang para aarch64 y genera
+`src/guest_sort_code.h` (no hace falta para compilar Hydroid, el .h ya está en el repo).
+`tests/test_guest_sort.c` lo compara con el `qsort` de libc. Para volver al de la consola:
+`HostQsort` en tools.txt. El log dice `arm: qsort / bsearch run as ARM code`.
+
 ## Pruebas
 
 ```bash

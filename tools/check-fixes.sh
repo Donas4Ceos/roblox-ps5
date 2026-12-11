@@ -54,6 +54,8 @@ chk src/app_main.c 'pad_reopen("controller away", 0)' docs/CAMBIOS-FORK.md \
     "el control se reabre si se desconecta         [FORK]"
 chk src/linux_abi.c 'static void vres_unmap_part(vreserve *v, const void *addr, size_t len)' docs/CAMBIOS-FORK.md \
     "reservas liberadas por partes se devuelven    [FORK]"
+chk src/arm_imports.c 'return sort_in_guest(name, thunk);' docs/CAMBIOS-FORK.md \
+    "qsort / bsearch como código ARM (Roblox)      [FORK]"
 
 if [ $bad = 0 ]; then
     echo "todo en su sitio."

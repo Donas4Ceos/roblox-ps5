@@ -2199,6 +2199,23 @@ static void *small_in_guest(const char *name, uint64_t thunk) {
     return &code[copy ? 0 : 20];
 }
 
+// qsort / bsearch as ARM code (tools/guest/sort.c, built by tools/guest/build.sh): the comparison
+// is the game's ARM function, and from the host's qsort each one was a trip into the JIT and back.
+// Roblox's sorting threads (5 of them in a 5v5) spent ~60 % of their time in those trips, ~3
+// cores (ArmProf, 2026-12-11). In ARM code the comparisons are plain calls. tools.txt "HostQsort":
+// the host's again.
+#include "guest_sort_code.h"
+#define ARM_SORT_GAMES "com.roblox."
+static void *sort_in_guest(const char *name, uint64_t thunk) {
+    static uint32_t *code;
+    if (!code && (code = droid_jit_alloc(sizeof(guest_sort_code)))) {
+        memcpy(code, guest_sort_code, sizeof(guest_sort_code));
+        droid_log("arm: qsort / bsearch run as ARM code (each comparison without a host call)");
+    }
+    if (!code) return (void *)thunk;
+    return &code[!strcmp(name, "qsort") ? GUEST_QSORT_WORD : GUEST_BSEARCH_WORD];
+}
+
 // What one call from ARM code into ours costs (once, at the first frame): ARM code calling an
 // empty host function 200 000 times, less the same loop calling an empty ARM function.
 // asm/bench.S: bench(n, fn) calls fn n times; nop at word 10
@@ -2315,5 +2332,7 @@ void *arm_import(const char *name, int is_data) {
                   ((is_setjmp(name) || is_longjmp(name)) && droid_game_in(ARM_JMP_GAMES)) ||
                   (!strcmp(name, "memmove") && droid_game_in(ARM_MEMMOVE_GAMES))))
         return small_in_guest(name, thunk);
+    if (thunk && (!strcmp(name, "qsort") || !strcmp(name, "bsearch")) && droid_game_in(ARM_SORT_GAMES) && !droid_tool("HostQsort"))
+        return sort_in_guest(name, thunk);
     return (void *)thunk;
 }
