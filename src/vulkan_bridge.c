@@ -1547,6 +1547,8 @@ static void *x86_frame_watch(void *arg) {
             x86_dump_threads(x86_present_thread, droid_trace_write);
             droid_log("vulkan: 30 s in: each x86 thread's place written to trace.txt (STALL lines)");
         }
+        extern volatile int droid_fx_diag; // arm_imports.c: the futex counts, only while frames stop
+        droid_fx_diag = gap >= 0.3;
         if (gap < 0.3 || now - told_at < 2.0) continue;
         told_at = now;
         const uint32_t l = vk_last_cmd;

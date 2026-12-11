@@ -376,3 +376,10 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
 - Roblox x86 entra a jugar: primer frame a los 5,5 s, entra a una place a los 30 s, conexión UDP correcta, teleport a los 75 s. Dentro del juego dibuja 285–300 frames cada 5 s (casi 60 fps). Hasta ~163 s no hubo `thread_resource_error`.
 - A los 137 s el servidor lo expulsó: "Roblox has detected missing or corrupted files". Justo antes, la librería abre `/proc/self/maps` y llama a `fstatfs` sobre ese fd con su propia instrucción `syscall` (x86-64 número 138). El mapa de números x86→arm64 no tenía 137/138, así que devolvía ENOSYS.
 - Arreglo: `statfs` (137) y `fstatfs` (138) pasan a los mismos `l_statfs`/`l_fstatfs` que ya usa el lado ARM (el FIX-304). La estructura `struct statfs` tiene el mismo formato en x86-64 y arm64.
+
+### Prueba 20 (e35f958): sin expulsión; optimización del futex x86
+
+- Ya no sale "missing or corrupted files": `fstatfs` devuelve 0, entra a la place, hace el teleport y sigue sin cierres en ~170 s. Juego a 57–60 fps la mayor parte, con caídas a 40–50 y algunos frames de 2–4 refrescos (los tirones del 5v5).
+- La emulación de futex recibía ~8000 llamadas por segundo, y cada wake despertaba todo un bucket (todos re-comprobaban su palabra).
+- Arreglo: X86Native tiene su propio futex. Cada hilo duerme en una condición propia, en la cola del bucket de su palabra, y un wake despierta solo a los primeros `val` que esperan esa palabra. Cubre WAIT/WAIT_BITSET (relativo, absoluto, CLOCK_REALTIME), WAKE/WAKE_BITSET, WAKE_OP y (CMP_)REQUEUE. Probado en el PC: 8 productores y 8 consumidores, 800 000 pasos sin perder ninguno, más el timeout.
+- Las cuentas de futex por hilo y palabra solo corren mientras no hay frames (`droid_fx_diag`, que enciende el vigilante); antes corrían en cada llamada. El informe lista las esperas x86 dormidas y avisa si alguna tiene la palabra cambiada.

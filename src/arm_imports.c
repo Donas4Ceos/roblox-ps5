@@ -1797,31 +1797,8 @@ static unsigned fx_bucket(const int *a) { return (unsigned)(((uintptr_t)a >> 2) 
 // Who waits on what (X86Native, stage 22: the render thread and the workers asleep in futex waits,
 // no frame for minutes): each untimed wait's word, its value then, its thread. droid_futex_report
 // lists them; one whose word has changed while it still sleeps is a wake that never came.
-#define FX_SEEN 128
-static struct { const int *addr; int val; unsigned long thread; double since; } fx_seen[FX_SEEN];
-static pthread_mutex_t fx_seen_lock = PTHREAD_MUTEX_INITIALIZER;
-static unsigned long fx_wakes, fx_waits;
-static int fx_seen_put(const int *addr, int val) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    pthread_mutex_lock(&fx_seen_lock);
-    fx_waits++;
-    int k = -1;
-    for (int i = 0; i < FX_SEEN && k < 0; i++)
-        if (!fx_seen[i].addr) k = i;
-    if (k >= 0) {
-        fx_seen[k].addr = addr, fx_seen[k].val = val, fx_seen[k].thread = (unsigned long)(uintptr_t)pthread_self();
-        fx_seen[k].since = t.tv_sec + t.tv_nsec / 1e9;
-    }
-    pthread_mutex_unlock(&fx_seen_lock);
-    return k;
-}
-static void fx_seen_drop(int k) {
-    if (k < 0) return;
-    pthread_mutex_lock(&fx_seen_lock);
-    fx_seen[k].addr = NULL;
-    pthread_mutex_unlock(&fx_seen_lock);
-}
+static unsigned long fx_wakes; // (the ARM side's wakes)
+static void xfx_report(void); // (below: X86Native's futex)
 // Per thread and word (X86Native): futex calls in the last report's window - waits, waits that came
 // back at once (the word already other: EAGAIN), wakes - so a thread that spins on a word shows it,
 // and who wakes that word.
@@ -1860,6 +1837,7 @@ static void fx_stat_report(double window) {
     memset(fx_stat, 0, sizeof fx_stat);
     pthread_mutex_unlock(&fx_stat_lock);
 }
+volatile int droid_fx_diag; // vulkan_bridge.c: on while the frames stop (X86Native)
 void droid_futex_report(void) {
     {
         static double last;
@@ -1870,23 +1848,7 @@ void droid_futex_report(void) {
         else { pthread_mutex_lock(&fx_stat_lock); memset(fx_stat, 0, sizeof fx_stat); pthread_mutex_unlock(&fx_stat_lock); }
         last = now0;
     }
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    const double now = t.tv_sec + t.tv_nsec / 1e9;
-    pthread_mutex_lock(&fx_seen_lock);
-    int n = 0, lost = 0;
-    for (int i = 0; i < FX_SEEN; i++) {
-        if (!fx_seen[i].addr) continue;
-        n++;
-        const int word = __atomic_load_n(fx_seen[i].addr, __ATOMIC_SEQ_CST);
-        if (word != fx_seen[i].val) lost++;
-        if (word != fx_seen[i].val || now - fx_seen[i].since > 1.0)
-            droid_log("futex: thread %#lx waits on %p for %.1f s: word %d, was %d%s", fx_seen[i].thread,
-                      (void *)fx_seen[i].addr, now - fx_seen[i].since, word, fx_seen[i].val,
-                      word != fx_seen[i].val ? " - CHANGED, no wake came" : "");
-    }
-    droid_log("futex: %d waiting now (%d with a changed word); %lu waits, %lu wakes so far", n, lost, fx_waits, fx_wakes);
-    pthread_mutex_unlock(&fx_seen_lock);
+    xfx_report();
 }
 
 static int fx_wake(unsigned b) {
@@ -1943,6 +1905,152 @@ static void fx_setup(void) {
     arm_sig_set_futex_waker(fx_kick);
 }
 
+// ---- X86Native's futex: one queue per bucket, each waiter woken on its own --------------------------
+// The ARM side's futex wakes a whole bucket at once (its waiters re-check their word): right for its
+// signal emulation, but Roblox's x86 job system makes ~8000 futex calls a second in a 5v5, and every
+// wake sent all of a bucket's sleepers through the scheduler. Here (no ARM signals in X86Native) a
+// waiter sleeps on a condition of its own, queued under its word's bucket; a wake takes the first
+// `val` waiters of that word only. Linux's semantics, bitsets aside (a wake reaches every mask: a
+// spurious wake, allowed).
+#define XFX_BUCKETS 1024
+typedef struct xfx_node { struct xfx_node *next; const int *addr; int val, woken; pthread_cond_t cv; } xfx_node;
+static struct { pthread_mutex_t m; xfx_node *head; } xfx[XFX_BUCKETS];
+static pthread_once_t xfx_once = PTHREAD_ONCE_INIT;
+static void xfx_init(void) {
+    for (int i = 0; i < XFX_BUCKETS; i++) pthread_mutex_init(&xfx[i].m, NULL);
+}
+static __thread xfx_node *xfx_me;
+static xfx_node *xfx_node_here(void) {
+    if (xfx_me) return xfx_me;
+    xfx_node *n = calloc(1, sizeof *n);
+    if (!n) return NULL;
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(&n->cv, &a);
+    pthread_condattr_destroy(&a);
+    return xfx_me = n; // (one per thread, for its life: a thread waits on one word at a time)
+}
+static unsigned xfx_bucket(const int *a) { return (unsigned)((((uintptr_t)a >> 2) * 2654435761u) >> 8) % XFX_BUCKETS; }
+static int xfx_wake(const int *addr, int max) {
+    if (max <= 0) return 0;
+    const unsigned b = xfx_bucket(addr);
+    int n = 0;
+    pthread_mutex_lock(&xfx[b].m);
+    for (xfx_node **pp = &xfx[b].head; *pp && n < max;) {
+        xfx_node *w = *pp;
+        if (w->addr != addr) { pp = &w->next; continue; }
+        *pp = w->next; // out of the queue, then told
+        w->woken = 1;
+        pthread_cond_signal(&w->cv);
+        n++;
+    }
+    pthread_mutex_unlock(&xfx[b].m);
+    return n;
+}
+static long xfx_wait(int *uaddr, int op, int cmd, int val, const struct timespec *ts) {
+    xfx_node *me = xfx_node_here();
+    if (!me) { errno = ENOMEM; return -1; }
+    struct timespec abs;
+    if (ts) {
+        clock_gettime(CLOCK_MONOTONIC, &abs);
+        if (cmd == 0) {
+            ts_add(&abs, ts);
+        } else if (op & 256) { // an absolute CLOCK_REALTIME time: as monotonic
+            struct timespec now_real, left;
+            clock_gettime(CLOCK_REALTIME, &now_real);
+            long long ns = (ts->tv_sec - now_real.tv_sec) * 1000000000LL + (ts->tv_nsec - now_real.tv_nsec);
+            if (ns < 0) ns = 0;
+            left.tv_sec = (time_t)(ns / 1000000000LL);
+            left.tv_nsec = (long)(ns % 1000000000LL);
+            ts_add(&abs, &left);
+        } else {
+            abs = *ts;
+        }
+    }
+    const unsigned b = xfx_bucket(uaddr);
+    pthread_mutex_lock(&xfx[b].m);
+    if (__atomic_load_n(uaddr, __ATOMIC_SEQ_CST) != val) {
+        pthread_mutex_unlock(&xfx[b].m);
+        errno = EAGAIN;
+        return -1;
+    }
+    me->addr = uaddr, me->val = val, me->woken = 0, me->next = xfx[b].head, xfx[b].head = me;
+    int rc = 0;
+    while (!me->woken && rc != ETIMEDOUT)
+        rc = ts ? pthread_cond_timedwait(&me->cv, &xfx[b].m, &abs) : pthread_cond_wait(&me->cv, &xfx[b].m);
+    if (!me->woken) // timed out: still queued, taken out
+        for (xfx_node **pp = &xfx[b].head; *pp; pp = &(*pp)->next)
+            if (*pp == me) { *pp = me->next; break; }
+    const int woken = me->woken;
+    pthread_mutex_unlock(&xfx[b].m);
+    if (!woken) { errno = ETIMEDOUT; return -1; }
+    return 0;
+}
+static long xfx_wake_op(int *uaddr, int val, int val2, int *uaddr2, int val3) {
+    int op = (val3 >> 28) & 7, cmp = (val3 >> 24) & 15;
+    int oparg = (val3 >> 12) & 0xfff, cmparg = val3 & 0xfff;
+    if (oparg & 0x800) oparg |= ~0xfff;
+    if (cmparg & 0x800) cmparg |= ~0xfff;
+    if ((val3 >> 28) & 8) oparg = 1 << (oparg & 31);
+    int old = __atomic_load_n(uaddr2, __ATOMIC_SEQ_CST), nv;
+    do {
+        switch (op) {
+        case 0: nv = oparg; break;
+        case 1: nv = old + oparg; break;
+        case 2: nv = old | oparg; break;
+        case 3: nv = old & ~oparg; break;
+        default: nv = old ^ oparg; break;
+        }
+    } while (!__atomic_compare_exchange_n(uaddr2, &old, nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    int w = xfx_wake(uaddr, val), pass;
+    switch (cmp) {
+    case 0: pass = old == cmparg; break;
+    case 1: pass = old != cmparg; break;
+    case 2: pass = old < cmparg; break;
+    case 3: pass = old <= cmparg; break;
+    case 4: pass = old > cmparg; break;
+    default: pass = old >= cmparg; break;
+    }
+    if (pass) w += xfx_wake(uaddr2, val2);
+    return w;
+}
+// Each sleeper now (droid_futex_report, while the frames stop): one whose word is no longer what it
+// slept on is a wake that never came
+static void xfx_report(void) {
+    pthread_once(&xfx_once, xfx_init);
+    int n = 0, lost = 0;
+    for (int b = 0; b < XFX_BUCKETS; b++) {
+        pthread_mutex_lock(&xfx[b].m);
+        for (xfx_node *w = xfx[b].head; w; w = w->next) {
+            n++;
+            const int word = __atomic_load_n(w->addr, __ATOMIC_SEQ_CST);
+            if (word != w->val && lost++ < 8)
+                droid_log("futex: an x86 wait on %p sleeps on: word %d, was %d - CHANGED, no wake came", (void *)w->addr, word, w->val);
+        }
+        pthread_mutex_unlock(&xfx[b].m);
+    }
+    droid_log("futex: %d x86 waits asleep now (%d lost)", n, lost);
+}
+static long xfx_futex(int *uaddr, int op, int val, const struct timespec *ts, int *uaddr2, int val3) {
+    pthread_once(&xfx_once, xfx_init);
+    const int cmd = op & 0x7f;
+    switch (cmd) {
+    case 0: case 9: return xfx_wait(uaddr, op, cmd, val, ts);             // WAIT / WAIT_BITSET
+    case 1: case 10: return xfx_wake(uaddr, val);                          // WAKE / WAKE_BITSET
+    case 5: return xfx_wake_op(uaddr, val, (int)(intptr_t)ts, uaddr2, val3); // WAKE_OP
+    case 3: case 4: {                                                      // (CMP_)REQUEUE: all woken
+        if (cmd == 4 && __atomic_load_n(uaddr, __ATOMIC_SEQ_CST) != val3) { errno = EAGAIN; return -1; }
+        int w = xfx_wake(uaddr, 0x7fffffff);
+        if (uaddr2) xfx_wake(uaddr2, 0x7fffffff);
+        return w < val ? w : val;
+    }
+    }
+    droid_log("x86: futex op %d not handled", cmd);
+    errno = ENOSYS;
+    return -1;
+}
+
 int arm_in_sig_handler(void), arm_sig_log_on(void), arm_thread_index(void); // arm_cpu.cpp
 static long arm_futex_real(int *uaddr, int op, int val, const struct timespec *ts, int *uaddr2, int val3);
 static long arm_futex(int *uaddr, int op, int val, const struct timespec *ts, int *uaddr2, int val3) {
@@ -1970,14 +2078,20 @@ static long arm_futex(int *uaddr, int op, int val, const struct timespec *ts, in
     return r;
 }
 static long arm_futex_real(int *uaddr, int op, int val, const struct timespec *ts, int *uaddr2, int val3) {
+    extern int droid_x86_game;
+    if (droid_x86_game) { // (X86Native: its own futex, above; counted only while the frames stop)
+        extern volatile int droid_fx_diag;
+        if (droid_fx_diag) fx_stat_note((op & 0x7f) == 5 ? uaddr2 : uaddr, ((op & 0x7f) == 0 || (op & 0x7f) == 9) ? 0 : 2);
+        const long r = xfx_futex(uaddr, op, val, ts, uaddr2, val3);
+        if (droid_fx_diag && r < 0 && errno == EAGAIN) fx_stat_note(uaddr, 1);
+        return r;
+    }
     pthread_once(&fx_once, fx_setup);
     int cmd = op & 0x7f; // without FUTEX_PRIVATE_FLAG (128) / FUTEX_CLOCK_REALTIME (256)
     static unsigned char seen[16];
     if (cmd < 16 && !__atomic_exchange_n(&seen[cmd], 1, __ATOMIC_RELAXED))
         droid_log("arm: futex op %d first used (flags %#x)", cmd, op & ~0x7f);
     unsigned b = fx_bucket(uaddr);
-    extern int droid_x86_game;
-    if (droid_x86_game) fx_stat_note(cmd == 5 ? uaddr2 : uaddr, (cmd == 0 || cmd == 9) ? 0 : 2);
     if (cmd == 5) return fx_wake_op(uaddr, val, (int)(intptr_t)ts, uaddr2, val3);
     if (cmd == 3 || cmd == 4) { // REQUEUE: wake both; waiters re-check (a spurious wake is allowed)
         int w = fx_wake(b);
@@ -1990,7 +2104,6 @@ static long arm_futex_real(int *uaddr, int op, int val, const struct timespec *t
         pthread_mutex_lock(&fx_lock[b]);
         if (__atomic_load_n(uaddr, __ATOMIC_SEQ_CST) != val) {
             pthread_mutex_unlock(&fx_lock[b]);
-            if (droid_x86_game) fx_stat_note(uaddr, 1);
             errno = EAGAIN;
             return -1;
         }
@@ -2009,7 +2122,6 @@ static long arm_futex_real(int *uaddr, int op, int val, const struct timespec *t
         }
         fx_waiters[b]++;
         arm_sig_wait_futex((int)b);
-        const int seen = droid_x86_game ? fx_seen_put(uaddr, val) : -1;
         int rc;
         if (!ts && sig_first) { // (FUTEX_SIGNAL_FIRST_GAMES) in 100 ms slices: a GC's pause signal
             for (;;) {          // whose kick was missed is still seen within 100 ms
@@ -2047,7 +2159,6 @@ static long arm_futex_real(int *uaddr, int op, int val, const struct timespec *t
             rc = pthread_cond_timedwait(&fx_cond[b], &fx_lock[b], &abs);
         }
         fx_waiters[b]--;
-        fx_seen_drop(seen);
         arm_sig_wait_futex(-1);
         pthread_mutex_unlock(&fx_lock[b]);
         if (rc != ETIMEDOUT && arm_sig_waiting()) {
