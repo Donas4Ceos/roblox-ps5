@@ -999,7 +999,7 @@ void droid_udp_report(void) {
 #define UDP_SHADOWS 320
 typedef struct { int fd; struct sockaddr_storage peer; socklen_t len; } udp_shadow;
 static udp_shadow *shadows[NB_FDS];
-static unsigned char shadow_n[NB_FDS];
+static unsigned short shadow_n[NB_FDS]; // up to UDP_SHADOWS (320): an unsigned char wrapped at 256
 static pthread_mutex_t shadow_lock = PTHREAD_MUTEX_INITIALIZER;
 static int shadow_for(int fd, const struct sockaddr_storage *h, socklen_t hl) { // its fd, or -1
     pthread_mutex_lock(&shadow_lock);
