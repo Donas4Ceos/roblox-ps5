@@ -308,6 +308,13 @@ static int x_dl_iterate_phdr(int (*cb)(x_phdr_info *, size_t, void *), void *dat
     return cb(&i, sizeof i, data);
 }
 
+// bionic's pthread_cleanup_push / pop ({ prev, routine, arg }): the routine is ours to call natively
+typedef struct { void *prev; void (*routine)(void *); void *arg; } x_cleanup;
+static void x_cleanup_push(x_cleanup *c, void (*routine)(void *), void *arg) { c->prev = NULL, c->routine = routine, c->arg = arg; }
+static void x_cleanup_pop(x_cleanup *c, int execute) {
+    if (execute && c->routine) c->routine(c->arg);
+}
+
 #define X(n, f) { n, (void *)(f) }
 static const struct { const char *name; void *fn; } x86_table[] = {
     X("stat", x_stat), X("stat64", x_stat), X("lstat", x_lstat), X("lstat64", x_lstat),
@@ -328,13 +335,18 @@ static const struct { const char *name; void *fn; } x86_table[] = {
     X("getauxval", x_getauxval), X("__system_property_get", x_system_property_get),
     X("__cxa_thread_atexit_impl", x_cxa_thread_atexit_impl), X("dladdr", x_dladdr),
     X("dlopen", x_dlopen), X("dlsym", x_dlsym), X("dl_iterate_phdr", x_dl_iterate_phdr),
+    X("__pthread_cleanup_push", x_cleanup_push), X("__pthread_cleanup_pop", x_cleanup_pop),
 };
 
 void *x86_import(const char *name) {
     for (size_t i = 0; i < sizeof x86_table / sizeof x86_table[0]; i++)
         if (!strcmp(x86_table[i].name, name)) return x86_table[i].fn;
-    void *p = droid_resolve(name);
-    if (!p) p = linux_abi_resolve(name);
+    // linux_abi.c first, android_shim.c's after - the ARM side's order. The other way round, the
+    // pthread_mutex_* came from bionic_shim (the host's, its attribute a pointer) and the
+    // pthread_mutexattr_* from linux_abi (bionic's, an int): pthread_mutex_init read the type 1
+    // as an address (stage 4's trace, 2026-12-11)
+    void *p = linux_abi_resolve(name);
+    if (!p) p = droid_resolve(name);
     return p;
 }
 
