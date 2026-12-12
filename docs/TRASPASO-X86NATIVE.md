@@ -36,6 +36,7 @@ Detalle de cada prueba y arreglo, en orden: `docs/CAMBIOS-FORK.md` (secciones "E
   - `RbxSlowStartup` / `RbxFreshSettings`: desactivan las optimizaciones de carga del Home (`35ca8f3`).
   - `RbxDisconnectOnCursor`: vuelve al desconectado viejo del mando al pasar a cursor (`0ee8067`).
   - `NoRbxHaptics`: apaga la vibración del DualSense en Roblox (`ca730e4`).
+  - `NoRbxHomeSurface`: omite `UpdateSurfaceApp` al volver al Home (`dfa473d`).
 - La librería x86 está en `/data/hydroid/x86/libroblox.so`. El APK en uso es `/data/hydroid/games/roblox-2.749.1427-v2.apks`.
 - No pedirle al usuario que abra Roblox si se puede lanzar desde la PC. Si el usuario está jugando (hay botones del control en el log), no cerrar Roblox sin avisar.
 - Simbolizar `eboot+N`: el ELF del build (`build-title/llvm-pie.elf`) más `0x1350` (main está en 0x401350). Libroblox: `objdump -d` de la .so x86 (offset = `libroblox+0x…`).
@@ -51,7 +52,7 @@ Detalle de cada prueba y arreglo, en orden: `docs/CAMBIOS-FORK.md` (secciones "E
 7. **Bajar** `android.log` y `trace.txt` a `C:\Users\ceos\Documents\PROYECTOS\roblox-ps5-diag\` con el siguiente número: `android-NN-x86nativeNN.log`. El log se acumula entre arranques: tomar solo el último pid.
 8. **Leer** (`grep`): `CRASH`, `STALL`, `RBXCRASH`, `x86: abort`, `kick`/`Disconnect`, `HttpError`, `frames shown for`, `no present for`, `graphics pipeline(s) took`, `futex:`, `x86 prof:`, `onDataModelNotification`, `Joining game`.
 9. **Cerrar** Roblox al terminar (salvo que el usuario juegue) y dejar `tools.txt` como estaba.
-10. **Volver atrás**: renombrar `eboot.bin.<commit>` a `eboot.bin`. La última versión fluida confirmada en PS5 es **`3db0a17`** (respaldada en la consola como `eboot.bin.3db0a17`, 58–60 fps con caché de pipelines en `data_path`).
+10. **Volver atrás**: renombrar `eboot.bin.<commit>` a `eboot.bin`. La última versión fluida confirmada en PS5 es **`dfa473d`** (Home en 1,35 s, Rivals a 59,8–60 fps, `256 fopen` en 4,4–10,5 ms; respaldo previo estable: `eboot.bin.3db0a17`).
 
 ## 4. Archivos clave del modo x86
 
@@ -72,22 +73,17 @@ Detalle de cada prueba y arreglo, en orden: `docs/CAMBIOS-FORK.md` (secciones "E
 
 ## 5. Estado actual (al escribir esto)
 
-**Funciona (confirmado en PS5 hasta `3db0a17`):**
-- Login, Home, entrar a experiencias y teleport a **58–60 fps** sostenidos (`285–300` frames por ventana de 5 s).
-- **Caché de pipelines Vulkan persistente** (`cc7862e` + `3db0a17`): fusiona las cachés del juego en `data_path` (`/data/android-fast/games/com.roblox.client/vk_pipeline_cache.bin`, `774–822 KB` cargados desde el arranque; 0–1 compilaciones ≥100 ms por partida).
-- Vigilante de frames sin amplificar micro-tirones (`cc7862e`: diagnóstico pesado solo desde ≥3 s sin present).
-- Sin kicks por "corrupted files" (`e35f958`) ni crashes en partidas largas.
-
-**Implementado, compilado y pendiente de probar en PS5 (`build-ca730e4/eboot.bin`, `73,183,401` bytes, `486` imports):**
-1. **Carga rápida del Home (`35ca8f3`):** desactiva `FFlagSlowDownRendering` (quitaba 10 s a 1 fps al arrancar) y reutiliza `client_settings.json` local (<6 h, con refresco en segundo plano tras 5 s si tiene >30 min).
-2. **Control al volver de un juego al Home (`0ee8067`):** `rbx_gp_switch(0)` ya no desconecta el mando en Roblox al pasar a cursor, `rbx_gp_home_return()` suprime el resync espurio por `Client:Disconnect` durante 10 s tras `returnToLuaApp`, y los resyncs reales usan pausa de 150 ms entre disconnect y connect.
-3. **Sin sonido al cambiar de juego (`ca730e4`):** `AAudioStream_close()` ahora llama a `sceAudioOutClose(s->port)`, evitando agotar el límite de 8 puertos `MAIN` de `libSceAudioOut` en PS5 al abrir una segunda experiencia.
-4. **Tirones en juegos pesados como «Roba un huevo» `placeId:107778070777162` (`ca730e4`):** `/proc/self/{status,stat,statm}` y `/proc/meminfo` se sirven 100 % en memoria (`droid_proc_mem` + pool `procfile`, eliminando los picos de `4.0–10.3 s` en `256 fopen` por `fdopen()` contra el candado global de stdio de libc); `mc_writer` y `log_fd` pasan a `open`/`write`/`close` POSIX (flush de log cada 250 ms fuera de `SyncLog` y `droid_log_detail = 0` tras 90 s).
-5. **Vibración del mando DualSense en Roblox (`ca730e4`, solo fork):** `droid_pad_rumble_motors(large, small, ms)` + suscripción a `HapticProtocol` (`SupportsHaptics`, `GetMotors`, `UpdateSingletonVibration`, `SetMotorState`) vía `MessageBus` y `nativeUpdateMobileHapticsState(true, ...)` + `com.roblox.client` en `VIBRATOR_GAMES`.
+**Funciona (confirmado en PS5 en `dfa473d`, `pid 499`):**
+- **Home rápido (`35ca8f3` + `dfa473d`):** `APP_READY (Home)` en **1,35 s** (primer cuadro Vulkan en **2,8 s**) gracias al override local `files/exe/ClientSettings/ClientAppSettings.json` (`FFlagSlowDownRendering=False`, `FLogUserInputProfile=0`) que impide que `flag_cache.dat` reactive el throttle de 10 s.
+- **Rivals y Home a 58–60 fps sostenidos:** `280–299/300` cuadros por 5 s en Rivals (`placeId:17625359962`) y `300/300` (60,0 fps clavados) en el Home incluso tras salir de una partida (`UpdateSurfaceApp` en `dfa473d` eliminó la caída a ~5 fps).
+- **Sin picos de `fopen` (`ca730e4` + `dfa473d`):** todos los `/proc` chicos (incluido `/proc/self/oom_score`) se sirven en memoria sin `fdopen()`, bajando `256 fopen` de 40–60 ms (con picos de 1,5–10,3 s) a **4,4–10,5 ms** (`the console's fopen 0.0 ms`).
+- **Audio sin fuga de puertos (`ca730e4`):** `AAudioStream_close()` cierra `sceAudioOutClose(s->port)`; los puertos `0x20000000`/`0x20000001` se reutilizan al abrir nuevos streams.
+- **Vibración DualSense en Roblox (`ca730e4`, solo fork):** inicializa limpio (`DualSense haptics ready`) y `HapticSingletonCb` ya recibió llamadas al entrar a Rivals (falta confirmar sensación táctil en varios juegos).
+- **Caché de pipelines Vulkan persistente** (`cc7862e` + `3db0a17`) y sin kicks por "corrupted files" (`e35f958`).
 
 **Problemas abiertos, por prioridad:**
 
-1. **Validar en la PS5 la build `ca730e4`** (la consola estaba en reposo al compilar): medir arranque del Home, control tras volver al Home, sonido al pasar a un segundo juego, tirones/`256 fopen` en «Roba un huevo» y vibración DualSense (`roblox: DualSense haptics ready`, `roblox: haptic ...` en `android-54-x86native36-ca730e4.log`).
+1. **Mando sin respuesta en el Home tras salir de un juego (`returnToLuaApp`):** aunque `UpdateSurfaceApp` (`dfa473d`) ya mantiene el Home a 60 fps y el cursor con touchpad funciona, los botones/D-pad del mando no mueven la selección en `LuaApp` al volver de una experiencia. Pistas pendientes: probar `UpdateSurfaceApp` *antes* de `rbx_gp_connect()`, revisar si `GuiService.SelectedCoreObject` pierde el foco (keycode `109` / `ButtonSelect` está interceptado por el modo cursor), y comparar qué diferencia la ruta de `nativeGamepadButtonEvent` vs `nativePassMouseMove` en `LuaApp`.
 2. **Atasco intermitente al arrancar** (pasa en ~1 de cada 2–3 arranques; reabrir lo esquiva).
    - Login y Home bien (APP_READY ~2 s). Después de `[_UniversalAppPatch] … Stop otaPollingTimer` (~17 s), la app de Lua no avanza a `APP_READY(ExperienceDetail)` y el juego dibuja 0 frames.
    - El hilo que presenta duerme en `libroblox+0x2c38a26` (futex `WAIT_BITSET|PRIVATE`, op 137) sobre una palabra que solo sube 1 vez por segundo, despertado por un único worker (`…4f6c0`) a ritmo de reloj.
@@ -135,6 +131,7 @@ En orden (los detalles están en CAMBIOS-FORK.md):
 - Arranque rápido del Home (`FFlagSlowDownRendering=False` + caché local de `client_settings.json`): `35ca8f3`.
 - Mando al volver al Home (no desconectar en modo cursor + suprimir resync espurio en `returnToLuaApp` + resync en dos pasos): `0ee8067`.
 - Sonido en segundas partidas (`sceAudioOutClose` en `AAudioStream_close`), `/proc` en memoria + `mc_writer`/`log_fd` POSIX contra tirones de `fopen`, y vibración DualSense en Roblox (`HapticProtocol` + `nativeUpdateMobileHapticsState`, solo fork): `ca730e4`.
+- Override `ClientAppSettings.json` (Home en 1,35 s), `UpdateSurfaceApp` al volver al Home (60 fps sin caída a 5 fps), `/proc/self/oom_score` en memoria (`256 fopen`: 4,4–10,5 ms) y limpieza de `RbxInputTrace`: `dfa473d`.
 
 ## 8. Cómo documentar
 
@@ -142,12 +139,8 @@ Seguir `docs/PAUTA-DOCUMENTACION.md` (dónde, con qué formato y qué decirle al
 
 ## 9. Siguientes pasos sugeridos
 
-1. Subir `C:\Users\ceos\Documents\PROYECTOS\roblox-ps5-diag\build-ca730e4\eboot.bin` a `/data/homebrew/PPSA26384/` (conservando `eboot.bin.3db0a17`) en cuanto la PS5 salga de reposo y verificar en `android-54-x86native36-ca730e4.log`:
-   - Tiempo hasta el Home a 60 fps (`35ca8f3`).
-   - Navegación con el mando tras salir de un juego al Home (`0ee8067`).
-   - Sonido al pasar a un segundo juego como «Roba un huevo» (`ca730e4`, sin agotar puertos `sceAudioOut`).
-   - Eliminación de picos `files: 256 fopen: >1000 ms` y tirones en juegos pesados (`ca730e4`).
-   - Vibración DualSense (`roblox: DualSense haptics ready` y `roblox: haptic ...` en el log, `ca730e4`).
+1. Arreglar la navegación del mando en el Home al volver de un juego (`returnToLuaApp`): el Home ya se queda a 60 fps y el cursor responde, falta que el D-pad/stick vuelva a mover la selección en `LuaApp`.
+2. Confirmar con el usuario sensación de vibración DualSense y sonido al pasar a un segundo juego pesado («Roba un huevo») en `dfa473d`.
 2. Atasco intermitente del arranque: buscar qué espera la parte Lua (ver sección 5, punto 2).
 3. Teclado (`sceImeDialog`) y estabilidad en partidas largas (15–30 min, varios cambios de juego).
 4. Opcional: evaluar esperas nativas del kernel (`_umtx_op`) en lugar del futex con mutex/cond si siguen apareciendo caídas de CPU/futex en juegos muy pesados.
