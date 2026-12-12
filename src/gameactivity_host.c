@@ -822,7 +822,6 @@ static void rbx_gp_release_all(void) {
     rbx_gp_motion(&z);
 }
 static volatile int64_t rbx_gp_rejoin_at; // when a teleport / server disconnect was seen (0: none)
-static volatile int64_t rbx_gp_home_at;   // when returnToLuaApp / onLuaAppDidReturn was seen (0: none)
 static int64_t rbx_gp_reconn_at;          // step 2 of resync: reconnect after async DisconnectTask finishes
 static const char *rbx_gp_reconn_why;
 static void rbx_gp_resync(void);
@@ -1011,20 +1010,34 @@ static void rbx_gp_tick(void) {
 // controller that dropped and came back (app_main.c: droid_pad_epoch) is a new device to it. Either
 // way the pad is announced again in two steps (disconnect, wait 150 ms for Roblox's async
 // DisconnectTask on the DataModel to finish, then connect), on the first input 1.5 s after the
-// event. Returning to Home (returnToLuaApp) also logs Client:Disconnect while tearing down the old
-// game, so rbx_gp_home_return() suppresses that spurious resync — Roblox's setDataModel(LuaApp)
-// already re-attaches the connected pad.
+// event. Returning to Home (returnToLuaApp) needs it too: without it the Home ignored the pad's
+// buttons and Roblox dropped to ~5 fps after 30 s (ca730e4, pid 132: 0ee8067 had suppressed it).
 extern int droid_pad_epoch; // app_main.c
-void rbx_gp_rejoin(void) {
-    const int64_t t = now_ms_i();
-    if (rbx_gp_home_at && t - rbx_gp_home_at < 10000) return;
-    rbx_gp_rejoin_at = t;
-}
+void rbx_gp_rejoin(void) { rbx_gp_rejoin_at = now_ms_i(); }
+static volatile int rbx_home_refocus; // a return to Home not yet followed by UpdateSurfaceApp
 void rbx_gp_home_return(void) {
-    rbx_gp_home_at = now_ms_i();
-    rbx_gp_rejoin_at = 0;
+    rbx_gp_rejoin_at = now_ms_i();
     rbx_gp_post_home_log = 8;
+    rbx_home_refocus = 1;
     rbx_haptics_stop();
+}
+// After leaving a game the Home took no input at all, pad or cursor, although the events reached Roblox
+// (pid 140-142). On Android the game's view goes away, the Home's SurfaceView gets surfaceChanged again and
+// di/f.I gives the Home its surface back (nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams); the host
+// only did that at boot. Done here on the input thread. tools.txt "NoRbxHomeSurface" skips it.
+static void *ga_surface_obj;
+static void rbx_home_refocus_now(void) {
+    rbx_home_refocus = 0;
+    extern int droid_tool(const char *name);
+    if (droid_tool("NoRbxHomeSurface")) return;
+    typedef void (*upd_fn)(void *, void *, void *, void *);
+    void *java_rbx_platform_params(void);
+    upd_fn upd = (upd_fn)so_sym(game, "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams");
+    if (!upd || !ga_surface_obj) return;
+    static char *ngl_cls;
+    if (!ngl_cls) ngl_cls = strdup("com/roblox/engine/jni/NativeGLInterface");
+    upd(env, ngl_cls, ga_surface_obj, java_rbx_platform_params());
+    droid_log("roblox: the Home's surface given back after leaving a game (UpdateSurfaceApp)");
 }
 static void rbx_gp_resync(void) {
     static int epoch_seen;
@@ -1035,6 +1048,7 @@ static void rbx_gp_resync(void) {
         rbx_gp_connect();
         droid_log("roblox: gamepad announced again (%s)", rbx_gp_reconn_why ? rbx_gp_reconn_why : "resync");
         rbx_gp_reconn_why = NULL;
+        if (rbx_home_refocus) rbx_home_refocus_now();
         return;
     }
     const int64_t at = rbx_gp_rejoin_at;
@@ -1055,6 +1069,7 @@ static void rbx_gp_resync(void) {
     }
     rbx_gp_connect();
     droid_log("roblox: gamepad announced again (%s)", teleported ? "teleport / new server" : "the controller came back");
+    if (rbx_home_refocus) rbx_home_refocus_now();
 }
 // in gamepad mode: 1 = the event was Roblox's gamepad's
 static int rbx_gp_input(const droid_input_event *e) {
@@ -1205,7 +1220,6 @@ static void tap_tick(int look) {
 // Roblox: what its Java side does after the activity is up (ei/f, "ASMA": the app shell), in the order it does it:
 // the client settings (the flags the app downloads: AndroidApp), nativeGameGlobalInit, the data model, then the
 // Lua app that is the home screen. Without these the library only polls its looper and draws nothing.
-static void *ga_surface_obj;
 void *gameactivity_surface_object(void) { return ga_surface_obj; } // java_layer.c: StartAppParams.surface()
 static int rbx_settings_write_atomic(const char *path, const char *data, size_t len) {
     char tmp[520];
@@ -1334,6 +1348,24 @@ static char *rbx_client_settings(void) {
     // FFlagSlowDownRendering=True throttles RenderJob to 1 fps for 10 s at startup until the safety
     // timeout fires ("startup throttle safety timeout triggered"), making Home take ~13-16 s to load
     // instead of ~4-5 s. tools.txt "RbxSlowStartup": keep Roblox's server value.
+    // Roblox's own flag cache (cache/cache/flag_cache.dat) is applied after these settings and puts
+    // the server's True back, so the flag also goes in files/exe/ClientSettings/ClientAppSettings.json,
+    // the local override file Roblox reads last.
+    {
+        char dir[500], path[560];
+        snprintf(dir, sizeof(dir), "%s/files/exe", game_data_dir);
+        mkdir(dir, 0777);
+        snprintf(dir, sizeof(dir), "%s/files/exe/ClientSettings", game_data_dir);
+        mkdir(dir, 0777);
+        snprintf(path, sizeof(path), "%s/ClientAppSettings.json", dir);
+        if (droid_tool("RbxSlowStartup")) unlink(path);
+        else {
+            // FLogUserInputProfile "0" clears any "6" left in Roblox's flag_cache.dat by earlier input-log runs.
+            const char *over = "{\"FFlagSlowDownRendering\":\"False\",\"FLogUserInputProfile\":\"0\"}";
+            droid_log("roblox: %s written (%s)", path,
+                      rbx_settings_write_atomic(path, over, strlen(over)) == 0 ? "ok" : "FAILED");
+        }
+    }
     if (json && !droid_tool("RbxSlowStartup")) {
         json = rbx_json_set_flag(json, "FFlagSlowDownRendering", "False");
         droid_log("roblox: FFlagSlowDownRendering=False (no 10 s startup throttle)");

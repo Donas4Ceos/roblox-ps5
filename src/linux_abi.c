@@ -1146,7 +1146,9 @@ int droid_proc_mem(const char *path, char *out, size_t cap, size_t *len) {
     if (!path || !out || cap < 2 || !len || strncmp(path, "/proc/", 6) != 0 || getenv("DROID_PC_PROC")) return 0;
     const char *f = path + 6;
     if (strncmp(f, "self/", 5) == 0) f += 5;
-    else if (strcmp(path, "/proc/meminfo") != 0) {
+    else if (strcmp(path, "/proc/meminfo") != 0 && strcmp(path, "/proc/cpuinfo") != 0 &&
+             strcmp(path, "/proc/version") != 0 && strcmp(f, "sys/vm/overcommit_memory") != 0 &&
+             strcmp(f, "sys/kernel/randomize_va_space") != 0 && strstr(f, "cpufreq/stats/time_in_state") == NULL) {
         char *end;
         long pid = strtol(f, &end, 10);
         if (end != f && *end == '/' && pid == getpid()) f = end + 1;
@@ -1154,9 +1156,16 @@ int droid_proc_mem(const char *path, char *out, size_t cap, size_t *len) {
     }
     size_t (*make)(char *, size_t) = NULL;
     if (strcmp(path, "/proc/meminfo") == 0) make = proc_meminfo, f = "meminfo";
+    else if (strcmp(path, "/proc/cpuinfo") == 0) make = proc_cpuinfo, f = "cpuinfo";
+    else if (strcmp(path, "/proc/version") == 0) make = proc_version, f = "version";
     else if (strcmp(f, "status") == 0) make = proc_status;
     else if (strcmp(f, "stat") == 0) make = proc_stat_line;
     else if (strcmp(f, "statm") == 0) make = proc_statm;
+    else if (strcmp(f, "oom_score") == 0 || strcmp(f, "oom_score_adj") == 0) make = proc_oom_score;
+    else if (strcmp(f, "cmdline") == 0) make = proc_cmdline;
+    else if (strcmp(f, "sys/vm/overcommit_memory") == 0) make = proc_overcommit;
+    else if (strcmp(f, "sys/kernel/randomize_va_space") == 0) make = proc_rndva;
+    else if (strstr(f, "cpufreq/stats/time_in_state") != NULL) make = proc_time_in_state, f = "time_in_state";
     else return 0;
     size_t n = 0;
     if (!proc_cache_copy(f, out, cap - 1, &n)) {
