@@ -742,6 +742,7 @@ static void rbx_haptics_tick(void) {
     pthread_mutex_unlock(&rbx_hap_lock);
 }
 
+static void rbx_capture_lua_dm(void);
 static void rbx_gp_connect(void) {
     if (rbx_gp_up || rbx_gp_bad) return;
     static const char *names[6] = { "nativeGamepadConnectEventWithGamepadType", "nativeSetGamepadSupportedKeyWithGamepadType",
@@ -774,6 +775,7 @@ static void rbx_gp_connect(void) {
     rbx_gp_up = 1;
     droid_log("roblox: gamepad connected (id %d, type %d): 14 keys, 8 axes", RBX_GP_DEV, RBX_GP_TYPE);
     rbx_haptics_init();
+    rbx_capture_lua_dm();
 }
 static volatile int rbx_gp_post_home_log; // log a few events after returning to Home
 static void rbx_gp_button(int key, int down) {
@@ -824,7 +826,9 @@ static void rbx_gp_release_all(void) {
 static volatile int64_t rbx_gp_rejoin_at; // when a teleport / server disconnect was seen (0: none)
 static int64_t rbx_gp_reconn_at;          // step 2 of resync: reconnect after async DisconnectTask finishes
 static const char *rbx_gp_reconn_why;
+static volatile int64_t rbx_home_return_at;
 static void rbx_gp_resync(void);
+static void rbx_home_rebind_tick(void);
 static void rbx_gp_switch(int to_gamepad) {
     if (to_gamepad) {
         ga_click = ga_cross = ga_r2 = 0; // the cursor's finger lets go
@@ -984,6 +988,7 @@ static void rbx_remote_tick(void) {
 
 static void rbx_gp_tick(void) {
     rbx_haptics_tick();
+    if (rbx_home_return_at) rbx_home_rebind_tick();
     if (rbx_gp_reconn_at) rbx_gp_resync();
     static int off = -1;
     if (off < 0) {
@@ -1013,31 +1018,84 @@ static void rbx_gp_tick(void) {
 // event. Returning to Home (returnToLuaApp) needs it too: without it the Home ignored the pad's
 // buttons and Roblox dropped to ~5 fps after 30 s (ca730e4, pid 132: 0ee8067 had suppressed it).
 extern int droid_pad_epoch; // app_main.c
-void rbx_gp_rejoin(void) { rbx_gp_rejoin_at = now_ms_i(); }
-static volatile int rbx_home_refocus; // a return to Home not yet followed by UpdateSurfaceApp
-void rbx_gp_home_return(void) {
-    rbx_gp_rejoin_at = now_ms_i();
-    rbx_gp_post_home_log = 8;
-    rbx_home_refocus = 1;
+void rbx_gp_rejoin(void) { if (!rbx_home_return_at) rbx_gp_rejoin_at = now_ms_i(); }
+// Returning from a game to Home (pid 499, 501):
+// Entering a UGC game switches UserInputAndroid (libroblox 2.749.1427 x86-64: ui4 @ +0x74e8520) from the
+// LuaApp Home DataModel to the game's DataModel. On returnToLuaApp, the game's DataModel is destroyed
+// (ctrl+8 strong count -> -1), leaving ui4->dataModel (+0x1370/+0x1378) expired so BOTH clicks and gamepad
+// events are silently dropped. Capture LuaApp's DataModel at boot, and after onLuaAppDidReturn() wait until
+// the old game DataModel has finished expiring (strong < 0) before rebinding ui4 (+ Input2) to LuaApp and
+// re-announcing the gamepad. Guarded by exact symbol distance so future Roblox builds skip cleanly.
+static void *rbx_lua_dm, *rbx_lua_ctrl;
+static char *rbx_x86_2749_base(void) {
+    extern int droid_x86_game;
+    if (!droid_x86_game || !game) return NULL;
+    char *jni = (char *)so_sym(game, "JNI_OnLoad");
+    char *gpc = (char *)so_sym(game, "Java_com_roblox_engine_jni_NativeInputInterface_nativeGamepadConnectEventWithGamepadType");
+    if (!jni || !gpc || (gpc - jni) != (0x2cb6cc9 - 0x1fef447)) return NULL;
+    return jni - 0x1fef447;
+}
+static void rbx_capture_lua_dm(void) {
+    if (rbx_lua_dm) return;
+    char *base = rbx_x86_2749_base();
+    if (!base) return;
+    char *ui4 = base + 0x74e8520;
+    void *dm4 = *(void **)(ui4 + 0x1370);
+    void *c4 = *(void **)(ui4 + 0x1378);
+    if (dm4 && c4 && *(int64_t *)((char *)c4 + 8) >= 0) {
+        rbx_lua_dm = dm4;
+        rbx_lua_ctrl = c4;
+    }
+}
+void rbx_gp_home_leave(void) {
     rbx_haptics_stop();
 }
-// After leaving a game the Home took no input at all, pad or cursor, although the events reached Roblox
-// (pid 140-142). On Android the game's view goes away, the Home's SurfaceView gets surfaceChanged again and
-// di/f.I gives the Home its surface back (nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams); the host
-// only did that at boot. Done here on the input thread. tools.txt "NoRbxHomeSurface" skips it.
-static void *ga_surface_obj;
-static void rbx_home_refocus_now(void) {
-    rbx_home_refocus = 0;
-    extern int droid_tool(const char *name);
-    if (droid_tool("NoRbxHomeSurface")) return;
-    typedef void (*upd_fn)(void *, void *, void *, void *);
-    void *java_rbx_platform_params(void);
-    upd_fn upd = (upd_fn)so_sym(game, "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams");
-    if (!upd || !ga_surface_obj) return;
-    static char *ngl_cls;
-    if (!ngl_cls) ngl_cls = strdup("com/roblox/engine/jni/NativeGLInterface");
-    upd(env, ngl_cls, ga_surface_obj, java_rbx_platform_params());
-    droid_log("roblox: the Home's surface given back after leaving a game (UpdateSurfaceApp)");
+void rbx_gp_home_return(void) {
+    rbx_haptics_stop();
+    rbx_home_return_at = now_ms_i();
+    rbx_gp_rejoin_at = 0; // handled cleanly by rbx_home_rebind_tick() once old DM expires
+    rbx_gp_post_home_log = 8;
+}
+static void rbx_home_rebind_tick(void) {
+    const int64_t at = rbx_home_return_at;
+    if (!at) return;
+    const int64_t t = now_ms_i();
+    if (t - at < 300) return; // let onLuaAppDidReturn finish switching stage
+    char *base = rbx_x86_2749_base();
+    if (!base || !rbx_lua_dm || !rbx_lua_ctrl) { rbx_home_return_at = 0; return; }
+    char *ui4 = base + 0x74e8520;
+    void *dm4 = *(void **)(ui4 + 0x1370);
+    void *c4 = *(void **)(ui4 + 0x1378);
+    int64_t s4 = c4 ? *(int64_t *)((char *)c4 + 8) : -1;
+    // Wait until the exited game DataModel has actually expired (s4 < 0), or up to 5 s safety fallback.
+    if (dm4 == rbx_lua_dm && s4 >= 0) { rbx_home_return_at = 0; return; }
+    if (s4 >= 0 && t - at < 5000) return;
+    rbx_home_return_at = 0;
+    if (*(int64_t *)((char *)rbx_lua_ctrl + 8) < 0) return;
+    typedef void (*set_dm_fn)(void *, void *);
+    typedef void *(*get_in2_fn)(int);
+    typedef void (*set_dm2_fn)(void *, void *);
+    ((set_dm_fn)(base + 0x22f16c2))(ui4, rbx_lua_dm);
+    void *in2 = ((get_in2_fn)(base + 0x212d380))(4);
+    if (in2) {
+        void *sp[2] = { rbx_lua_dm, rbx_lua_ctrl };
+        __atomic_add_fetch((int64_t *)((char *)rbx_lua_ctrl + 8), 1, __ATOMIC_RELAXED);
+        ((set_dm2_fn)(base + 0x22f3608))(in2, sp);
+        __atomic_sub_fetch((int64_t *)((char *)rbx_lua_ctrl + 8), 1, __ATOMIC_ACQ_REL);
+    }
+    droid_log("roblox: UserInput rebound to Home LuaApp DataModel %p (was %p, strong %lld)",
+              rbx_lua_dm, dm4, (long long)s4);
+    // Re-announce the gamepad after the async setDataModel task runs on LuaApp
+    if (!rbx_gp_bad) {
+        if (rbx_gp_up) {
+            rbx_gp_release_all();
+            const uint64_t xr[3] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, RBX_GP_DEV };
+            rbx_call(rbx_gp_fn[5], xr, 3, NULL, 0);
+            rbx_gp_up = 0;
+        }
+        rbx_gp_reconn_at = t + 200;
+        rbx_gp_reconn_why = "return to Home";
+    }
 }
 static void rbx_gp_resync(void) {
     static int epoch_seen;
@@ -1048,9 +1106,9 @@ static void rbx_gp_resync(void) {
         rbx_gp_connect();
         droid_log("roblox: gamepad announced again (%s)", rbx_gp_reconn_why ? rbx_gp_reconn_why : "resync");
         rbx_gp_reconn_why = NULL;
-        if (rbx_home_refocus) rbx_home_refocus_now();
         return;
     }
+    if (rbx_home_return_at) return; // Home return owns the resync until old DM finishes expiring
     const int64_t at = rbx_gp_rejoin_at;
     const int epoch = droid_pad_epoch;
     const int teleported = at && t - at >= 1500;
@@ -1069,7 +1127,6 @@ static void rbx_gp_resync(void) {
     }
     rbx_gp_connect();
     droid_log("roblox: gamepad announced again (%s)", teleported ? "teleport / new server" : "the controller came back");
-    if (rbx_home_refocus) rbx_home_refocus_now();
 }
 // in gamepad mode: 1 = the event was Roblox's gamepad's
 static int rbx_gp_input(const droid_input_event *e) {
@@ -1220,6 +1277,7 @@ static void tap_tick(int look) {
 // Roblox: what its Java side does after the activity is up (ei/f, "ASMA": the app shell), in the order it does it:
 // the client settings (the flags the app downloads: AndroidApp), nativeGameGlobalInit, the data model, then the
 // Lua app that is the home screen. Without these the library only polls its looper and draws nothing.
+static void *ga_surface_obj;
 void *gameactivity_surface_object(void) { return ga_surface_obj; } // java_layer.c: StartAppParams.surface()
 static int rbx_settings_write_atomic(const char *path, const char *data, size_t len) {
     char tmp[520];
@@ -1361,14 +1419,18 @@ static char *rbx_client_settings(void) {
         if (droid_tool("RbxSlowStartup")) unlink(path);
         else {
             // FLogUserInputProfile "0" clears any "6" left in Roblox's flag_cache.dat by earlier input-log runs.
-            const char *over = "{\"FFlagSlowDownRendering\":\"False\",\"FLogUserInputProfile\":\"0\"}";
+            // FFlagEnableSeamlessForceOTAUpdate2 "False" prevents launchUGCGame(stage:LuaApp) from calling
+            // pauseLuaAppAndDestroyIfNeeded(destroySurfaceView=true) on the 2nd game, which tore down the
+            // Vulkan RenderView/device (76 s shadercachevk write + RenderJob stall after recreating RenderView[2]).
+            const char *over = "{\"FFlagSlowDownRendering\":\"False\",\"FLogUserInputProfile\":\"0\",\"FFlagEnableSeamlessForceOTAUpdate2\":\"False\"}";
             droid_log("roblox: %s written (%s)", path,
                       rbx_settings_write_atomic(path, over, strlen(over)) == 0 ? "ok" : "FAILED");
         }
     }
     if (json && !droid_tool("RbxSlowStartup")) {
         json = rbx_json_set_flag(json, "FFlagSlowDownRendering", "False");
-        droid_log("roblox: FFlagSlowDownRendering=False (no 10 s startup throttle)");
+        json = rbx_json_set_flag(json, "FFlagEnableSeamlessForceOTAUpdate2", "False");
+        droid_log("roblox: FFlagSlowDownRendering=False, FFlagEnableSeamlessForceOTAUpdate2=False");
     }
     // tools.txt "RbxFLog": Roblox's own log categories on (FLog levels are fast flags: put them in the settings it gets)
     if (json && droid_tool("RbxFLog")) {

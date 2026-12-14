@@ -53,6 +53,22 @@ static int is_std(FILE *f) {
     return (char *)f >= (char *)bionic_sF && (char *)f < (char *)bionic_sF + sizeof(bionic_sF);
 }
 
+// Discard sink FILE* for Roblox's per-line flushed .log files (files/appData/logs/*.log).
+// Every log line in libroblox calls fputs + fputs("\n") + fflush(fp); on PS5 each synchronous
+// disk flush to /data/android-fast takes ~950-960 ms (38 s freeze on a 5v5 teleport ->
+// Disconnect 279, plus ~1 s hitches during gameplay). Roblox already emits every line via
+// __android_log_print -> android.log (off-thread), so the duplicate .log file is redundant.
+static char bionic_sink[BIONIC_FILE_SIZE];
+static int is_sink(const void *f) { return f == (const void *)bionic_sink; }
+static int is_rbx_log_write(const char *disk, const char *mode) {
+    if (!disk || !mode || (!strchr(mode, 'w') && !strchr(mode, 'a')) || strchr(mode, '+')) return 0;
+    static int rbx = -1;
+    if (rbx < 0) rbx = droid_game_in("com.roblox.") != 0;
+    if (!rbx) return 0;
+    const size_t l = strlen(disk);
+    return l > 4 && !strcmp(disk + l - 4, ".log") && strstr(disk, "/files/appData/logs/") != NULL;
+}
+
 static int std_index(FILE *f) {
     return (int)(((char *)f - bionic_sF[0]) / BIONIC_FILE_SIZE);
 }
@@ -338,6 +354,10 @@ static int mc_scope(const char *disk) { // 1: cache/wob (as before), 2: a downlo
     const size_t l = strlen(disk);
     if (strstr(disk, "/files/appData/") && l > 4 && !strcmp(disk + l - 4, ".tmp")) return 2;
     if (l > 16 && !strcmp(disk + l - 16, "/appStorage.json") && strstr(disk, "/files/appData/")) return 3;
+    // frm.cfg (787 ms fopen) and shadercachevk-<ptr>-<pid>.bin (952 ms fopen + 76.6 s fwrite on RenderView destroy):
+    // buffer in memory and flush to disk off the game's threads via mc_writer.
+    if (l > 8 && !strcmp(disk + l - 8, "/frm.cfg") && strstr(disk, "/files/appData/")) return 3;
+    if (strstr(disk, "/cache/shadercachevk-") && l > 4 && !strcmp(disk + l - 4, ".bin")) return 2;
     return 0;
 }
 // an entry by its path, or by its file name for the kept ones (the path may have gone through
@@ -775,6 +795,7 @@ static int64_t vf_tell(vfile_ro *v) {
 }
 
 static int b_fseek(FILE *f, long off, int whence) {
+    if (is_sink(f)) return 0;
     if (pf_owns(f)) {
         procfile *p = (procfile *)f;
         const long at = whence == SEEK_SET ? off : whence == SEEK_CUR ? (long)p->pos + off
@@ -802,11 +823,13 @@ static int b_fseek(FILE *f, long off, int whence) {
 }
 static int b_fseeko(FILE *f, off_t off, int whence) { return b_fseek(f, (long)off, whence); }
 static long b_ftell(FILE *f) {
+    if (is_sink(f)) return 0;
     return pf_owns(f) ? (long)((procfile *)f)->pos : mc_owns(f) ? (long)mc_of(f)->pos
            : vf_owns(f) ? (long)vf_tell((vfile_ro *)f) : ftell(f);
 }
 static off_t b_ftello(FILE *f) { return (off_t)b_ftell(f); }
 static void b_rewind(FILE *f) {
+    if (is_sink(f)) return;
     if (pf_owns(f)) {
         procfile *p = (procfile *)f;
         p->pos = 0;
@@ -830,6 +853,7 @@ static void b_rewind(FILE *f) {
     v->err = 0;
 }
 static int b_feof(FILE *f) {
+    if (is_sink(f)) return 1;
     if (pf_owns(f)) return ((const procfile *)f)->eof;
     if (mc_owns(f)) {
         const memfile *m = mc_of(f);
@@ -838,10 +862,12 @@ static int b_feof(FILE *f) {
     return vf_owns(f) ? ((vfile_ro *)f)->eof : feof(f);
 }
 static int b_ferror(FILE *f) {
+    if (is_sink(f)) return 0;
     return pf_owns(f) ? ((const procfile *)f)->err : mc_owns(f) ? mc_of(f)->err
            : vf_owns(f) ? ((vfile_ro *)f)->err : ferror(f);
 }
 static int b_fgetc(FILE *f) {
+    if (is_sink(f)) return EOF;
     if (pf_owns(f)) return pf_getc_one((procfile *)f);
     if (mc_owns(f)) {
         memfile *m = mc_of(f);
@@ -862,6 +888,7 @@ static int b_fgetc(FILE *f) {
     return r == 1 ? c : EOF;
 }
 static int b_ungetc(int c, FILE *f) {
+    if (is_sink(f)) return EOF;
     if (pf_owns(f)) {
         procfile *p = (procfile *)f;
         if (c == EOF) return EOF;
@@ -888,6 +915,7 @@ static int b_ungetc(int c, FILE *f) {
     return (unsigned char)c;
 }
 static char *b_fgets(char *s, int n, FILE *f) {
+    if (is_sink(f)) return NULL;
     if (pf_owns(f)) {
         procfile *p = (procfile *)f;
         if (n <= 0) return NULL;
@@ -933,6 +961,7 @@ static char *b_fgets(char *s, int n, FILE *f) {
 }
 
 static int b_vfprintf(FILE *f, const char *fmt, va_list ap) {
+    if (is_sink(f)) return vsnprintf(NULL, 0, fmt, ap);
     if (vf_owns(f)) {
         errno = EBADF;
         return -1;
@@ -953,6 +982,7 @@ static int b_fprintf(FILE *f, const char *fmt, ...) {
 }
 
 static int b_fputs(const char *s, FILE *f) {
+    if (is_sink(f)) return 0;
     if (vf_owns(f)) {
         errno = EBADF;
         return EOF;
@@ -963,6 +993,7 @@ static int b_fputs(const char *s, FILE *f) {
 }
 
 static int b_fputc(int c, FILE *f) {
+    if (is_sink(f)) return (unsigned char)c;
     if (mc_owns(f)) {
         memfile *m = mc_of(f);
         if (!mc_grow(m, m->pos + 1)) {
@@ -985,6 +1016,7 @@ static int b_fputc(int c, FILE *f) {
 }
 
 static size_t b_fwrite(const void *p, size_t size, size_t n, FILE *f) {
+    if (is_sink(f)) return n;
     if (mc_owns(f)) {
         memfile *m = mc_of(f);
         const size_t bytes = size * n;
@@ -1010,25 +1042,34 @@ static size_t b_fwrite(const void *p, size_t size, size_t n, FILE *f) {
 }
 
 static int b_fflush(FILE *f) {
-    if (!f || is_std(f) || pf_owns(f) || vf_owns(f) || mc_owns(f)) return 0; // (ya esta escrito: en memoria)
-    return fflush(f);
+    if (!f || is_std(f) || is_sink(f) || pf_owns(f) || vf_owns(f) || mc_owns(f)) return 0; // (ya esta escrito: en memoria)
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    const int r = fflush(f);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    const double ms = (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6;
+    static int slow_told;
+    if (ms >= 100 && slow_told++ < 16)
+        droid_log("files: fflush(fd %d) took %.0f ms", fileno(f), ms);
+    return r;
 }
 
 // Unbuffered (or a tiny buffer): bionic's fread still reads a big request in one go,
 // FreeBSD's refills one byte at a time - a system call per byte (Unity: 0.4 MB/s).
 // So files always get a 64 KB buffer; only the game's own big buffers are kept.
 static int b_setvbuf(FILE *f, char *buf, int mode, size_t size) {
-    if (is_std(f) || pf_owns(f) || vf_owns(f) || mc_owns(f)) return 0;
+    if (is_std(f) || is_sink(f) || pf_owns(f) || vf_owns(f) || mc_owns(f)) return 0;
     static int logged;
     if (logged++ < 8) droid_log("setvbuf(mode %d, %zu bytes%s)", mode, size, buf ? ", its buffer" : "");
     if (mode == _IONBF || size < 4096) return setvbuf(f, NULL, _IOFBF, 64 * 1024);
     return setvbuf(f, buf, mode, size);
 }
 static void b_setbuf(FILE *f, char *buf) {
-    if (!is_std(f) && !pf_owns(f) && !vf_owns(f) && !mc_owns(f))
+    if (!is_std(f) && !is_sink(f) && !pf_owns(f) && !vf_owns(f) && !mc_owns(f))
         b_setvbuf(f, buf, buf ? _IOFBF : _IONBF, buf ? BUFSIZ : 0);
 }
 static void b_clearerr(FILE *f) {
+    if (is_sink(f)) return;
     if (pf_owns(f)) ((procfile *)f)->err = ((procfile *)f)->eof = 0;
     else if (mc_owns(f)) mc_of(f)->err = mc_of(f)->eof = 0;
     else if (vf_owns(f)) ((vfile_ro *)f)->err = ((vfile_ro *)f)->eof = 0;
@@ -1037,6 +1078,7 @@ static void b_clearerr(FILE *f) {
 
 // the rest of stdio that takes a FILE: ours answered here, the console's passed on
 static ssize_t b_getdelim(char **line, size_t *cap, int delim, FILE *f) {
+    if (is_sink(f)) return -1;
     if (pf_owns(f)) {
         procfile *p = (procfile *)f;
         if (!line || !cap) { errno = EINVAL; return -1; }
@@ -1090,12 +1132,13 @@ static ssize_t b_getdelim(char **line, size_t *cap, int delim, FILE *f) {
 }
 static ssize_t b_getline(char **line, size_t *cap, FILE *f) { return b_getdelim(line, cap, '\n', f); }
 static void b_flockfile(FILE *f) {
-    if (!pf_owns(f) && !mc_owns(f) && !vf_owns(f) && !is_std(f)) flockfile(f);
+    if (!pf_owns(f) && !mc_owns(f) && !vf_owns(f) && !is_std(f) && !is_sink(f)) flockfile(f);
 }
 static void b_funlockfile(FILE *f) {
-    if (!pf_owns(f) && !mc_owns(f) && !vf_owns(f) && !is_std(f)) funlockfile(f);
+    if (!pf_owns(f) && !mc_owns(f) && !vf_owns(f) && !is_std(f) && !is_sink(f)) funlockfile(f);
 }
 static int b_fileno(FILE *f) {
+    if (is_sink(f)) return -1;
     if (pf_owns(f)) {
         procfile *p = (procfile *)f;
         if (!p->fd1) {
@@ -1180,7 +1223,7 @@ static void files_report(const char *why) {
 }
 
 static int b_fclose(FILE *f) {
-    if (is_std(f)) return 0;
+    if (is_std(f) || is_sink(f)) return 0;
     if (pf_owns(f)) return pf_close((procfile *)f);
     if (mc_owns(f)) { // (los bytes se quedan en la tabla: un "rb" posterior los lee)
         memfile *m = mc_of(f);
@@ -1222,7 +1265,7 @@ static int b_fclose(FILE *f) {
 }
 
 static int b_fscanf(FILE *f, const char *fmt, ...) {
-    if (is_std(f)) return EOF;
+    if (is_std(f) || is_sink(f)) return EOF;
     if (pf_owns(f)) {
         procfile *p = (procfile *)f;
         if (p->pos >= p->len) { p->eof = 1; return EOF; }
@@ -1328,6 +1371,11 @@ static FILE *b_fopen_timed(const char *path, const char *mode) {
     const char *droid_fast_read_path(const char *path, char *buf, size_t n); // linux_abi.c
     if (mode && mode[0] == 'r' && !strchr(mode, '+')) disk = droid_fast_read_path(disk, fastr, sizeof(fastr));
     tb = fo_now(), fo_ms[0] += tb - ta, ta = tb;
+    if (is_rbx_log_write(disk, mode)) {
+        static int told;
+        if (!told++) droid_log("files: %s discarded (Roblox log already in android.log)", disk);
+        return (FILE *)bionic_sink;
+    }
     FILE *f = mc_open(disk, mode); // (su cache de ruido: en memoria, sin disco)
     if (!f) f = vf_open(disk, mode);
     const int vf = f != NULL;
@@ -2346,6 +2394,7 @@ static size_t b_fread(void *buf, size_t size, size_t n, FILE *f) {
     return b_fread_plain(buf, size, n, f);
 }
 static size_t b_fread_plain(void *buf, size_t size, size_t n, FILE *f) {
+    if (is_sink(f)) return 0;
     if (pf_owns(f)) {
         if (!size || !n) return 0;
         return pf_read_bytes((procfile *)f, buf, size * n) / size;

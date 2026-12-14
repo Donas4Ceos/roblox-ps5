@@ -1536,10 +1536,14 @@ static void *x86_frame_watch(void *arg) {
     DEV(vkCreateFence);
     DEV(vkWaitForFences);
     DEV(vkQueueSubmit);
+    const int diag_all = droid_tool("X86Diag") != 0; // tools.txt X86Diag: old 300 ms verbose diagnostics + GPU probe fence
     VkFence probe = VK_NULL_HANDLE;
-    VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    if (vkCreateFence(dev, &fi, NULL, &probe) != VK_SUCCESS) probe = VK_NULL_HANDLE;
-    const int diag_all = droid_tool("X86Diag") != 0; // tools.txt X86Diag: old 300 ms verbose diagnostics
+    // Submitting a synthetic probe fence from this background thread can race with game teardown /
+    // swapchain recreation (SIGSEGV in __vk_sync_wait on 2nd game exit), so keep it under X86Diag only.
+    if (diag_all) {
+        VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        if (vkCreateFence(dev, &fi, NULL, &probe) != VK_SUCCESS) probe = VK_NULL_HANDLE;
+    }
     const double warn_gap = diag_all ? 0.3 : 1.0, heavy_gap = diag_all ? 0.3 : 3.0;
     double told_at = 0;
     const double began = pace_now();

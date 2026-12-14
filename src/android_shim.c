@@ -540,10 +540,13 @@ static int log_min_prio(void) {
 
 void rbx_signin_hint(int challenge); // gameactivity_host.c
 void rbx_gp_rejoin(void);            // gameactivity_host.c: a teleport / new server, announce the pad again
-void rbx_gp_home_return(void);       // gameactivity_host.c: leaving a game back to LuaApp (announce the pad again)
+void rbx_gp_home_leave(void);        // gameactivity_host.c: starting to leave a game (stop haptics immediately)
+void rbx_gp_home_return(void);       // gameactivity_host.c: onLuaAppDidReturn (Home active again: rebind UserInput + pad)
 void rbx_haptics_on_game(void);      // gameactivity_host.c: push DualSense haptics state once a game DataModel loads
 int __android_log_write(int prio, const char *tag, const char *text) {
-    if (text && (strstr(text, "returnToLuaApp: (stage:UGCGame)") || strstr(text, "leaveUGCGameInternal") || strstr(text, "onLuaAppDidReturn")))
+    if (text && (strstr(text, "returnToLuaApp: (stage:UGCGame)") || strstr(text, "leaveUGCGameInternal")))
+        rbx_gp_home_leave();
+    if (text && strstr(text, "onLuaAppDidReturn"))
         rbx_gp_home_return();
     if (text && strstr(text, "onGameLoaded: placeId:") && !strstr(text, "placeId:0."))
         rbx_haptics_on_game();
