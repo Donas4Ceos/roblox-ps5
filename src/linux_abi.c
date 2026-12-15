@@ -23,6 +23,7 @@
 
 #include "game_settings.h"
 #include "rbx_cache.h"
+#include "ramdb_atomic.h"
 #include "unity_patch.h"
 #include "arm_cpu.h"
 #include "android_shim.h"
@@ -234,6 +235,8 @@ int ramdb_read(int fd, void *buf, size_t n, ssize_t *out);
 void ramdb_close_fd(int fd);
 void droid_ramdb_flush(void);
 static int ramdb_slot_for(const char *path);
+static void ramdb_recover_for_path(const char *disk_path);
+static int ramdb_is_unlinked_path(const char *disk_path);
 static void ramdb_open_fd(int fd, int slot, const char *disk_path, int linux_flags);
 static void ramdb_clear_fd(int fd);
 static void ramdb_dup_fd(int old_fd, int new_fd);
@@ -1674,6 +1677,7 @@ static int l_open(const char *path, int flags, int mode) {
         const char *disk = droid_real_path(path, real, sizeof(real));
         char fastp[600];
         if ((flags & 3) == 0 && !(flags & 0100 /* O_CREAT */)) disk = droid_fast_read_path(disk, fastp, sizeof(fastp));
+        ramdb_recover_for_path(disk);
         const int rdb_slot = ramdb_slot_for(disk);
         uint64_t ticket = 0;
         if (rdb_slot >= 0) {
@@ -2535,6 +2539,8 @@ static uint8_t ramdb_fd_app[RAMDB_FDS]; // O_APPEND flag per fd
 static pthread_mutex_t ramdb_flush_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t ramdb_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static int ramdb_flusher_started;
+static int ramdb_recovered;
+static ramdb_commit_state ramdb_disk_state = { 'K', 'K', 0, 0 };
 
 static int ramdb_ends_with(const char *s, const char *suf) {
     const size_t ls = strlen(s), lf = strlen(suf);
@@ -2546,8 +2552,7 @@ static int ramdb_slot_for(const char *path) {
     if (on < 0) {
         int droid_tool(const char *name);    // game_settings.c
         int droid_game_in(const char *list); // game_settings.c
-        // Opt-in (tools.txt "RamDb"): its snapshots rewrite the .db, then the -wal, in place - a
-        // close in the middle of one (the PS button, a crash) can leave a pair SQLite can't read
+        // Atomic 2-phase ping-pong snapshots (ramdb_atomic.c): live .db/-wal are never rewritten in place
         on = droid_game_in("com.roblox.") && !droid_tool("NoRamDb");
     }
     if (!on) return -1;
@@ -2555,6 +2560,49 @@ static int ramdb_slot_for(const char *path) {
     if (ramdb_ends_with(path, "/files/appData/rbx-storage.db-wal")) return 1;
     if (ramdb_ends_with(path, "/files/appData/rbx-storage.db-journal")) return 2;
     return -1;
+}
+static int ramdb_base_db_path(const char *disk_path, char *out, size_t cap) {
+    if (!disk_path) return 0;
+    static const char *const sufs[] = {
+        "/files/appData/rbx-storage.db",
+        "/files/appData/rbx-storage.db-wal",
+        "/files/appData/rbx-storage.db-journal",
+        "/files/appData/rbx-storage.db-shm",
+    };
+    const size_t base_suf_len = strlen(sufs[0]);
+    for (int i = 0; i < 4; i++) {
+        if (ramdb_ends_with(disk_path, sufs[i])) {
+            const size_t cut = strlen(disk_path) - strlen(sufs[i]) + base_suf_len;
+            if (cut >= cap) return 0;
+            memcpy(out, disk_path, cut);
+            out[cut] = '\0';
+            return 1;
+        }
+    }
+    return 0;
+}
+// Promote any committed atomic snapshot BEFORE SQLite opens rbx-storage.db (even if NoRamDb is set).
+static void ramdb_recover_for_path(const char *disk_path) {
+    if (__atomic_load_n(&ramdb_recovered, __ATOMIC_ACQUIRE)) return;
+    char base_db[512];
+    if (!ramdb_base_db_path(disk_path, base_db, sizeof(base_db))) return;
+    pthread_mutex_lock(&ramdb_init_lock);
+    if (!ramdb_recovered) {
+        const int rc = ramdb_atomic_recover(base_db, NULL, NULL);
+        if (rc > 0) droid_log("ramdb: promoted committed atomic snapshot for %s", base_db);
+        else if (rc < 0) droid_log("ramdb: atomic recovery warning for %s (kept previous consistent pair)", base_db);
+        __atomic_store_n(&ramdb_recovered, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&ramdb_init_lock);
+}
+static int ramdb_is_unlinked_path(const char *disk_path) {
+    const int slot = ramdb_slot_for(disk_path);
+    if (slot < 0) return 0;
+    ramdb_file *f = &ramdb_files[slot];
+    pthread_rwlock_rdlock(&f->rw);
+    const int u = f->loaded && f->unlinked;
+    pthread_rwlock_unlock(&f->rw);
+    return u;
 }
 static int ramdb_slot_of(int fd) {
     if (fd < 0 || fd >= RAMDB_FDS) return -1;
@@ -2580,16 +2628,22 @@ static int ramdb_grow_locked(ramdb_file *f, size_t need) {
     f->cap = ncap;
     return 1;
 }
+static void ramdb_chunk_yield(void *ctx, size_t chunk_bytes, double chunk_ms) {
+    (void)chunk_bytes;
+    const int force = *(const int *)ctx;
+    if (!force && chunk_ms >= 200.0) usleep(100000);
+}
 static void ramdb_flush_impl(int force) {
     typedef struct {
         char path[512];
         uint8_t *buf;
         size_t len;
         unsigned gen;
-        int valid;
+        int valid, unlinked;
     } ramdb_snap;
     ramdb_snap snaps[RAMDB_SLOTS];
     memset(snaps, 0, sizeof(snaps));
+    char base_db[512] = "";
 
     pthread_mutex_lock(&ramdb_flush_lock);
     // Snapshot all dirty slots under rdlocks in fixed order 0..RAMDB_SLOTS-1 (consistent .db + -wal)
@@ -2597,61 +2651,102 @@ static void ramdb_flush_impl(int force) {
     int any = 0;
     for (int i = 0; i < RAMDB_SLOTS; i++) {
         ramdb_file *f = &ramdb_files[i];
-        if (f->loaded && !f->unlinked && f->dirty && f->path[0]) {
-            uint8_t *cp = malloc(f->len ? f->len : 1);
-            if (cp) {
-                if (f->len > 0) memcpy(cp, f->buf, f->len);
+        if (f->path[0] && !base_db[0]) ramdb_base_db_path(f->path, base_db, sizeof(base_db));
+        if (f->loaded && f->dirty && f->path[0]) {
+            if (f->unlinked) {
                 snprintf(snaps[i].path, sizeof(snaps[i].path), "%s", f->path);
-                snaps[i].buf = cp;
-                snaps[i].len = f->len;
                 snaps[i].gen = f->gen;
                 snaps[i].valid = 1;
+                snaps[i].unlinked = 1;
                 any = 1;
+            } else {
+                uint8_t *cp = malloc(f->len ? f->len : 1);
+                if (cp) {
+                    if (f->len > 0) memcpy(cp, f->buf, f->len);
+                    snprintf(snaps[i].path, sizeof(snaps[i].path), "%s", f->path);
+                    snaps[i].buf = cp;
+                    snaps[i].len = f->len;
+                    snaps[i].gen = f->gen;
+                    snaps[i].valid = 1;
+                    any = 1;
+                }
             }
         }
     }
+    const int no_open_refs = ramdb_files[0].open_refs == 0 && ramdb_files[1].open_refs == 0;
     for (int i = RAMDB_SLOTS - 1; i >= 0; i--) pthread_rwlock_unlock(&ramdb_files[i].rw);
-    if (!any) {
+    if (!any || !base_db[0]) {
+        for (int i = 0; i < RAMDB_SLOTS; i++) free(snaps[i].buf);
         pthread_mutex_unlock(&ramdb_flush_lock);
         return;
     }
 
     const double t0 = fs_now();
     int wrote_any = 0;
-    for (int i = 0; i < RAMDB_SLOTS; i++) {
-        if (!snaps[i].valid) continue;
-        int wfd = open(snaps[i].path, O_WRONLY | O_CREAT, 0666);
-        int ok = (wfd >= 0);
-        if (ok) {
-            size_t off = 0;
-            while (off < snaps[i].len) {
-                if (!force && (droid_io_is_quiet() || mc_writer_is_busy())) {
-                    usleep(200000);
-                    continue;
-                }
-                const size_t chunk = (snaps[i].len - off) > (1u << 20) ? (1u << 20) : (snaps[i].len - off);
-                const double ct0 = fs_now();
-                const ssize_t w = pwrite(wfd, snaps[i].buf + off, chunk, (off_t)off);
-                const double cdt = fs_now() - ct0; // fs_now() is already in ms
-                if (w <= 0) { ok = 0; break; }
-                off += (size_t)w;
-                if (!force && cdt >= 200.0) usleep(100000);
+    const int write_db = snaps[0].valid && !snaps[0].unlinked;
+    const int write_wal = snaps[1].valid;
+    if (write_db || write_wal) {
+        const uint8_t *wal_ptr = (write_wal && !snaps[1].unlinked) ? snaps[1].buf : NULL;
+        const size_t wal_len = (write_wal && !snaps[1].unlinked) ? snaps[1].len : 0;
+        if (ramdb_atomic_commit(base_db, &ramdb_disk_state,
+                                write_db, snaps[0].buf, snaps[0].len,
+                                write_wal, wal_ptr, wal_len,
+                                ramdb_chunk_yield, &force, NULL, NULL) == 0) {
+            for (int i = 0; i < 2; i++) {
+                if (!snaps[i].valid) continue;
+                pthread_rwlock_wrlock(&ramdb_files[i].rw);
+                if (ramdb_files[i].gen == snaps[i].gen) ramdb_files[i].dirty = 0;
+                pthread_rwlock_unlock(&ramdb_files[i].rw);
             }
-            if (ok && ftruncate(wfd, (off_t)snaps[i].len) != 0) ok = 0;
-            close(wfd);
+            wrote_any = 1;
+            if (force && no_open_refs) {
+                if (ramdb_atomic_recover(base_db, NULL, NULL) > 0) {
+                    ramdb_disk_state.db_slot = 'K';
+                    ramdb_disk_state.wal_slot = 'K';
+                    ramdb_disk_state.db_len = 0;
+                    ramdb_disk_state.wal_len = 0;
+                }
+            }
+        }
+    }
+    // Slot 2 (-journal, rollback mode if ever used): atomic tmp + rename or unlink
+    if (snaps[2].valid) {
+        int ok = 0;
+        if (snaps[2].unlinked) {
+            ok = (unlink(snaps[2].path) == 0 || errno == ENOENT);
+        } else {
+            char tmp[576];
+            snprintf(tmp, sizeof(tmp), "%s.tmp", snaps[2].path);
+            int wfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+            if (wfd >= 0) {
+                size_t off = 0;
+                ok = 1;
+                while (off < snaps[2].len) {
+                    ssize_t w = pwrite(wfd, snaps[2].buf + off, snaps[2].len - off, (off_t)off);
+                    if (w <= 0) { ok = 0; break; }
+                    off += (size_t)w;
+                }
+                if (ok) (void)fsync(wfd);
+                close(wfd);
+                if (ok && rename(tmp, snaps[2].path) != 0) ok = 0;
+                if (!ok) unlink(tmp);
+            }
         }
         if (ok) {
-            pthread_rwlock_wrlock(&ramdb_files[i].rw);
-            if (ramdb_files[i].gen == snaps[i].gen) ramdb_files[i].dirty = 0;
-            pthread_rwlock_unlock(&ramdb_files[i].rw);
+            pthread_rwlock_wrlock(&ramdb_files[2].rw);
+            if (ramdb_files[2].gen == snaps[2].gen) ramdb_files[2].dirty = 0;
+            pthread_rwlock_unlock(&ramdb_files[2].rw);
             wrote_any = 1;
         }
-        free(snaps[i].buf);
     }
+    for (int i = 0; i < RAMDB_SLOTS; i++) free(snaps[i].buf);
     const double dt = fs_now() - t0;
     if (wrote_any) {
-        droid_log("ramdb: flushed%s (db %zu KB, wal %zu KB) in %.0f ms", force ? " [sync]" : "",
-                  snaps[0].valid ? (snaps[0].len >> 10) : 0, snaps[1].valid ? (snaps[1].len >> 10) : 0, dt);
+        droid_log("ramdb: atomic flush%s (db %zu KB [%c], wal %zu KB [%c]) in %.0f ms",
+                  force ? " [sync]" : "",
+                  write_db ? (snaps[0].len >> 10) : 0, ramdb_disk_state.db_slot,
+                  (write_wal && !snaps[1].unlinked) ? (snaps[1].len >> 10) : 0, ramdb_disk_state.wal_slot,
+                  dt);
     }
     pthread_mutex_unlock(&ramdb_flush_lock);
 }
@@ -2667,7 +2762,7 @@ static void *ramdb_flusher_main(void *arg) {
         int dirty = 0;
         for (int i = 0; i < RAMDB_SLOTS; i++) {
             pthread_rwlock_rdlock(&ramdb_files[i].rw);
-            if (ramdb_files[i].loaded && !ramdb_files[i].unlinked && ramdb_files[i].dirty) dirty = 1;
+            if (ramdb_files[i].loaded && ramdb_files[i].dirty) dirty = 1;
             pthread_rwlock_unlock(&ramdb_files[i].rw);
         }
         if (!dirty) {
@@ -2946,6 +3041,19 @@ static void ramdb_stat_fix(const char *path, struct stat *s) {
 static int ramdb_unlink_path(const char *path, int (*fn)(const char *)) {
     const int slot = ramdb_slot_for(path);
     pthread_mutex_lock(&ramdb_flush_lock);
+    if (slot == 1) {
+        ramdb_file *f = &ramdb_files[slot];
+        pthread_rwlock_wrlock(&f->rw);
+        snprintf(f->path, sizeof(f->path), "%s", path);
+        f->loaded = 1;
+        f->len = 0;
+        f->dirty = 1; // committed atomically as wal_slot='X' on next flush
+        f->unlinked = 1;
+        f->gen++;
+        pthread_rwlock_unlock(&f->rw);
+        pthread_mutex_unlock(&ramdb_flush_lock);
+        return 0;
+    }
     if (slot >= 0) {
         ramdb_file *f = &ramdb_files[slot];
         pthread_rwlock_wrlock(&f->rw);
@@ -2966,6 +3074,7 @@ static int l_access(const char *p, int m) {
     ABS(p, b1);
     if (vfile_path_size(p) >= 0) return m & 2 ? (errno = EROFS, -1) : 0;
     if (mc_stat(p, NULL)) return 0; // (a download file in memory: there, readable and writable)
+    if (ramdb_is_unlinked_path(p)) { errno = ENOENT; return -1; }
     int ct = cache_fs_begin("access", p);
     int r = access(p, m);
     cache_fs_end(ct);
