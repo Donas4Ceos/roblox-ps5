@@ -1,7 +1,8 @@
 # Roblox para PS5 (homebrew)
 
 Ejecuta el cliente **Android** de Roblox en una PS5 con homebrew. El paquete contiene el motor.
-Si falta el juego, al abrir la aplicación se intenta descargar desde APKPure.
+Si falta el juego (o hay una versión nueva), al abrir la aplicación se descarga automáticamente y se
+verifica su firma oficial antes de usarlo.
 
 *English below.*
 
@@ -9,60 +10,85 @@ Si falta el juego, al abrir la aplicación se intenta descargar desde APKPure.
 
 1. Instala la app desde **Prospero Store** (o descomprime `PPSA26384.zip` en `/data/homebrew/` y
    regístrala con ShadowMountPlus).
-2. Abre la app con conexión a Internet. Si ya tienes Roblox, se usará tu archivo. En una instalación
-   nueva se descarga la versión arm64 **2.748.1527** desde APKPure (tercero, 142 020 600 bytes).
-   Verás avisos de progreso. El motor comprueba el SHA-256 antes de utilizar el archivo.
-3. Si falla la descarga, vuelve a abrir la app o copia tu APK o XAPK arm64 de Roblox a
-   **`/data/hydroid/games/`** por PS5 Upload. También puedes copiarlo antes del primer arranque.
+2. Abre la app con conexión a Internet:
+   - Por defecto, `update.txt` descarga e instala automáticamente la última versión de Roblox
+     (`base` + `config.arm64_v8a` + `config.x86_64`) desde
+     `Roblox-DeployHistory-Updates/android-runner`, verificando la firma criptográfica oficial de
+     Roblox (`v2/v3/v3.1`) en cada APK antes de aplicarlo.
+   - Si ya tienes una versión instalada, el actualizador la mantiene al día automáticamente.
+   - Si desactivas `update.txt` (escribiendo `off` en `/data/hydroid/update.txt`) y no hay ningún APK
+     instalado, la app usa como respaldo la descarga única de **arm64 2.748.1527** desde APKPure
+     (con comprobación de tamaño y SHA-256).
+3. Para instalar o actualizar a mano, copia tus APK / split APKs o XAPK de Roblox a
+   **`/data/hydroid/games/`** por PS5 Upload.
 
 Pon el juego en `/data/hydroid/games/` y no dentro de la carpeta de la app: Prospero Store reemplaza esa
-carpeta al actualizar la app y el archivo se perdería. Si hay varias versiones del archivo, se usa la
-más nueva.
+carpeta al actualizar la app y el archivo se perdería. Si hay varias versiones, se usa la más nueva.
 
-## Novedades en 01.002.000
+## Arquitectura: x86-64 nativo (60 fps) y respaldo ARM64
 
-- **Salir de una experiencia al menú ya no deja el mando sin respuesta**, y el menú vuelve antes: en
-  las pruebas, el tiempo hasta que el menú se dibuja bajó de unos 21 s a entre 1 y 7 s. A veces
-  todavía tarda bastante más; se sigue investigando.
-- **Menos tirones al cargar**: los archivos de caché de Roblox se guardan también en memoria (hasta
-  1 GiB) y las escrituras de caché ya no bloquean las lecturas. En el primer minuto de una experiencia,
-  el peor grupo de 256 aperturas de archivo pasó de 6,6 s a 0,15 s.
-- **Roblox reconoce la PS5**: ve su GPU y 16 GB de memoria en lugar de los de un móvil, así que usa sus
-  niveles altos de memoria y texturas.
-- **Ajustes de carga para la PS5** (FastFlags de Roblox): más descargas de recursos en paralelo, más
-  presupuesto de texturas y mayor distancia de carga de modelos y terreno, para que aparezcan menos
-  texturas en blanco. Escribe `NoRbxPerfFlags` en `data/tools.txt` para desactivarlos.
-- **Descarga automática del juego, solo la primera vez**: si no encuentra Roblox, la app descarga la
-  versión probada desde APKPure, comprueba su tamaño y su SHA-256 y la guarda en `/data/hydroid/games/`.
-  En los siguientes arranques usa ese archivo, sin volver a descargarlo.
-- Menos escrituras en disco mientras juegas: el registro y la lista de bloques de arranque se escriben
-  por lotes.
+- **Selección automática (sin configurar nada):** si existe un split `config.x86_64` en
+  `/data/hydroid/games/` (o `/data/hydroid/x86/libroblox.so`), el motor extrae `lib/x86_64/libroblox.so`
+  directamente en la PS5 y ejecuta Roblox **de forma nativa en x86-64 a 58–60 fps constantes**
+  (sin traducción JIT de ARM).
+- **Respaldo automático a ARM64:** si no hay librería `x86_64` disponible (por ejemplo, sin conexión o
+  con un XAPK solo `arm64-v8a`), el motor cae automáticamente al modo **ARM64 (dynarmic)** sin errores.
+- **Cómo elegir arquitectura manualmente** (creando o editando `data/tools.txt` o
+  `data/games/com.roblox.client/tools.txt` dentro de la carpeta de la app):
+  - `NoX86Native` o `ForceArm64` — fuerza **ARM64 (dynarmic)** aunque exista `libroblox.so` x86-64.
+  - `X86Native /ruta/libroblox.so` — usa una librería x86-64 en una ruta personalizada.
+  - `X86Native trace` — activa el registro de llamadas de imports (solo depuración).
+
+## Opciones y personalización
+
+- **Actualizador (`/data/hydroid/update.txt`):** tiene prioridad sobre el `update.txt` incluido en la
+  app y sobrevive a actualizaciones de la app.
+  - Escribe `off` para desactivar las actualizaciones automáticas.
+  - Escribe `github <dueño>/<repo>` para usar otro repositorio de releases compatible.
+  - Opcionalmente añade `cert <sha256>` para confiar en otro certificado de firma.
+- **Vibración del DualSense:** soporte nativo de `HapticService` y `HapticEffect` de Roblox en ambos
+  motores del DualSense. Respeta el ajuste **Vibration** del menú Quick (`L3 + R3`); escribe
+  `NoRbxHaptics` en `data/tools.txt` para desactivarla solo en Roblox.
+- **Idioma automático:** Roblox recibe el idioma configurado en el sistema de la PS5.
+- **Otros ajustes en `data/tools.txt`:** `NoRbxPerfFlags` (desactiva los 24 FastFlags de PS5),
+  `NoRbxCache` (desactiva la caché en RAM de hasta 1 GiB).
+
+## Novedades
+
+- **Ejecución nativa x86-64 a 58–60 fps** con auto-extracción de `config.x86_64` en la PS5, respaldo
+  automático a ARM64 y **hooks dinámicos sin offsets fijos** (re-enlace de mando al volver al Home y
+  desactivación del ahorro a 1 fps en reposo compatibles entre actualizaciones de Roblox).
+- **Sin congelamientos al salir de un juego (`ramdb`):** `rbx-storage.db` y su WAL operan en RAM con
+  guardado secuencial en segundo plano y volcado limpio al cerrar el juego (`Close Game`). El regreso al
+  Home baja de 7–110 s a **< 50 ms** y las imágenes del menú cargan de inmediato sin corromper la base
+  de datos.
+- **Vibración DualSense nativa** mediante `HapticProtocol` y `nativeUpdateMobileHapticsState`.
+- **Actualizador verificado por firma APK v2/v3/v3.1** y soporte de split APKs sueltos (`base`,
+  `config.arm64_v8a`, `config.x86_64`).
+- **Roblox reconoce la PS5**: ve su GPU (`PlayStation 5 GPU`) y 16 GB de memoria, más 24 FastFlags de
+  rendimiento y caché en RAM (`rbx-cache`, hasta 1 GiB).
+- **Menos latencia de I/O**: `/proc` y `/sys` en RAM, filtro de `.log`, corrección de fuga de puertos
+  `AAudio`, liberación parcial de reservas de memoria virtual y reconexión automática del mando.
 
 ## Tus datos
 
 La sesión, los ajustes y la caché de Roblox se guardan en `/data/android-fast/games/`, fuera de la
 carpeta de la app, y se conservan al actualizarla. Para empezar de cero, borra esa carpeta.
 
-## Rendimiento y límites conocidos
+## Límites conocidos
 
-- La primera vez que abres el juego tarda más: el código ARM se traduce para el procesador de la PS5, y
-  esa traducción se guarda para los siguientes arranques.
-- Los juegos ligeros van a 55-60 fps; los muy pesados pueden quedarse en 30.
 - Dos sonidos de la interfaz de Roblox no se cargan.
-- **El chat de voz no está corregido todavía.** El motor aún no lee el micrófono de la PS5. Que
-  funcione es una de las próximas metas del proyecto.
-- La caché de lectura de Roblox usa hasta 1 GiB adicional si hay al menos 4 GiB libres (384 MiB con
-  3 GiB libres; con menos, se apaga).
-  Escribe `NoRbxCache` en `data/tools.txt` dentro de la app para desactivarla al reiniciar.
-  En `android.log`, las líneas `rbx-cache` indican memoria, aciertos y descartes.
-- El servidor de Roblox podría dejar de aceptar esta versión. En ese caso copia una nueva a mano.
+- **El chat de voz no está corregido todavía.** El motor aún no lee el micrófono de la PS5.
+- Algunas experiencias protegidas por retos anti-bot / Play Integrity (`challengedByGcs`) pueden ser
+  rechazadas por el servidor de Roblox.
 - No es un cliente oficial. Usarlo puede ir contra las condiciones de uso de Roblox: tú decides si lo
   usas con tu cuenta.
 
 ## Cómo está hecho
 
 La app es un motor que ejecuta juegos Android en la PS5 (Hydroid), configurado para Roblox. Código en
-`src/`; compilación en [BUILD.md](BUILD.md); para armar el zip de la app, `tools/make_release.sh`.
+`src/`; compilación en [BUILD.md](BUILD.md); para armar el zip de la app, `tools/make_release.sh`;
+pruebas unitarias en PC (ASan + UBSan) con `sh tests/run.sh`.
 
 Construido sobre [dynarmic](https://github.com/lioncash/dynarmic) (JIT de ARM) ·
 [FalsoJNI](https://github.com/v-atamanenko/FalsoJNI) (JNI) ·
@@ -86,37 +112,56 @@ Licencia: GPL-3.0 ([LICENSE](LICENSE)).
 
 Runs the **Android** Roblox client on a PS5 with homebrew. The engine package does not include Roblox.
 
+## Installation
+
 1. Install the app from **Prospero Store** (or unzip `PPSA26384.zip` into `/data/homebrew/` and register
    it with ShadowMountPlus).
-2. Start the app. If Roblox is missing, the loader downloads the tested **arm64 2.748.1527** XAPK
-   from APKPure (third party) and verifies its size and SHA-256 before use.
-3. For a manual install or update, copy an arm64 Roblox APK or XAPK to **`/data/hydroid/games/`**.
-   Existing installs skip the download. A failed download can be retried on the next launch.
+2. Start the app with an Internet connection:
+   - By default, `update.txt` automatically downloads the latest Roblox splits
+     (`base` + `config.arm64_v8a` + `config.x86_64`) from
+     `Roblox-DeployHistory-Updates/android-runner` and cryptographically verifies each APK's official
+     Roblox signing certificate (`v2/v3/v3.1`) before installing.
+   - If you disable `update.txt` (write `off` in `/data/hydroid/update.txt`) and no APK is present, the
+     loader falls back to the one-time **arm64 2.748.1527** XAPK download from APKPure (verified by
+     size and SHA-256).
+3. For manual installs or updates, copy your Roblox APK / split APKs or XAPK to **`/data/hydroid/games/`**.
 
-**New in 01.002.000**
+Keep game files in `/data/hydroid/games/`, not inside the app folder (Prospero Store replaces the app
+folder on updates). Your sign-in, settings and cache live in `/data/android-fast/games/`.
 
-- Leaving an experience no longer leaves the controller unresponsive, and the menu comes back sooner:
-  in testing, the time until the menu draws went from about 21 s to 1-7 s. It can still take much
-  longer at times; this is still being worked on.
-- Fewer stutters while loading: Roblox's cache files are also kept in memory (up to 1 GiB), and cache
-  writes no longer block reads. In the first minute of an experience, the worst group of 256 file opens
-  went from 6.6 s to 0.15 s.
-- Roblox sees the PS5's GPU and 16 GB of memory instead of a phone's, so it uses its high memory and
-  texture tiers.
-- PS5 loading settings (Roblox FastFlags): more asset downloads in parallel, a bigger texture budget and
-  a longer model and terrain streaming distance, for fewer blank textures. Put `NoRbxPerfFlags` in
-  `data/tools.txt` to turn them off.
-- The game is downloaded only once: if Roblox is missing, the app downloads the tested version from
-  APKPure, checks its size and SHA-256 and keeps it in `/data/hydroid/games/`. Later starts use that file.
-- Fewer disk writes while playing: the log and the start-up block list are written in batches.
-- **Voice chat is not fixed yet.** The engine does not read the PS5's microphone yet. Getting it to
-  work is one of the project's next goals.
+## Architecture: Native x86-64 (60 fps) & Automatic ARM64 Fallback
 
-Keep the game file in `/data/hydroid/games/`, not in the app's folder: Prospero Store replaces that
-folder when it updates the app. Your sign-in, settings and cache live in `/data/android-fast/games/` and
-survive updates. First start is slower (ARM code is translated, then cached). Light games run at
-55-60 fps, very heavy ones may stay at 30. This is not an official client; using it may break Roblox's
-terms of use.
+- **Automatic selection (zero config):** When a `config.x86_64` split is present in `/data/hydroid/games/`
+  (or `/data/hydroid/x86/libroblox.so` exists), the loader extracts `lib/x86_64/libroblox.so` on-console
+  and runs Roblox **natively on PS5's x86-64 CPU at 58–60 fps** (no ARM translation overhead).
+- **Automatic ARM64 fallback:** If no x86-64 library is available (e.g., offline or ARM64-only XAPK),
+  the loader falls back cleanly to **ARM64 (dynarmic)**.
+- **Manual architecture override** (in `data/tools.txt` or `data/games/com.roblox.client/tools.txt`
+  inside the app folder):
+  - `NoX86Native` or `ForceArm64` — force **ARM64 (dynarmic)** even if an x86-64 library is present.
+  - `X86Native /custom/path/libroblox.so` — load a custom x86-64 library path.
+  - `X86Native trace` — enable import call tracing (debugging only).
 
-Roblox is a trademark of Roblox Corporation. This project is not affiliated with Roblox or Sony and
-contains no Roblox or Sony files. License: GPL-3.0.
+## Options & Features
+
+- **Updater (`/data/hydroid/update.txt`):** Overrides the bundled `update.txt` and survives app updates.
+  Write `off` to disable automatic updates, or `github <owner>/<repo>` to point to another compatible
+  release repository.
+- **DualSense Haptics:** Native support for Roblox `HapticService` and `HapticEffect` waveforms on both
+  DualSense motors. Follows the Quick menu (`L3 + R3`) **Vibration** toggle; put `NoRbxHaptics` in
+  `data/tools.txt` to disable only in Roblox.
+- **No post-leave freezes (`ramdb`):** Keeps `rbx-storage.db` and its WAL in memory with sequential
+  background snapshots and a clean synchronous flush on `Close Game`, reducing return-to-Home stalls
+  from 7–110 s to **< 50 ms** with zero DB corruption across restarts.
+- **Version-independent dynamic hooks:** Automatically rebinds gamepad/input to the Home `DataModel`
+  after leaving an experience and prevents Roblox's 1 fps idle throttle across Roblox updates without
+  hardcoded offsets.
+- **PS5 identity & caching:** Exposes the PS5 GPU and 16 GB RAM, applies 24 PS5 performance FastFlags
+  (`NoRbxPerfFlags` to disable), keeps up to 1 GiB of read cache in RAM (`NoRbxCache` to disable), and
+  passes the PS5 system locale to Roblox.
+- **Known limits:** Voice chat is not implemented yet (PS5 microphone not wired), and some experiences
+  gated by Roblox anti-bot / Play Integrity challenges (`challengedByGcs`) may be rejected by the server.
+
+This is not an official client; using it may break Roblox's terms of use. Roblox is a trademark of
+Roblox Corporation. This project is not affiliated with Roblox or Sony and contains no Roblox or Sony
+files. License: GPL-3.0 ([LICENSE](LICENSE)).

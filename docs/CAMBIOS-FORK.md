@@ -560,3 +560,16 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
   - *Prueba 1 (`pid 165`, descarga desde cero tras respaldar `.apks` y `libroblox.so`):* `game_update_check` bajó los 3 APKs (`213 MB`: base `107 MB`, `arm64_v8a` `50.5 MB`, `x86_64` `55.3 MB`) desde `Roblox-DeployHistory-Updates/android-runner`, verificó las 3 firmas con el certificado oficial de Roblox (`44932ea3...ba1477`), extrajo `lib/x86_64/libroblox.so` (`119,325,568` bytes, BLAKE3 idéntico bit-a-bit `0235dacb...e39f` al original) y escribió `version.txt` (`24086`).
   - Resolución dinámica exacta en RAM: `UserInput resolved dynamically (get_ui +0x20e18b2, ui_set_dm +0x22f16c2, get_in2 +0x212d380, in2_set_dm +0x22f3608, dm_off 0x1370, votes 3)` y `idle throttle off (RenderingThrottleDelayInMS at +0x715ee60, was 0, now 2147483647)`.
   - *Prueba 2 (`pid 166`, segundo arranque):* `release 24086, here 24086` (sin re-descarga ni re-extracción), Home en **0,803 s**, `256 fopen: 1,5–1,6 ms`, Vulkan **300/300** (60,0 fps) y `ramdb` intacto (`47,4 MB`, `wal 0 KB`).
+
+### 2026-12-15 — Integración upstream `d8ee944`, fix 1 FPS en reposo, auto-arquitectura y PR #4
+- Merge con `OdobGames/roblox-ps5` `main` (`d8ee944`): identidad real `PlayStation 5 GPU (RADV NAVI21)`,
+  16 GB RAM, 24 FastFlags de rendimiento de PS5 y caché en RAM `rbx-cache`.
+- Fix en `rbx_idle_throttle_off()` (`src/gameactivity_host.c`): re-aplica `RenderingThrottleDelayInMS = INT_MAX`
+  cuando `DynamicFastVariableReloader` lo resetea a los ~120 s (evita caída a 1 FPS en reposo; verificado > 155 s a 60 FPS).
+- Selección automática de arquitectura (`src/app_main.c`, `src/x86_probe.c`): usa `X86Native` con imports directos
+  por defecto si hay `config.x86_64` o `/data/hydroid/x86/libroblox.so`, y cae automáticamente a ARM64 (dynarmic)
+  si falta o si `data/tools.txt` tiene `NoX86Native` / `ForceArm64`.
+- Probado en vivo en PS5 (`192.168.1.25`) con Roblox auto-actualizado a `2.750.2046` (`versionCode 25104`):
+  auto-x86 sin `tools.txt` (1.04 s, 58–60 FPS), 2 juegos seguidos (59.7 FPS, regreso al Home en 15–26 ms),
+  `NoX86Native` (fallback ARM64 dynarmic ok) y `Close Game` (`rbx-storage.db` 56 MB, `wal 0 KB`).
+- Documentado en `README.md` (bilingüe ES/EN) y enviado en PR único: https://github.com/OdobGames/roblox-ps5/pull/4.

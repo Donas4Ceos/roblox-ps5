@@ -149,3 +149,11 @@ Seguir `docs/PAUTA-DOCUMENTACION.md` (dónde, con qué formato y qué decirle al
 2. Atasco intermitente del arranque: buscar qué espera la parte Lua (ver sección 5, punto 2).
 3. Teclado (`sceImeDialog`) y estabilidad en partidas largas (15–30 min, varios cambios de juego).
 4. Opcional: evaluar esperas nativas del kernel (`_umtx_op`) en lugar del futex con mutex/cond si siguen apareciendo caídas de CPU/futex en juegos muy pesados.
+
+### Actualización 2026-12-15 — Integración `d8ee944`, `2.750.2046` (25104), auto-arquitectura y PR #4
+- Auto-actualización real probada en PS5 de `2.749.1427` (`24086`) → `2.750.2046` (`25104`): descargó los 3 splits,
+  verificó firmas, extrajo `libroblox.so` (132 MB) y resolvió dinámicamente todos los offsets nuevos (`dm_off` cambió
+  de `0x1370` a `0x1450`, `RenderingThrottleDelayInMS` a `+0x73d4e18`) sin tocar código.
+- `rbx_idle_throttle_off()` ahora re-clampa automáticamente tras el reload de `DynamicFastVariableReloader` (~120 s).
+- `X86Native` ahora es automático (imports directos por defecto) con fallback limpio a ARM64 (`NoX86Native`/`ForceArm64`).
+- Documentado en `README.md` y enviado en https://github.com/OdobGames/roblox-ps5/pull/4.
