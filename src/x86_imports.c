@@ -310,21 +310,32 @@ static void xk_thread_end(void) { // POSIX: values set again by a destructor get
 typedef struct { void *(*start)(void *); void *arg; } x_thread_start;
 static uint32_t this_thread_tag(void);
 static void x86_thread_note(void);
-// A signal stack of 1 MB for each thread that runs the library's code (those made here, and the
+// A private signal stack for EVERY thread that runs the library's code (those made here, and the
 // host's own that call into it: JNI, the looper, GameActivity). The handler serves lazy memory's
-// first touch (a file's piece read in) and the crash report; 64 KB overflowed and the console
-// ended the process with no word (stages 12-18). Once per thread.
-#define X86_ALT (1u << 20)
+// first touch (SIGSEGV) and raw syscall traps (SIGILL, including futex waits where 30+ threads
+// sleep concurrently inside x86_ill_handler).
+// CRITICAL on FreeBSD/PS5: pthread_create() inherits the parent's sigaltstack (crash_setup's
+// single global static alt[1 MB]). Checking !(cur.ss_flags & SS_DISABLE) fooled every worker
+// thread into sharing that ONE stack simultaneously, corrupting sleeping sigframes/ucontext_t
+// (causing random SIGBUS in mi_free or silent death in sigreturn). Only the single first thread
+// may claim an existing pre-installed stack; every other thread MUST get its own private mapping.
+#define X86_ALT (256u << 10)
 static __thread void *x86_alt;
+static int x86_alt_main_claimed;
 void x86_altstack_here(void) {
     if (x86_alt) return;
     stack_t cur;
-    if (sigaltstack(NULL, &cur) == 0 && !(cur.ss_flags & SS_DISABLE) && cur.ss_size >= X86_ALT) {
-        x86_alt = (void *)1; // (the main thread's: crash_setup)
+    if (sigaltstack(NULL, &cur) == 0 && !(cur.ss_flags & SS_DISABLE) && cur.ss_size >= X86_ALT &&
+        !__atomic_exchange_n(&x86_alt_main_claimed, 1, __ATOMIC_ACQ_REL)) {
+        x86_alt = (void *)1; // (the single main thread's: crash_setup)
         return;
     }
     void *m = mmap(NULL, X86_ALT, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (m == MAP_FAILED) return;
+    if (m == MAP_FAILED) {
+        static int fail_told;
+        if (fail_told++ < 8) droid_log("x86: private signal stack mmap(%u KB) failed", X86_ALT >> 10);
+        return;
+    }
     stack_t ss = { .ss_sp = m, .ss_size = X86_ALT, .ss_flags = 0 };
     if (sigaltstack(&ss, NULL) != 0) {
         munmap(m, X86_ALT);
@@ -343,6 +354,7 @@ static void x86_thread_forget(void); // (below: an ended thread out of the dump 
 static void *x_thread_entry(void *p) {
     x_thread_start s = *(x_thread_start *)p;
     free(p);
+    x86_altstack_here();
     x86_thread_note();
     static int told;
     if (told++ < 16) {
@@ -353,7 +365,6 @@ static void *x_thread_entry(void *p) {
         droid_log("x86: thread in: pthread %p, fs:0 %#llx, its keys at %p", (void *)pthread_self(),
                   (unsigned long long)fs0, (void *)xk_val);
     }
-    x86_altstack_here();
     void *r = s.start(s.arg);
     x86_thread_forget();
     xk_thread_end();
@@ -938,25 +949,27 @@ static void x86_name_addr(char *o, size_t n, uint64_t a) {
         snprintf(o, n, "%#llx (eboot%+lld)", (unsigned long long)a, (long long)(a - (uint64_t)(uintptr_t)&main));
 }
 void x86_crash_report(uint64_t rip, const uint64_t *sp, uint64_t rbp, void (*out)(const char *line, int n)) {
-    if (!traced_n) return;
+    if (!traced_n && (!x86_mod || !x86_mod->base)) return;
     char l[220], w[80];
     int k;
-    const uint32_t end = ring_pos, me = this_thread_tag();
-    k = snprintf(l, sizeof l, "CRASH x86 thread %#x: its last imports (oldest first)\n", me);
-    out(l, k);
-    for (uint32_t i = end > X86_RING ? end - X86_RING : 0; i < end; i++) {
-        const uint64_t e = ring[i % X86_RING];
-        if ((uint32_t)(e >> 32) != me) continue;
-        const uint32_t idx = (uint32_t)e;
-        k = snprintf(l, sizeof l, "CRASH x86 mine %u: %s\n", i, idx < (uint32_t)traced_n ? traced_name[idx] : "?");
+    if (traced_n) {
+        const uint32_t end = ring_pos, me = this_thread_tag();
+        k = snprintf(l, sizeof l, "CRASH x86 thread %#x: its last imports (oldest first)\n", me);
         out(l, k);
-    }
-    for (uint32_t i = end > 24 ? end - 24 : 0; i < end; i++) {
-        const uint64_t e = ring[i % X86_RING];
-        const uint32_t idx = (uint32_t)e;
-        k = snprintf(l, sizeof l, "CRASH x86 import call %u (thread %#x): %s\n", i, (uint32_t)(e >> 32),
-                     idx < (uint32_t)traced_n ? traced_name[idx] : "?");
-        out(l, k);
+        for (uint32_t i = end > X86_RING ? end - X86_RING : 0; i < end; i++) {
+            const uint64_t e = ring[i % X86_RING];
+            if ((uint32_t)(e >> 32) != me) continue;
+            const uint32_t idx = (uint32_t)e;
+            k = snprintf(l, sizeof l, "CRASH x86 mine %u: %s\n", i, idx < (uint32_t)traced_n ? traced_name[idx] : "?");
+            out(l, k);
+        }
+        for (uint32_t i = end > 24 ? end - 24 : 0; i < end; i++) {
+            const uint64_t e = ring[i % X86_RING];
+            const uint32_t idx = (uint32_t)e;
+            k = snprintf(l, sizeof l, "CRASH x86 import call %u (thread %#x): %s\n", i, (uint32_t)(e >> 32),
+                         idx < (uint32_t)traced_n ? traced_name[idx] : "?");
+            out(l, k);
+        }
     }
     int best = -1;
     for (int i = 0; i < traced_n; i++)
@@ -1057,7 +1070,7 @@ static void x86_dump_handler(int sig, siginfo_t *si, void *ctx) {
     }
     __atomic_store_n(&x86_dump_done, 1, __ATOMIC_RELEASE);
 }
-void x86_thread_note_self(void) { x86_thread_note(); } // (x86_probe.c: the thread that loads it)
+void x86_thread_note_self(void) { x86_altstack_here(); x86_thread_note(); } // (x86_probe.c: the thread that loads it)
 void x86_dump_threads(pthread_t mark, void (*out)(const char *line, int n)) {
     x86_dump_out = out;
     struct sigaction sa;

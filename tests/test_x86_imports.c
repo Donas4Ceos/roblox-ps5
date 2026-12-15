@@ -262,6 +262,25 @@ int main(void) {
     CHECK(x_dlsym(NULL, "vkGetInstanceProcAddr") == (void *)0x1234, "X86Native: vk* through the Vulkan bridge");
     CHECK(x_dlsym(NULL, "add3") == (void *)add3, "X86Native: other names as before");
     droid_x86_game = 0;
+    // FreeBSD/PS5 threads inherit parent's sigaltstack: verify a second thread gets its own private stack
+    {
+        static char shared_alt[X86_ALT];
+        stack_t ss = { .ss_sp = shared_alt, .ss_size = sizeof(shared_alt), .ss_flags = 0 };
+        stack_t old_ss = { 0 };
+        CHECK(sigaltstack(&ss, &old_ss) == 0, "install main altstack");
+        x86_alt = NULL;
+        x86_alt_main_claimed = 0;
+        x86_altstack_here();
+        CHECK(x86_alt == (void *)1, "first thread claims pre-installed main altstack");
+        // Simulate a second thread that inherited the exact same shared_alt
+        x86_alt = NULL;
+        x86_altstack_here();
+        stack_t cur2 = { 0 };
+        CHECK(sigaltstack(NULL, &cur2) == 0 && cur2.ss_sp != shared_alt && x86_alt != NULL && x86_alt != (void *)1,
+              "second thread gets its own private sigaltstack instead of sharing parent's");
+        x86_altstack_drop();
+        sigaltstack(&old_ss, NULL);
+    }
     if (fails) return 1;
     printf("test_x86_imports: all checks passed\n");
     return 0;
