@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -253,4 +254,129 @@ so_module *x86_native_load(void) {
         x86_prof_start();
     }
     return &m;
+}
+
+// 1 if a config.x86_64 split for pkg exists in games_dir, or /data/hydroid/x86/libroblox.so is ready.
+int x86_has_roblox_lib(const char *games_dir, const char *pkg) {
+    struct stat st;
+    if (stat("/data/hydroid/x86/libroblox.so", &st) == 0 && st.st_size >= (10 << 20)) return 1;
+    DIR *d = opendir(games_dir);
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *e;
+    while (!found && (e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        size_t n = strlen(e->d_name);
+        if (n < 5 || strcasecmp(e->d_name + n - 4, ".apk") != 0) continue;
+        char full[320], split[64], p[128];
+        snprintf(full, sizeof(full), "%s/%s", games_dir, e->d_name);
+        if (apk_split_info(full, split, sizeof(split), p, sizeof(p), NULL) == 1 &&
+            !strcmp(p, pkg) && !strcmp(split, "config.x86_64"))
+            found = 1;
+    }
+    closedir(d);
+    return found;
+}
+
+static int ends_ci(const char *s, const char *end) {
+    size_t a = strlen(s), b = strlen(end);
+    return a >= b && strcasecmp(s + a - b, end) == 0;
+}
+
+static void unlink_counted(const char *path, int *removed, unsigned long long *freed) {
+    struct stat st;
+    if (stat(path, &st) != 0 || S_ISDIR(st.st_mode)) return;
+    if (unlink(path) == 0) {
+        (*removed)++;
+        if (st.st_size > 0) *freed += (unsigned long long)st.st_size;
+    }
+}
+
+static void clear_dir_files(const char *dir, int remove_dir, int *removed, unsigned long long *freed) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char sub[512];
+        snprintf(sub, sizeof(sub), "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(sub, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) clear_dir_files(sub, 1, removed, freed);
+        else unlink_counted(sub, removed, freed);
+    }
+    closedir(d);
+    if (remove_dir) rmdir(dir);
+}
+
+// Run ONLY after x86_native_load() succeeded: remove legacy ARM64 artifacts left behind by
+// 01.001/01.002 installs or ARM64 updates (extracted ARM64 .so libs, ARM64 dynarmic warm_blocks,
+// unpacked legacy XAPK bundles, games/old/ backups, and superseded .xapk/.apks bundles).
+// Never touches /data/android-fast/ (account, saves, cache, shaders), settings.txt, tools.txt,
+// active_base, or the active config.x86_64 split.
+void x86_cleanup_arm64(const char *games_dir, const char *pkg, const char *game_dir, const char *active_base) {
+    int removed = 0;
+    unsigned long long freed = 0;
+    char path[512];
+
+    // 1. Extracted ARM64 .so libraries (~118 MB) - unused by X86Native
+    if (game_dir && game_dir[0]) {
+        snprintf(path, sizeof(path), "%s/apk-lib", game_dir);
+        clear_dir_files(path, 0, &removed, &freed);
+
+        // 2. ARM64 dynarmic JIT warm block list (~8 MB)
+        snprintf(path, sizeof(path), "%s/warm_blocks.txt", game_dir);
+        unlink_counted(path, &removed, &freed);
+
+        // 3. Unpacked inner APKs from an old .xapk/.apks bundle (only if active_base is NOT inside apk/)
+        snprintf(path, sizeof(path), "%s/apk", game_dir);
+        size_t plen = strlen(path);
+        if (!active_base || strncmp(active_base, path, plen) != 0 || active_base[plen] != '/')
+            clear_dir_files(path, 0, &removed, &freed);
+    }
+
+    // 4. Previous-version files moved to <games_dir>/old/ (now superseded by working x86_64)
+    if (games_dir && games_dir[0] && pkg && pkg[0]) {
+        snprintf(path, sizeof(path), "%s/old", games_dir);
+        DIR *d = opendir(path);
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d))) {
+                if (e->d_name[0] == '.') continue;
+                if (!ends_ci(e->d_name, ".apk") && !ends_ci(e->d_name, ".xapk") &&
+                    !ends_ci(e->d_name, ".apks") && !ends_ci(e->d_name, ".apkm"))
+                    continue;
+                char full[512], p[128];
+                snprintf(full, sizeof(full), "%s/%s", path, e->d_name);
+                int mine = 0;
+                if (ends_ci(e->d_name, ".apk"))
+                    mine = apk_split_info(full, NULL, 0, p, sizeof(p), NULL) >= 0 && !strcmp(p, pkg);
+                else
+                    mine = library_package(full, p, sizeof(p)) && !strcmp(p, pkg);
+                if (mine) unlink_counted(full, &removed, &freed);
+            }
+            closedir(d);
+            rmdir(path);
+        }
+
+        // 5. Superseded ARM64 bundles (e.g. legacy roblox.xapk 142 MB) in games_dir not currently active
+        d = opendir(games_dir);
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d))) {
+                if (e->d_name[0] == '.') continue;
+                if (!ends_ci(e->d_name, ".xapk") && !ends_ci(e->d_name, ".apks") && !ends_ci(e->d_name, ".apkm"))
+                    continue;
+                char full[512], p[128];
+                snprintf(full, sizeof(full), "%s/%s", games_dir, e->d_name);
+                if (active_base && !strcmp(full, active_base)) continue;
+                if (library_package(full, p, sizeof(p)) && !strcmp(p, pkg))
+                    unlink_counted(full, &removed, &freed);
+            }
+            closedir(d);
+        }
+    }
+
+    if (removed > 0)
+        droid_log("X86Native: cleaned %d legacy ARM64 file(s) (%.1f MB freed)", removed, (double)freed / (1024.0 * 1024.0));
 }

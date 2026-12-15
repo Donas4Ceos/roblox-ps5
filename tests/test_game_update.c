@@ -215,6 +215,23 @@ int main(int argc, char **argv) {
     CHECK(game_update_when_needed("com.example.game", games, cfg, marker, shown) == 0 && requests == at + 1); // (manual: no server check)
     CHECK(strstr(last_repo_url, update_default_source) != NULL);
     CHECK(!update_requested(marker));
+    // ARM64-only install at version 200 (missing config.x86_64) upgrades when update_want_x86=1
+    char x86_apk[512];
+    snprintf(x86_apk, sizeof x86_apk, "%s/com.example.game-config.x86_64-200.apk", games);
+    CHECK(unlink(x86_apk) == 0);
+    CHECK(!exists(games, "com.example.game-config.x86_64-200.apk"));
+    update_request(marker, "x86native-migrate");
+    CHECK(game_update_when_needed("com.example.game", games, cfg, marker, shown) == 1);
+    CHECK(exists(games, "com.example.game-config.x86_64-200.apk"));
+    CHECK(!update_requested(marker));
+    // fresh install when games_dir does not exist yet: auto-created by game_update_from
+    char fresh_games[420];
+    snprintf(fresh_games, sizeof fresh_games, "%s/fresh-games", dir);
+    update_request(marker, "x86native-migrate");
+    CHECK(game_update_when_needed("com.example.game", fresh_games, cfg, marker, shown) == 1);
+    CHECK(exists(fresh_games, "com.example.game-200.apk"));
+    CHECK(exists(fresh_games, "com.example.game-config.x86_64-200.apk"));
+    CHECK(!update_requested(marker));
     // update.txt says off: not even looked at, the request kept
     f = fopen(cfg, "w");
     fprintf(f, "off\n");

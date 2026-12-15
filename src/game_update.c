@@ -222,6 +222,20 @@ static int files_of(const char *folder, const char *pkg, char paths[][300], int 
     return n;
 }
 
+// 1 if folder already has a loose config.x86_64 split APK for pkg
+static int has_x86_split(const char *folder, const char *pkg) {
+    char paths[32][300];
+    const int n = files_of(folder, pkg, paths, 32);
+    for (int i = 0; i < n; i++) {
+        char split[64];
+        if (ends_with(paths[i], ".apk") &&
+            apk_split_info(paths[i], split, sizeof(split), NULL, 0, NULL) == 1 &&
+            !strcmp(split, "config.x86_64"))
+            return 1;
+    }
+    return 0;
+}
+
 // the newest version of pkg in folder (0: none)
 static long long installed_version(const char *folder, const char *pkg) {
     char paths[32][300];
@@ -337,11 +351,17 @@ int game_update_from(const char *pkg, const char *games_dir, const char *text, c
         return -1;
     }
     const long long have = installed_version(games_dir, pkg);
-    droid_log("update: %s: release %lld, here %lld (%d file(s))", repo, rel.version, have, rel.n);
-    if (rel.version <= have) return 0;
+    int rel_has_x86 = 0;
+    for (int i = 1; i < rel.n; i++)
+        if (strstr(rel.name[i], "config.x86_64")) rel_has_x86 = 1;
+    const int need_x86 = update_want_x86 && rel_has_x86 && !has_x86_split(games_dir, pkg);
+    droid_log("update: %s: release %lld, here %lld (%d file(s)%s)", repo, rel.version, have, rel.n,
+              need_x86 ? ", need x86_64" : "");
+    if (rel.version < have || (rel.version == have && !need_x86)) return 0;
 
     // the files, into <games>/.update/, each checked
     char work[300], path[UPDATE_FILES][420];
+    mkdir(games_dir, 0777);
     snprintf(work, sizeof(work), "%s/.update", games_dir);
     mkdir(work, 0777);
     for (int i = 0; i < rel.n; i++) {
