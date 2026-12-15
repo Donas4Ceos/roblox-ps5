@@ -638,6 +638,24 @@ int __android_log_write(int prio, const char *tag, const char *text) {
             return 1;
         }
     }
+    // Rate-limit noisy per-frame Lua / Roblox log floods (some experiences emit 500+ lines/s of
+    // script errors, growing android.log past 50 MB in minutes). Debug log (/app0/data/debug-log)
+    // keeps every line.
+    if (!settings.debug_log && prio <= 5 && tag && tag[0] == 'R' && !strcmp(tag, "Roblox")) {
+        static time_t win_sec;
+        static unsigned win_cnt, dropped;
+        const time_t now = time(NULL);
+        if (now != __atomic_load_n(&win_sec, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&win_sec, now, __ATOMIC_RELAXED);
+            __atomic_store_n(&win_cnt, 0, __ATOMIC_RELAXED);
+            const unsigned d = __atomic_exchange_n(&dropped, 0, __ATOMIC_RELAXED);
+            if (d > 0) droid_log("[I/Roblox] (suppressed %u noisy Roblox log lines in the last burst)", d);
+        }
+        if (__atomic_add_fetch(&win_cnt, 1, __ATOMIC_RELAXED) > 30) {
+            __atomic_add_fetch(&dropped, 1, __ATOMIC_RELAXED);
+            return 1;
+        }
+    }
     droid_log("[%s/%s] %s", log_level(prio), tag ? tag : "", text ? text : "");
     return 1;
 }
