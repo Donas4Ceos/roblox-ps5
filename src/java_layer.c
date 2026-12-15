@@ -6317,6 +6317,20 @@ static int rbx_key_is(const char *k, size_t kl, const char *want) {
 void rbx_session_mark(int logged_in); // gameactivity_host.c
 void rbx_keyboard_open(long long handle, const char *initial); // gameactivity_host.c
 void rbx_keyboard_hidden(void);       // gameactivity_host.c
+void rbx_on_game_did_leave(void);     // gameactivity_host.c
+void rbx_on_experience_start(void);   // gameactivity_host.c
+static jvalue rbx_game_did_leave(jobject self, const jvalue *a) {
+    (void)self;
+    (void)a;
+    rbx_on_game_did_leave();
+    return V();
+}
+static jvalue rbx_experience_start(jobject self, const jvalue *a) {
+    (void)self;
+    (void)a;
+    rbx_on_experience_start();
+    return V();
+}
 
 // NativeHelper.gameActivity_onDidLogInReceived(String): the account as JSON. The id, the user
 // name and the display name are kept in memory and never logged (the log would carry them).
@@ -6989,8 +7003,8 @@ static const jmeth methods[] = {
     { NULL, "size", "()I", rb_locale_size },
     { "com/google/androidgamesdk/GameActivity", "finish", "()V", rb_void },
     { NULL, "finish", "()V", rb_void },
-    { "com/roblox/client/startup/NativeHelper", "gameActivity_onExperienceStart", "()V", rb_void },
-    { NULL, "gameActivity_onExperienceStart", "()V", rb_void },
+    { "com/roblox/client/startup/NativeHelper", "gameActivity_onExperienceStart", "()V", rbx_experience_start },
+    { NULL, "gameActivity_onExperienceStart", "()V", rbx_experience_start },
     { "com/roblox/protocols/systemdialogplatforminterface/generated/IPlatformSystemDialogHandler$CppProxy", "<init>", "(J)V", rb_dialog_ctor },
     { NULL, "<init>", "(J)V", rb_dialog_ctor },
     { "com/roblox/protocols/systemdialogplatforminterface/generated/IPlatformSystemDialogHandler", "isAvailable", "()Z", rb_true },
@@ -7151,6 +7165,8 @@ static const jmeth methods[] = {
     { NULL, "gameActivity_onFlagsLoaded", "(Ljava/nio/ByteBuffer;)V", rb_void },
     { "com/roblox/client/startup/NativeHelper", "gameActivity_onGameLoaded", "(J)V", rb_void },
     { NULL, "gameActivity_onGameLoaded", "(J)V", rb_void },
+    { "com/roblox/client/startup/NativeHelper", "gameActivity_onLuaAppDidReturn", "()V", rbx_game_did_leave },
+    { NULL, "gameActivity_onLuaAppDidReturn", "()V", rbx_game_did_leave },
     { "com/roblox/client/startup/NativeHelper", "gameActivity_onScreenOrientationChanged", "(IZ)V", rb_void },
     { NULL, "gameActivity_onScreenOrientationChanged", "(IZ)V", rb_void },
     { "com/roblox/engine/jni/autovalue/InitParams", "isPotato", "()Z", rb_false },
@@ -7167,8 +7183,8 @@ static const jmeth methods[] = {
     { NULL, "create", "(Ljava/lang/String;Ljava/lang/String;Z)Lcom/roblox/engine/jni/autovalue/NativePurchaseContext;", rb_purchase_ctx },
     { "com/roblox/engine/jni/NativeGLJavaInterface", "exitGameWithError", "(I)V", rb_void },
     { NULL, "exitGameWithError", "(I)V", rb_void },
-    { "com/roblox/engine/jni/NativeGLJavaInterface", "gameDidLeave", "()V", rb_void },
-    { NULL, "gameDidLeave", "()V", rb_void },
+    { "com/roblox/engine/jni/NativeGLJavaInterface", "gameDidLeave", "()V", rbx_game_did_leave },
+    { NULL, "gameDidLeave", "()V", rbx_game_did_leave },
     { "com/roblox/engine/jni/NativeGLJavaInterface", "gameLoadedCallback", "(J)V", rb_void },
     { NULL, "gameLoadedCallback", "(J)V", rb_void },
     { "com/roblox/engine/jni/NativeGLJavaInterface", "getMobileAdvertisingId", "()V", rb_void },
@@ -8395,15 +8411,15 @@ static jvalue rbx_device_params_body(void) {
     o->field[3].z = 1;                  // cpu64Bit
     o->field[4].l = jstr("24049RN28L"); // deviceName (the Build model)
     o->field[5].l = jstr("");
-    o->field[6].i = 8192;               // deviceTotalMemoryMB
+    o->field[6].i = 16384;              // deviceTotalMemoryMB (PS5 16 GB -> top memory/texture tier)
     o->field[7].i = 1080;
     o->field[8].i = 1920;
     o->field[9].l = jstr("1920x1080");
     o->field[10].z = 0;
     o->field[11].z = 0;
-    o->field[12].i = 512;               // largeMemoryClass
+    o->field[12].i = 1024;              // largeMemoryClass
     o->field[15].l = jstr("Xiaomi");
-    o->field[16].i = 256;               // memoryClass
+    o->field[16].i = 512;               // memoryClass
     o->field[17].l = jstr("WIFI");
     o->field[18].l = jstr(rbx_os_version()); // osVersion: the one the SDK check reads
     o->field[19].l = jstr("");

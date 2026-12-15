@@ -35,6 +35,7 @@
 #include <sys/time.h>
 
 #include "game_settings.h"
+#include "rbx_cache.h"
 #include "android_shim.h"
 #include "arm_cpu.h"
 #include "arm_modules.h"
@@ -134,7 +135,7 @@ static int vf_owns(const void *f) {
 // 0% de codigo ARM y 45-99% en llamadas de la consola. Ahi esta el "0 fps": el trabajo era disco.
 // Esos dos directorios son cache de verdad, asi que ahora viven en el monticulo. rbx-storage se
 // queda en disco: es su almacen persistente, no ruido.
-#define MC_MAX 3072
+#define MC_MAX 6144
 #define MC_GROW (128u << 10)
 typedef struct {
     int used;
@@ -264,6 +265,8 @@ static memfile *mc_slot_locked(const char *name) {
 }
 static int mc_grow(memfile *m, size_t need) {
     size_t cap = m->cap;
+    if (cap >= need) return 1;
+    if (!cap && m->keep) cap = 4096;
     while (cap < need) cap = cap ? cap * 2 : MC_GROW;
     char *b = realloc(m->buf, cap);
     if (!b) return 0;
@@ -352,7 +355,7 @@ static int mc_fd_make(memfile *m) {
 // files live here (stat and rename answered from memory: mc_stat, mc_rename), and the renamed one
 // is put on the disk by a thread of ours (mc_writer) - read from memory until it is there. A file
 // whose bytes are on no disk yet is never pushed out of the table; past MC_KEEP_BYTES, the disk.
-#define MC_KEEP_BYTES (512ull << 20)
+#define MC_KEEP_BYTES (768ull << 20)
 static int mc_scope(const char *disk) { // 1: cache/wob (as before), 2: a download file
     if (!disk) return 0;
     if (strstr(disk, "/cache/wob/")) return 1;
@@ -360,6 +363,8 @@ static int mc_scope(const char *disk) { // 1: cache/wob (as before), 2: a downlo
     if (rbx < 0) rbx = droid_game_in("com.roblox.") != 0;
     if (!rbx) return 0;
     if (strstr(disk, "/cache/http-wob/")) return 2;
+    // These are rewritten in place. Even a single "wb" here took 1185 ms.
+    if (strstr(disk, "/cache/http/RBX") || strstr(disk, "/cache/cache/flag_cache.dat")) return 3;
     const char *b = strrchr(disk, '/');
     if (b && strstr(disk, "/cache/rbx-storage/") && !strncmp(b + 1, "tmp-", 4)) return 2;
     // its settings: GlobalBasicSettings_13.xml is written as <name>.RBX<hex>.tmp and renamed (952 ms,
@@ -456,6 +461,7 @@ static void *mc_writer(void *arg) {
         }
         if (len) memcpy(data, m->buf, len);
         pthread_mutex_unlock(&mc_lock);
+        // Keep writes off stdio (no libc stream lock) and signal mc_writer_busy for cooperative pacing.
         __atomic_store_n(&mc_writer_busy, 1, __ATOMIC_RELAXED);
         struct timespec wt0, wt1;
         clock_gettime(CLOCK_MONOTONIC, &wt0);
@@ -469,19 +475,19 @@ static void *mc_writer(void *arg) {
             size_t off = 0;
             while (off < len) {
                 ssize_t w = write(wfd, data + off, len - off);
+                if (w < 0 && errno == EINTR) continue;
                 if (w <= 0) break;
                 off += (size_t)w;
             }
-            ok = (off == len);
-            ok = (close(wfd) == 0) && ok;
+            ok = (close(wfd) == 0) && (off == len);
         }
         clock_gettime(CLOCK_MONOTONIC, &wt1);
         const double wms = (wt1.tv_sec - wt0.tv_sec) * 1e3 + (wt1.tv_nsec - wt0.tv_nsec) / 1e6;
         __atomic_store_n(&mc_writer_busy, 0, __ATOMIC_RELAXED);
-        free(data);
         pthread_mutex_lock(&mc_lock);
         if (m->used && m->gen == gen && m->pending) {
             if (ok) {
+                rbx_cache_written(name, data, len);
                 if (mc_scope(m->name) == 3) {
                     // Settings files (appStorage.json, IxpSettings.json, frm.cfg, videos/stats):
                     // keep evictable in RAM after flushing to disk so subsequent reads never stall on disk.
@@ -499,6 +505,7 @@ static void *mc_writer(void *arg) {
             unlink(name); // deleted or renamed away meanwhile: what we wrote is stale (one still in
                           // memory under this name writes itself again: left as it is)
         }
+        free(data);
         static long told;
         if (mc_written && (mc_written == 1 || mc_written % 200 == 0) && told != mc_written) {
             told = mc_written;
@@ -562,14 +569,9 @@ int mc_rename(const char *from, const char *to) {
     return 1;
 }
 // a descriptor with a kept file's bytes, for open() (memory, no disk); -2: not one of ours
-int mc_read_fd(const char *path) {
-    pthread_mutex_lock(&mc_lock);
-    memfile *m = mc_find_locked(path);
-    if (!m || !m->keep) {
-        pthread_mutex_unlock(&mc_lock);
-        return -2;
-    }
+static int mc_snapshot_locked(const memfile *m) {
     int fd = shm_open(SHM_ANON, O_RDWR, 0600);
+    if (fd >= 0 && ftruncate(fd, (off_t)m->len)) { close(fd); fd = -1; }
     size_t done = 0;
     if (fd >= 0) {
         while (m->buf && done < m->len) {
@@ -584,6 +586,12 @@ int mc_read_fd(const char *path) {
             lseek(fd, 0, SEEK_SET);
         }
     }
+    return fd;
+}
+int mc_read_fd(const char *path) {
+    pthread_mutex_lock(&mc_lock);
+    memfile *m = mc_find_locked(path);
+    int fd = m && m->keep ? mc_snapshot_locked(m) : -2;
     pthread_mutex_unlock(&mc_lock);
     return fd;
 }
@@ -594,9 +602,18 @@ static FILE *mc_open(const char *disk, const char *mode) {
     int wr = strchr(mode, 'w') != NULL || strchr(mode, 'a') != NULL;
     if (!wr && mode[0] != 'r') return NULL;
     const int sc = mc_scope(disk);
+    if (sc == 3 && mode[0] == 'a') return NULL;
     pthread_mutex_lock(&mc_lock);
     if (!mc_block) mc_block = calloc(MC_MAX, sizeof *mc_block);
     memfile *m = mc_block ? (sc == 1 ? mc_slot_locked(disk) : mc_find_locked(disk)) : NULL;
+    if (m && !wr && m->pending) {
+        // The writer may free and recycle the entry before this reader closes it.
+        int fd = mc_snapshot_locked(m);
+        pthread_mutex_unlock(&mc_lock);
+        FILE *f = fd >= 0 ? fdopen(fd, "r") : NULL;
+        if (!f && fd >= 0) close(fd);
+        return f;
+    }
     // outside the two scopes only a kept file read back (renamed, still on its way to the disk);
     // a download file read that is not here: the disk's (an older session's)
     if (sc == 0 && !(m && m->keep && !wr)) {
@@ -637,7 +654,7 @@ static FILE *mc_open(const char *disk, const char *mode) {
         m->name = strdup(disk);
     }
     if (wr) {
-        if (!mc_grow(m, MC_GROW)) {
+        if (!mc_grow(m, m->keep ? 4096 : MC_GROW)) {
             pthread_mutex_unlock(&mc_lock);
             return NULL;
         }
@@ -1420,7 +1437,9 @@ static FILE *b_fopen_timed(const char *path, const char *mode) {
         if (proc >= 0) {
             static int fb_told;
             if (fb_told++ < 8) droid_log("proc: fopen fallback to fdopen(%s)", path);
-            return fdopen(proc, "r");
+            FILE *stream = fdopen(proc, "r");
+            if (!stream) close(proc);
+            return stream;
         }
         return NULL;
     }
@@ -1437,11 +1456,21 @@ static FILE *b_fopen_timed(const char *path, const char *mode) {
         if (!told++) droid_log("files: %s discarded (Roblox log already in android.log)", disk);
         return (FILE *)bionic_sink;
     }
+    const int ro = mode && mode[0] == 'r' && !strchr(mode, '+');
+    if (!ro) rbx_cache_forget(disk);
     FILE *f = mc_open(disk, mode); // (su cache de ruido: en memoria, sin disco)
     if (!f) f = vf_open(disk, mode);
-    const int vf = f != NULL;
+    const int vf = mc_owns(f) || vf_owns(f);
     tb = fo_now(), fo_ms[2] += tb - ta, ta = tb;
-    if (!f) f = fopen(disk, mode);
+    uint64_t ticket = 0;
+    if (!f && ro) {
+        int fd = rbx_cache_fd(disk, &ticket);
+        if (fd >= 0 && !(f = fdopen(fd, "r"))) close(fd);
+    }
+    if (!f) {
+        f = fopen(disk, mode);
+        if (f && ticket) rbx_cache_fill(disk, fileno(f), ticket);
+    }
     if (!f && errno == ENOENT && mode && strchr(mode, 'w')) {
         // A write into a folder that is not there. Roblox wrote its cache/wob/wob-N files, the
         // folder went away part-way through the session, and the NULL made it abort (signal 6).

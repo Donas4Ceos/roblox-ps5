@@ -46,7 +46,8 @@
 #include "unity_patch.h"
 #include "apk_sign.h"
 #include "game_file.h"
-#include "game_update.h"
+#include "rbx_cache.h"
+#include "game_update.h" 
 #include "arm_modules.h"
 #include "jni_impl.h"
 #include "java_layer.h"
@@ -254,11 +255,13 @@ static void healthy_run_check(void) {
     if (!droid_tool("SyncLog")) droid_log_detail = 0;
     droid_log("log: 90 s in and running - a close from here on is not a silent end (the log as usual from now on)");
 }
+static int rbx_running;
 static int log_sync(void);
 static void *log_writer(void *arg) {
     (void)arg;
-    int ticks = 0;
+    unsigned ticks = 0;
     for (;;) {
+        const int rbx = __atomic_load_n(&rbx_running, __ATOMIC_ACQUIRE);
         if (log_sync()) {
             usleep(50 * 1000);
             log_flush_now();
@@ -268,11 +271,11 @@ static void *log_writer(void *arg) {
             pthread_mutex_lock(&log_lock);
             const size_t pending = log_head - log_tail;
             pthread_mutex_unlock(&log_lock);
-            if (++ticks >= 8 || pending >= 32768) { // flush every 2 s or on 32 KB burst (less /data write pressure)
-                ticks = 0;
+            if (++ticks % 8 == 0 || pending >= 32768) { // flush every 2 s or on 32 KB burst (less /data write pressure)
                 if (pending) log_flush_now();
             }
         }
+        if (rbx && ticks % 20 == 0) rbx_cache_tick();
         healthy_run_check();
     }
     return NULL;
@@ -621,7 +624,7 @@ void droid_pad_rumble_motors(float large, float small, int ms) {
 // a short rumble (the menus): strength 0-1, for ms; menu_pad stops it
 void droid_pad_rumble(float strength, int ms) {
     if (!rumble_ok || pad < 0 || !app_settings.vibration) return;
-    int v = (int)(strength * 255 + 0.5f);
+    int v = (int)(strength * 255.0f + 0.5f);
     v = v < 0 ? 0 : v > 255 ? 255 : v;
 #ifndef DROID_PC
     pad_vibration p = { (uint8_t)v, (uint8_t)v };
@@ -2254,6 +2257,8 @@ static int single_game_pick(lib_game *g) {
     // its folder) leaves alone: /data/hydroid/games - where a user puts the APK / XAPK they own
     static const char *const folders[2] = { APP0 "/game", "/data/hydroid/games" };
     mkdir("/data/hydroid", 0777);
+    const int roblox = !strcmp(pkg, "com.roblox.client");
+    int attempted = 0;
     // the game's newest version first, when /data/hydroid/update.txt says where from (checked:
     // signed by the game's own certificate; anything wrong and the game stays as it was)
     if (pkg[0] && game_update_check(pkg, "/data/hydroid/games", "/data/hydroid/update.txt", droid_show) > 0)
@@ -2263,7 +2268,7 @@ static int single_game_pick(lib_game *g) {
         int pick = -1;
         long long best = -1;
         for (int i = 0; i < n; i++)
-            if (!strcmp(games[i].id, pkg) || n == 1) { // (one file there: that one, whatever it says it is)
+            if (!strcmp(games[i].id, pkg) || (!roblox && n == 1)) {
                 // two versions side by side (a new one put in, the old one left): the newest
                 const long long vc = n == 1 ? 0 : library_version_code(games[i].path);
                 if (vc > best) best = vc, pick = i;
@@ -2271,6 +2276,11 @@ static int single_game_pick(lib_game *g) {
         if (pick < 0) {
             library_free(games, n);
             say(0, "one-game app: %s isn't in %s (%d games there)", pkg, folders[k], n);
+            if (roblox && !attempted && k == 1 && n < LIB_MAX) {
+                int rbx_download(void);
+                attempted = 1;
+                if (rbx_download()) k--; // scan the completed file immediately
+            }
             continue;
         }
         *g = games[pick];
@@ -2388,6 +2398,10 @@ int main(void) {
             }
             if (log_sync_forced) say(0, "log: the last run ended without a word - every line written at once this time");
             game_data_prepare();
+            if (!strcmp(g.id, "com.roblox.client")) {
+                rbx_cache_start();
+                __atomic_store_n(&rbx_running, 1, __ATOMIC_RELEASE);
+            }
             { // FsBench for every game (the Unity path runs it too, before this): only once a launch
                 static int benched;
                 void droid_fs_bench(void); // linux_abi.c

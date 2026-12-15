@@ -6,6 +6,7 @@
 #include "android_shim.h"
 
 #include <pthread.h>
+#include <unistd.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -539,12 +540,39 @@ static int log_min_prio(void) {
 }
 
 void rbx_signin_hint(int challenge); // gameactivity_host.c
+void arm_threads_report(void);       // arm_cpu.cpp
 void rbx_gp_rejoin(void);            // gameactivity_host.c: a teleport / new server, announce the pad again
 void rbx_gp_home_leave(void);        // gameactivity_host.c: starting to leave a game (stop haptics immediately)
 void rbx_gp_home_return(void);       // gameactivity_host.c: onLuaAppDidReturn (Home active again: rebind UserInput + pad)
 void rbx_haptics_on_game(void);      // gameactivity_host.c: push DualSense haptics state once a game DataModel loads
 void rbx_engine_created(void);       // gameactivity_host.c: android_main made its NativeEngine
 void droid_io_quiet(int ms);         // linux_abi.c: pause background cache flush/unlink during transitions
+// Leaving an experience freezes the screen for 7 to 110 s (the menu's scene, "Future is bright", made
+// late), then its pictures and videos slow to come: sample what every thread is doing from the leave
+// until 30 s after the menu draws again - every second for 20 s, then every 3 s, at most 60 samples -
+// with deep stacks, for the next fix. Debug only: tools.txt "LeaveScope".
+static int leave_sampler_busy;
+static volatile int leave_menu_seen;
+extern volatile int arm_report_deep; // arm_cpu.cpp: longer stacks in the thread report
+static void *leave_sampler(void *arg) {
+    (void)arg;
+    arm_report_deep = 1;
+    int menu_at = -1, at = 0; // (seconds since the leave)
+    for (int i = 0; i < 60; i++) {
+        const int step = i < 20 ? 1 : 3;
+        usleep((useconds_t)step * 1000 * 1000);
+        at += step;
+        droid_log("leave-sample %d (%d s after the leave):", i, at);
+        arm_threads_report();
+        if (__atomic_load_n(&leave_menu_seen, __ATOMIC_ACQUIRE)) { // then 30 s more: the menu's pictures loading
+            if (menu_at < 0) menu_at = at;
+            else if (at - menu_at >= 30) break;
+        }
+    }
+    arm_report_deep = 0;
+    __atomic_store_n(&leave_sampler_busy, 0, __ATOMIC_RELEASE);
+    return NULL;
+}
 int __android_log_write(int prio, const char *tag, const char *text) {
     if (text && strstr(text, "[android_main] Create a new NativeEngine")) rbx_engine_created();
     if (text && (strstr(text, "returnToLuaApp: (stage:UGCGame)") || strstr(text, "leaveUGCGameInternal"))) {
@@ -558,11 +586,33 @@ int __android_log_write(int prio, const char *tag, const char *text) {
     if (text && strstr(text, "onGameLoaded: placeId:") && !strstr(text, "placeId:0."))
         rbx_haptics_on_game();
     if (text && (strstr(text, "doTeleport") || strstr(text, "Teleported") || strstr(text, "Client:Disconnect"))) rbx_gp_rejoin();
+    if (tag && text && tag[0] == 'R' && !strcmp(tag, "Roblox") && strstr(text, "SingleSurfaceApp] leaveUGCGameInternal")) {
+        extern int droid_tool(const char *name); // game_settings.c: tools.txt "LeaveScope" turns the sampler on
+        if (droid_tool("LeaveScope") && !__atomic_exchange_n(&leave_sampler_busy, 1, __ATOMIC_ACQ_REL)) {
+            __atomic_store_n(&leave_menu_seen, 0, __ATOMIC_RELEASE);
+            pthread_t t;
+            if (pthread_create(&t, NULL, leave_sampler, NULL) == 0) pthread_detach(t);
+            else __atomic_store_n(&leave_sampler_busy, 0, __ATOMIC_RELEASE);
+        }
+    }
+    if (tag && text && tag[0] == 'R' && __atomic_load_n(&leave_sampler_busy, __ATOMIC_ACQUIRE) &&
+        (strstr(text, "] Future is bright") || strstr(text, "] Terrain TextureAtlas")))
+        __atomic_store_n(&leave_menu_seen, 1, __ATOMIC_RELEASE);
     if (tag && text && tag[0] == 'R' && !strcmp(tag, "Roblox") && strstr(text, "type(APP_READY")) { // (Roblox's own log line)
         if (strstr(text, "data(ChallengeHybridWebView)")) rbx_signin_hint(1);
         else if (strstr(text, "data(Landing)") || strstr(text, "data(Login)")) rbx_signin_hint(0);
     }
     if (prio < log_min_prio()) return 1;
+    // Suppress repetitive RbxStorage FileCache::remove ENOENT ("error: No error") spam that floods external android.log.
+    if (tag && text && tag[0] == 'R' && strstr(text, "FileCache::remove [ERROR] failed to remove file") &&
+        strstr(text, "error: No error")) {
+        static unsigned fc_err;
+        const unsigned n = __atomic_add_fetch(&fc_err, 1, __ATOMIC_RELAXED);
+        if (n > 5) {
+            if (n % 500 == 0) droid_log("[I/Roblox] (suppressed %u FileCache::remove 'No error' messages)", n);
+            return 1;
+        }
+    }
     droid_log("[%s/%s] %s", log_level(prio), tag ? tag : "", text ? text : "");
     return 1;
 }
