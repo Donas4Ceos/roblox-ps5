@@ -8,7 +8,6 @@
 // (a jclass is its name, strdup'd), which our code tells apart by the magic.
 
 #include "imangi_xls.h"
-#include "droid_locale.h"
 #include "firebase_rc.h"
 #include "java_layer.h"
 #include "video_tex.h"
@@ -981,8 +980,8 @@ static jvalue blast_version(jobject s, const jvalue *a) {
     extern const char *droid_version_name; // app_main.c
     return L(jstr(droid_version_name && droid_version_name[0] ? droid_version_name : "1.0"));
 }
-static jvalue blast_lang(jobject s, const jvalue *a) { (void)s; (void)a; return L(jstr(droid_lang())); }
-static jvalue blast_locale(jobject s, const jvalue *a) { (void)s; (void)a; return L(jstr(droid_locale_id())); }
+static jvalue blast_lang(jobject s, const jvalue *a) { (void)s; (void)a; return L(jstr("en")); }
+static jvalue blast_locale(jobject s, const jvalue *a) { (void)s; (void)a; return L(jstr("en_US")); }
 static jvalue blast_model(jobject s, const jvalue *a) { (void)s; (void)a; return L(jstr("Pixel 5")); }
 static jvalue blast_maker(jobject s, const jvalue *a) { (void)s; (void)a; return L(jstr("Google")); }
 static jvalue blast_api(jobject s, const jvalue *a) { (void)s; (void)a; return L(jstr("30")); }
@@ -1126,7 +1125,7 @@ static jvalue eos_no_tab(jobject s, const jvalue *a) {
     return J(4);
 }
 // getRealMetrics(DisplayMetrics): FalsoJNI's DisplayMetrics fields (widthPixels...) are fixed already
-static jvalue language_tag(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr(droid_locale_tag())); }
+static jvalue language_tag(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("en-US")); }
 
 extern const char *java_apk_path; // jni_impl.c
 extern const char *java_package; // jni_impl.c
@@ -2520,7 +2519,7 @@ static jvalue vib_effect(jobject self, const jvalue *a) { // VibrateWithPredefin
 // Android's own Vibrator (Unity's Handheld.Vibrate, Rovio's rumbler): on the DualSense's motors,
 // for VIBRATOR_GAMES (per_game). VibrationEffect.createOneShot / createWaveform keep their length
 // and strength; vibrate(effect) plays the last one made (games make it and play it at once).
-#define VIBRATOR_GAMES "com.nekki.vector,com.rovio.baba,com.roblox.client"
+#define VIBRATOR_GAMES "com.nekki.vector,com.rovio.baba"
 static int vib_last_ms = 40;
 static float vib_last_s = 0.6f;
 static jvalue avib_has(jobject self, const jvalue *a) { // Vibrator.hasVibrator / hasAmplitudeControl
@@ -2559,34 +2558,6 @@ static jvalue avib_vibrate_ms(jobject self, const jvalue *a) { // vibrate(long m
     vib_last_ms = a[0].j < 10 ? 10 : a[0].j > 1000 ? 1000 : (int)a[0].j;
     vib_last_s = 0.6f;
     return avib_vibrate(self, a);
-}
-static jvalue avib_cancel(jobject self, const jvalue *a) { // Vibrator.cancel()
-    (void)self; (void)a;
-    extern void droid_pad_rumble_motors(float large, float small, int ms);
-    droid_pad_rumble_motors(0.0f, 0.0f, 0);
-    return V();
-}
-static jvalue avib_predefined(jobject self, const jvalue *a) { // VibrationEffect.createPredefined(int effectId)
-    (void)self;
-    // EFFECT_CLICK=0, EFFECT_DOUBLE_CLICK=1, EFFECT_TICK=2, EFFECT_HEAVY_CLICK=5
-    vib_last_ms = a[0].i == 2 ? 15 : a[0].i == 5 ? 55 : 30;
-    vib_last_s = a[0].i == 2 ? 0.3f : a[0].i == 5 ? 0.85f : 0.55f;
-    return L((jobject)new_obj("android/os/VibrationEffect"));
-}
-
-// Roblox HapticProtocol MessageBus RawCallback handlers (registered in gameactivity_host.c)
-extern void rbx_haptic_on_message(int kind, const char *json);
-static jvalue rbx_hap_cb_support(jobject self, const jvalue *a) {
-    (void)self; rbx_haptic_on_message(0, cstr(a[0].l)); return V();
-}
-static jvalue rbx_hap_cb_motors(jobject self, const jvalue *a) {
-    (void)self; rbx_haptic_on_message(1, cstr(a[0].l)); return V();
-}
-static jvalue rbx_hap_cb_singleton(jobject self, const jvalue *a) {
-    (void)self; rbx_haptic_on_message(2, cstr(a[0].l)); return V();
-}
-static jvalue rbx_hap_cb_state(jobject self, const jvalue *a) {
-    (void)self; rbx_haptic_on_message(3, cstr(a[0].l)); return V();
 }
 
 // ---- the trusted root certificates (HTTPS): Android's Java trust store ----------------
@@ -2818,9 +2789,9 @@ static jvalue beacon_platform_ids(jobject self, const jvalue *a) {
              "{\"androidId\":\"%s\",\"buildId\":\"Build/RQ3A.211001.001\",\"installSource\":\"com.android.vending\","
              "\"bundleId\":\"%s\",\"carrierName\":\"\",\"networkType\":\"wifi\",\"installationTime\":1760000000000,"
              "\"lastUpdatedTime\":1760000000000,\"displayWidth\":1920,\"displayHeight\":1080,\"displayPPI\":160,"
-             "\"locale\":\"%s\",\"osName\":\"Android\",\"osVersion\":\"11\",\"deviceModel\":\"Pixel 5\","
+             "\"locale\":\"en_US\",\"osName\":\"Android\",\"osVersion\":\"11\",\"deviceModel\":\"Pixel 5\","
              "\"deviceManufacturer\":\"Google\",\"isChromeOS\":false,\"isDemoMode\":false}",
-             android_device_id(), java_package ? java_package : "", droid_locale_id());
+             android_device_id(), java_package ? java_package : "");
     return L(jstr(j));
 }
 
@@ -2873,9 +2844,9 @@ static jvalue service_manager(jobject self, const jvalue *a) {
 }
 
 // ---- the language and region: English, US (a locale plugin's own answers) ---------------
-static jvalue locale_language(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr(droid_lang())); }
-static jvalue locale_region(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr(droid_country())); }
-static jvalue locale_id(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr(droid_locale_id())); }
+static jvalue locale_language(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("en")); }
+static jvalue locale_region(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("US")); }
+static jvalue locale_id(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("en_US")); }
 static jvalue locale_currency(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("USD")); }
 static jvalue locale_currency_symbol(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("$")); }
 
@@ -3179,7 +3150,7 @@ static jvalue scopely_native_properties(jobject self, const jvalue *a) {
     const char *pairs[30] = {
         "deviceCarrier", "", "deviceBrand", "Google", "deviceModel", "Pixel 5",
         "deviceManufacturer", "Google", "androidId", id, "deviceId", id, "appBuildNumber", build,
-        "locale", droid_locale_id(), "adId", "", "adTrackingEnabled", "false", "idForVendor", "",
+        "locale", "en_US", "adId", "", "adTrackingEnabled", "false", "idForVendor", "",
         "macAddress", "02:00:00:00:00:00", "openGLVersion", "OpenGL ES 3.2", "isRooted", "false",
         "timeZoneOffset", zone,
     };
@@ -3195,7 +3166,7 @@ static jvalue sega_ad_id(jobject self, const jvalue *a) { // ad tracking off, as
 static jvalue sega_storage(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr(ifs_dir())); }
 static jvalue sega_locale(jobject self, const jvalue *a) { (void)self; (void)a; return I(1); } // LocaleID_US (en_US)
 static jvalue sega_connected(jobject self, const jvalue *a) { (void)self; (void)a; return Z(JNI_TRUE); }
-static jvalue hl_country(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr(droid_country())); }
+static jvalue hl_country(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("US")); }
 static jvalue hl_dp_to_px(jobject self, const jvalue *a) { (void)self; return I((jint)(a[0].f * 2.0f + 0.5f)); } // density 2
 // Hardlight's Google consent (hlcompliance.ConsentManagementPlatformGoogle): consent not
 // required, as Google's UMP answers outside the EU - the game heard nothing after "Agree" and
@@ -3311,7 +3282,7 @@ static jvalue gree_destroy(jobject self, const jvalue *a) {
 }
 static jvalue gree_true(jobject self, const jvalue *a) { (void)self; (void)a; return I(1); }
 static jvalue gree_void(jobject self, const jvalue *a) { (void)self; (void)a; return V(); }
-static jvalue hl_language(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr(droid_lang())); }
+static jvalue hl_language(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("en")); }
 // UNO (NetEase's com.netease.tools.Utility): free space in MB (0 was its "insufficient storage"),
 // its UUID and "app opened" record (SharedPreferences unoConfig on a phone: files of ours here),
 // the country. UNO only.
@@ -3350,7 +3321,7 @@ static jvalue uno_country(jobject self, const jvalue *a) { (void)self; (void)a; 
 // and BoomDeviceIdentifier, a file of the game's files folder ("" if none). Null / false: an
 // ArgumentNullException and "Failed to save the boom server identifier on device"
 static jvalue boom_locale(jobject self, const jvalue *a) { (void)self; (void)a; return I(2); }
-static jvalue boom_locale_text(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr(droid_locale_id())); }
+static jvalue boom_locale_text(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("en_US")); }
 static jvalue boom_country(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("US")); }
 static void boom_id_path(char *out, size_t n) { game_path(out, n, "files/sonic_boom_device_identifier"); }
 static jvalue boom_id_get(jobject self, const jvalue *a) {
@@ -6086,7 +6057,7 @@ static jvalue fb_init(jobject self, const jvalue *a) {
     return V();
 }
 static jvalue fb_sdk_version(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("18.0.0")); }
-static jvalue beacon_locale(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr(droid_locale_id())); }
+static jvalue beacon_locale(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("en_US")); }
 static jvalue beacon_empty(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("")); }
 
 static jvalue billing_start(jobject self, const jvalue *a) { // BillingClientStateListener.onBillingSetupFinished
@@ -7698,15 +7669,9 @@ static const jmeth methods[] = {
     { "android/os/Vibrator", "vibrate", "(Landroid.os.VibrationEffect;)V", avib_vibrate },
     { "android/os/Vibrator", "vibrate", "(Landroid/os/VibrationEffect;Landroid/media/AudioAttributes;)V", avib_vibrate },
     { "android/os/Vibrator", "vibrate", "([JI)V", avib_vibrate },
-    { "android/os/Vibrator", "cancel", "()V", avib_cancel },
     { "android/os/VibrationEffect", "createOneShot", "(JI)Landroid/os/VibrationEffect;", avib_one_shot },
-    { "android/os/VibrationEffect", "createPredefined", "(I)Landroid/os/VibrationEffect;", avib_predefined },
     { "android/os/VibrationEffect", "createWaveform", "([JI)Landroid/os/VibrationEffect;", avib_wave },
     { "android/os/VibrationEffect", "createWaveform", "([J[II)Landroid/os/VibrationEffect;", avib_wave },
-    { "com/roblox/ps5/HapticSupportCb", "run", "(Ljava/lang/String;)V", rbx_hap_cb_support },
-    { "com/roblox/ps5/HapticMotorsCb", "run", "(Ljava/lang/String;)V", rbx_hap_cb_motors },
-    { "com/roblox/ps5/HapticSingletonCb", "run", "(Ljava/lang/String;)V", rbx_hap_cb_singleton },
-    { "com/roblox/ps5/HapticStateCb", "run", "(Ljava/lang/String;)V", rbx_hap_cb_state },
     // C#'s AndroidJavaObject calls these on "java/lang/Object" with Object signatures: any class
     { NULL, "getInstallSourceInfo", "(Ljava/lang/String;)Ljava/lang/Object;", install_source },
     { NULL, "getApkContentsSigners", "()[Landroid/content/pm/Signature;", signers },
@@ -7995,8 +7960,8 @@ static jvalue king_dir(const char *sub) { // a folder of the game's, with its "/
 static jvalue king_cache_dir(jobject self, const jvalue *a) { (void)self; (void)a; return king_dir("cache"); }
 static jvalue king_home_dir(jobject self, const jvalue *a) { (void)self; (void)a; return king_dir("files"); }
 static jvalue king_shared_dir(jobject self, const jvalue *a) { (void)self; (void)a; return king_dir("shared"); }
-static jvalue king_language(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr(droid_lang())); }
-static jvalue king_country(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr(droid_country())); }
+static jvalue king_language(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("en")); }
+static jvalue king_country(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("US")); }
 static jvalue king_version(jobject self, const jvalue *a) {
     (void)self; (void)a;
     extern const char *droid_version_name; // app_main.c
@@ -8006,7 +7971,7 @@ static jvalue king_res_scale(jobject self, const jvalue *a) { (void)self; (void)
 
 // Roblox: nobody signed in (the real app's NativeUserJavaInterface with no account: id 0, empty names,
 // no membership), the device's locale, the process age in ms (SystemClock.elapsedRealtime() - start)
-static jvalue rbx_locale(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr(droid_roblox_locale())); }
+static jvalue rbx_locale(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("en_us")); }
 static jvalue rbx_empty_string(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("")); }
 static jvalue rbx_platform(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("Android")); }
 static jvalue rbx_theme(jobject self, const jvalue *a) { (void)self; (void)a; return L(jstr("Dark")); }
@@ -8035,7 +8000,6 @@ static const struct { jvalue (*fn)(jobject, const jvalue *); const char *sig_has
     { rovio_billing_new, NULL, "com.rovio.baba" }, { rovio_billing_init, NULL, "com.rovio.baba" },
     { avib_has, NULL, VIBRATOR_GAMES }, { avib_one_shot, NULL, VIBRATOR_GAMES }, { avib_wave, NULL, VIBRATOR_GAMES },
     { avib_vibrate, NULL, VIBRATOR_GAMES }, { avib_vibrate_ms, NULL, VIBRATOR_GAMES },
-    { avib_cancel, NULL, VIBRATOR_GAMES }, { avib_predefined, NULL, VIBRATOR_GAMES },
     { nekki_v2_device_id, NULL, "com.nekki.vector2" },
     { st_new, NULL, VIDEO_GAMES }, { st_listener, NULL, VIDEO_GAMES }, { st_update, NULL, VIDEO_GAMES },
     { st_matrix, NULL, VIDEO_GAMES }, { st_timestamp, NULL, VIDEO_GAMES }, { st_nothing, NULL, VIDEO_GAMES },
@@ -8407,7 +8371,7 @@ static jvalue rbx_device_params_body(void) {
     jobj *o = new_obj("com/roblox/engine/jni/model/DeviceParams");
     o->field[0].l = jstr("GoogleAndroidApp");
     o->field[1].l = jstr(droid_version_name && droid_version_name[0] ? droid_version_name : "2.748.1527");
-    o->field[2].l = jstr(strlen(droid_country()) == 2 ? droid_country() : "US"); // (a country: "419" isn't one)
+    o->field[2].l = jstr("US");
     o->field[3].z = 1;                  // cpu64Bit
     o->field[4].l = jstr("24049RN28L"); // deviceName (the Build model)
     o->field[5].l = jstr("");

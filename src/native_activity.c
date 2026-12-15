@@ -4,7 +4,6 @@
 // feeds, and AConfiguration.
 
 #include "native_activity.h"
-#include "droid_locale.h"
 #include "arm_cpu.h"
 
 #include <fcntl.h>
@@ -59,8 +58,7 @@ static __thread droid_looper *my_looper;
 
 static int looper_trace(void) {
     static int on = -1;
-    extern int droid_x86_game; // X86Native: on while its frames stop after the first (stage 16)
-    if (on < 0) on = getenv("DROID_LOOPER_TRACE") != NULL || droid_x86_game;
+    if (on < 0) on = getenv("DROID_LOOPER_TRACE") != NULL;
     static int lines;
     return on && lines++ < 300;
 }
@@ -149,11 +147,6 @@ static int64_t looper_now_ms(void) {
 
 static int looper_poll_once(int timeout_ms, int *out_fd, int *out_events, void **out_data) {
     droid_looper *l = my_looper ? my_looper : &the_looper;
-    extern int droid_x86_game;
-    if (droid_x86_game) { // its callbacks are the library's own native code: a 1 MB signal stack here too
-        void x86_altstack_here(void); // x86_imports.c
-        x86_altstack_here();
-    }
     { // which loopers get polled, by which threads (once each: a queue on one nobody polls is never read)
         static struct { void *l; unsigned long th; } seen[16];
         static int nseen;
@@ -443,8 +436,7 @@ static int choreo_due(droid_looper *l, int64_t *wait_ns) {
     for (int i = 0; i < n; i++) __atomic_add_fetch(&choreo_ran[run[i].kind], 1, __ATOMIC_RELAXED);
     {
         static int64_t said;
-        extern int droid_x86_game;
-        if (now - said > (droid_x86_game ? 1000000000LL : 5000000000LL)) {
+        if (now - said > 5000000000LL) {
             said = now;
             droid_log("choreographer: callbacks posted / run so far: frame %lu / %lu, vsync %lu / %lu, refresh-rate %lu / %lu (thread %lu)",
                       choreo_posted[0], choreo_ran[0], choreo_posted[1], choreo_ran[1], choreo_posted[2], choreo_ran[2],
@@ -582,12 +574,8 @@ static int32_t AConfiguration_getScreenSize(droid_config *c) { (void)c; return 4
 static int32_t AConfiguration_getSdkVersion(droid_config *c) { (void)c; return 30; }
 static int32_t AConfiguration_getUiModeType(droid_config *c) { (void)c; return 4; } // TV
 static int32_t AConfiguration_getTouchscreen(droid_config *c) { (void)c; return 1; } // none
-static void AConfiguration_getLanguage(droid_config *c, char *out) { (void)c; out[0] = droid_lang()[0]; out[1] = droid_lang()[1]; }
-static void AConfiguration_getCountry(droid_config *c, char *out) { // (two letters: "419" has none - US)
-    (void)c;
-    const char *k = strlen(droid_country()) == 2 ? droid_country() : "US";
-    out[0] = k[0], out[1] = k[1];
-}
+static void AConfiguration_getLanguage(droid_config *c, char *out) { (void)c; out[0] = 'e'; out[1] = 'n'; }
+static void AConfiguration_getCountry(droid_config *c, char *out) { (void)c; out[0] = 'U'; out[1] = 'S'; }
 
 // ---- the activity --------------------------------------------------------
 

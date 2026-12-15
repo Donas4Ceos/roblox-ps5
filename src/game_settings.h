@@ -105,7 +105,6 @@ int game_settings_save(void); // into game_dir/settings.txt; 0 ok
 // the game's own data in dir removed, as Android's "Clear storage": its saves, downloads and
 // caches (everything: the unpacked APKs too); our Options and the game's notes stay
 long game_clear(const char *dir, int everything);
-void game_version_note(long long vc); // the game file's versionCode: another one than before, the old unpacked files go
 // The game gone from the PS5: its file (games/ or game.*), its folder, its Vulkan copy. 0: done
 int game_delete(const char *file, const char *dir);
 // Its saves backed up / restored (game_backup.c): Hydroid-Backups/<game> on a USB drive, else on

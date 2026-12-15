@@ -17,9 +17,6 @@ cp -a "$dist/." "$app/"
 rm -rf "$app/sce_sys"
 cp -a "$here/sce_sys" "$app/sce_sys"
 cp "$here/single_game.txt" "$app/single_game.txt"
-# an update source of the repository's own (src/game_update.h), if it has one; without it, the
-# built-in one, used only when Roblox turns the version here away; the console's update.txt over both
-if [ -f "$here/update.txt" ]; then cp "$here/update.txt" "$app/update.txt"; fi
 mkdir -p "$app/game"
 cp "$here/docs/game-folder.txt" "$app/game/README.txt"
 

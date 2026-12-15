@@ -223,29 +223,6 @@ static int mc_stat_linux(const char *path, struct stat *s) {
     return 1;
 }
 
-// ---- ramdb: Roblox's rbx-storage.db (-wal/-journal) held in RAM, flushed off-thread ----
-// On PS5 /data, write throttling stalls each 24 B / 4 KB SQLite WAL pwrite() for ~955 ms
-// (82.3 s freeze caught in trace.txt on RbxStorageCleanup / walWriteToLog). Keeping the
-// SQLite DB + WAL in memory turns pwrite/pread/ftruncate into microseconds while preserving
-// the real host fd/inode for fcntl locks and flushing snapshots sequentially off-thread.
-int ramdb_owns(int fd);
-int ramdb_pread(int fd, void *buf, size_t n, int64_t off, ssize_t *out);
-int ramdb_read(int fd, void *buf, size_t n, ssize_t *out);
-void ramdb_close_fd(int fd);
-void droid_ramdb_flush(void);
-static int ramdb_slot_for(const char *path);
-static void ramdb_open_fd(int fd, int slot, const char *disk_path, int linux_flags);
-static void ramdb_clear_fd(int fd);
-static void ramdb_dup_fd(int old_fd, int new_fd);
-static int ramdb_pwrite(int fd, const void *buf, size_t n, int64_t off, ssize_t *out);
-static int ramdb_write(int fd, const void *buf, size_t n, ssize_t *out);
-static int ramdb_writev(int fd, const struct iovec *v, int n, ssize_t *out);
-static int ramdb_lseek(int fd, int64_t off, int whence, int64_t *out);
-static int ramdb_ftruncate(int fd, int64_t len, int *out);
-static void ramdb_fstat_fix(int fd, struct stat *s);
-static void ramdb_stat_fix(const char *path, struct stat *s);
-static int ramdb_unlink_path(const char *path, int (*fn)(const char *));
-
 static void dict_note(const char *what, const char *path, int r, long long size) {
     static int told;
     if (path && (strstr(path, ".dict") || strstr(path, "shared_compression")) && told++ < 40) droid_log("dict: %s(%s) -> %d (errno %d, size %lld)", what, path, r, r ? errno : 0, size);
@@ -269,11 +246,10 @@ static int l_stat(const char *path, linux_stat *out) {
     int r = stat(path, &s);
     cache_fs_end(ct);
     fs_slow("stat", path, t0);
-    if (r == 0) { // its size: with what waits to be written (write_behind.c / ramdb)
+    if (r == 0) { // its size: with what waits to be written (write_behind.c)
         long long size = (long long)s.st_size;
         wb_path_size(path, &size);
         s.st_size = (off_t)size;
-        ramdb_stat_fix(path, &s);
         to_linux_stat(&s, out);
     }
     else if (errno != ENOENT && errno != ENOTDIR) {
@@ -316,7 +292,6 @@ static int l_lstat(const char *path, linux_stat *out) {
         long long size = (long long)s.st_size;
         wb_path_size(path, &size);
         s.st_size = (off_t)size;
-        ramdb_stat_fix(path, &s);
         to_linux_stat(&s, out);
     }
     return r;
@@ -332,12 +307,6 @@ static int l_fstat(int fd, linux_stat *out) {
     }
     struct stat s;
     if (wb_fd_stat(fd, &s)) { // being written by us: its size known, nothing waits for the disk
-        to_linux_stat(&s, out);
-        return 0;
-    }
-    if (ramdb_owns(fd)) {
-        if (fstat(fd, &s) != 0) return -1;
-        ramdb_fstat_fix(fd, &s);
         to_linux_stat(&s, out);
         return 0;
     }
@@ -524,11 +493,7 @@ static int l_dup(int fd) {
     if (no_dup < 0) no_dup = getenv("DROID_NO_DUP") != NULL;
     int d = no_dup ? -1 : dup(fd);
     if (d < 0 && !no_dup) d = fcntl(fd, F_DUPFD, 0);
-    if (d >= 0) {
-        ramdb_dup_fd(fd, d);
-        return d;
-    }
-    if (fd < 0 || fd >= FD_PATHS) return d;
+    if (d >= 0 || fd < 0 || fd >= FD_PATHS) return d;
     pthread_mutex_lock(&fd_paths_lock);
     char *path = fd_paths[fd].path ? strdup(fd_paths[fd].path) : NULL;
     int flags = fd_paths[fd].flags;
@@ -538,7 +503,6 @@ static int l_dup(int fd) {
     if (d >= 0) {
         lseek(d, lseek(fd, 0, SEEK_CUR), SEEK_SET);
         note_fd(d, path, flags);
-        ramdb_dup_fd(fd, d);
     }
     static int logged;
     if (logged++ < 8) droid_log("dup(%d): refused, opened %s again -> %d", fd, path, d);
@@ -1190,144 +1154,6 @@ static void *pc_fill(void *arg) {
     return NULL;
 }
 
-// Pure in-memory copy of the small, frequently-polled /proc files (Roblox opens /proc/self/status
-// and /proc/self/stat ~1,680 times every 10 s). Returning 1 skips creating/opening a disk file and
-// avoids PS5 libc's fdopen() global stdio lock. 0: fall back to droid_proc_open().
-int droid_proc_mem(const char *path, char *out, size_t cap, size_t *len) {
-    if (!path || !out || cap < 2 || !len || strncmp(path, "/proc/", 6) != 0 || getenv("DROID_PC_PROC")) return 0;
-    const char *f = path + 6;
-    if (strncmp(f, "self/", 5) == 0) f += 5;
-    else if (strcmp(path, "/proc/meminfo") != 0 && strcmp(path, "/proc/cpuinfo") != 0 &&
-             strcmp(path, "/proc/version") != 0 && strcmp(f, "sys/vm/overcommit_memory") != 0 &&
-             strcmp(f, "sys/kernel/randomize_va_space") != 0 && strstr(f, "cpufreq/stats/time_in_state") == NULL) {
-        char *end;
-        long pid = strtol(f, &end, 10);
-        if (end != f && *end == '/' && pid == getpid()) f = end + 1;
-        else return 0;
-    }
-    size_t (*make)(char *, size_t) = NULL;
-    if (strcmp(path, "/proc/meminfo") == 0) make = proc_meminfo, f = "meminfo";
-    else if (strcmp(path, "/proc/cpuinfo") == 0) make = proc_cpuinfo, f = "cpuinfo";
-    else if (strcmp(path, "/proc/version") == 0) make = proc_version, f = "version";
-    else if (strcmp(f, "status") == 0) make = proc_status;
-    else if (strcmp(f, "stat") == 0) make = proc_stat_line;
-    else if (strcmp(f, "statm") == 0) make = proc_statm;
-    else if (strcmp(f, "oom_score") == 0 || strcmp(f, "oom_score_adj") == 0) make = proc_oom_score;
-    else if (strcmp(f, "cmdline") == 0) make = proc_cmdline;
-    else if (strcmp(f, "sys/vm/overcommit_memory") == 0) make = proc_overcommit;
-    else if (strcmp(f, "sys/kernel/randomize_va_space") == 0) make = proc_rndva;
-    else if (strstr(f, "cpufreq/stats/time_in_state") != NULL) make = proc_time_in_state, f = "time_in_state";
-    else return 0;
-    size_t n = 0;
-    if (!proc_cache_copy(f, out, cap - 1, &n)) {
-        n = make(out, cap - 1);
-        if (n >= cap) n = cap - 1;
-        proc_cache_put(f, out, n);
-    }
-    out[n] = 0;
-    *len = n;
-    return 1;
-}
-
-static pthread_mutex_t proc_sys_lock = PTHREAD_MUTEX_INITIALIZER;
-
-// Pure in-memory copy of ANY /proc, /sys, or build.prop file for fopen() (pf_open in bionic_shim.c):
-// avoids text_fd()'s /data/proc-PID-SEQ disk temp file and PS5 libc's fdopen() global stdio lock
-// (Hyperion's 40 s /proc/self/smaps & maps scans stalled 67-2838 ms on disk + 515-6678 ms in fdopen
-// and caused 1 s Vulkan present freezes whenever PS5's /data write throttle was active).
-int droid_proc_mem_alloc(const char *path, char *inline_buf, size_t inline_cap,
-                         char **out_ptr, size_t *out_len, int *out_heap) {
-    if (!path || !inline_buf || inline_cap < 2 || !out_ptr || !out_len || !out_heap || getenv("DROID_PC_PROC"))
-        return 0;
-    *out_ptr = inline_buf;
-    *out_heap = 0;
-    if (droid_proc_mem(path, inline_buf, inline_cap, out_len)) return 1;
-    if (!strcmp(path, "/system/build.prop") || !strcmp(path, "/vendor/build.prop") ||
-        !strcmp(path, "/system/etc/build.prop")) {
-        size_t n = system_build_prop(inline_buf, inline_cap - 1);
-        if (n >= inline_cap) n = inline_cap - 1;
-        inline_buf[n] = 0;
-        *out_len = n;
-        return 1;
-    }
-    if (strncmp(path, "/sys/", 5) == 0) {
-        int ok = 0;
-        size_t n = 0;
-        pthread_mutex_lock(&proc_sys_lock);
-        if (!strncmp(path, "/sys/devices/system/cpu/", 24) && sys_cpu(path + 24)) {
-            n = proc_sys(inline_buf, inline_cap - 1);
-            ok = 1;
-        } else if (!strcmp(path, "/sys/fs/selinux/context")) {
-            n = proc_selinux_context(inline_buf, inline_cap - 1);
-            ok = 1;
-        } else if (!strcmp(path, "/sys/fs/selinux/enforce")) {
-            n = (size_t)snprintf(inline_buf, inline_cap - 1, "1\n");
-            ok = 1;
-        } else if (!strncmp(path, "/sys/class/net/", 14)) {
-            const char *p = path + 14;
-            const char *last_slash = strrchr(p, '/');
-            if (last_slash && strcmp(last_slash + 1, "address") == 0) {
-                n = (size_t)snprintf(inline_buf, inline_cap - 1, "a5:b3:d1:e0:f2:c9\n");
-                ok = 1;
-            }
-        }
-        pthread_mutex_unlock(&proc_sys_lock);
-        if (!ok) return 0;
-        if (n >= inline_cap) n = inline_cap - 1;
-        inline_buf[n] = 0;
-        *out_len = n;
-        return 1;
-    }
-    if (strncmp(path, "/proc/", 6) != 0) return 0;
-    const char *f = path + 6;
-    if (strncmp(f, "self/", 5) == 0) f += 5;
-    else {
-        char *end;
-        long pid = strtol(f, &end, 10);
-        if (end != f && *end == '/' && pid == getpid()) f = end + 1;
-        else return 0;
-    }
-    size_t (*make)(char *, size_t) = NULL;
-    int is_smaps = 0;
-    if (strcmp(f, "maps") == 0 || strcmp(path + 6, "self/maps") == 0) make = proc_maps;
-    else if (strcmp(f, "smaps") == 0) { make = proc_smaps; is_smaps = 1; }
-    else if (strcmp(f, "mounts") == 0) make = proc_mounts;
-    else if (strcmp(f, "mountinfo") == 0) make = proc_mountinfo;
-    else if (strcmp(f, "auxv") == 0) make = proc_auxv;
-    else return 0;
-    if (!is_smaps && make != proc_maps) {
-        size_t n = make(inline_buf, inline_cap - 1);
-        if (n >= inline_cap) n = inline_cap - 1;
-        inline_buf[n] = 0;
-        *out_len = n;
-        return 1;
-    }
-    size_t cap = is_smaps ? (512u << 10) : (256u << 10);
-    char *buf = malloc(cap);
-    if (!buf) return 0;
-    size_t n = make(buf, cap - 1);
-    if (is_smaps && n == 0) { // large ARM JIT map count: retry with 24 MB buffer
-        free(buf);
-        cap = 24u << 20;
-        buf = malloc(cap);
-        if (!buf) return 0;
-        n = make(buf, cap - 1);
-    }
-    if (n >= cap) n = cap - 1;
-    buf[n] = 0;
-    if (n < inline_cap) {
-        memcpy(inline_buf, buf, n + 1);
-        free(buf);
-        *out_ptr = inline_buf;
-        *out_heap = 0;
-    } else {
-        *out_ptr = buf;
-        *out_heap = 1;
-    }
-    *out_len = n;
-    return 1;
-}
-
 int droid_proc_open(const char *path) {
     int is_sys = strncmp(path, "/sys/", 5) == 0;
     if (strncmp(path, "/proc/", 6) != 0 && !is_sys) {
@@ -1340,8 +1166,7 @@ int droid_proc_open(const char *path) {
     }
     if (getenv("DROID_PC_PROC")) return -2;
     if (is_sys) {
-        pthread_mutex_t *const sys_lock_ptr = &proc_sys_lock;
-        #define sys_lock (*sys_lock_ptr)
+        static pthread_mutex_t sys_lock = PTHREAD_MUTEX_INITIALIZER;
         static int sys_logged;
         pthread_mutex_lock(&sys_lock);
         int fd = -1;
@@ -1366,7 +1191,6 @@ int droid_proc_open(const char *path) {
             }
         }
         pthread_mutex_unlock(&sys_lock);
-        #undef sys_lock
         if (sys_logged++ < 12) droid_log("sys: %s -> %s", path, fd >= 0 ? "made" : "ENOENT");
         if (fd < 0) errno = ENOENT;
         return fd;
@@ -1410,7 +1234,7 @@ int droid_proc_open(const char *path) {
     // A hit answers from a buffer on the stack. Before this the 256 KB was asked for before the
     // cache was looked at, so Roblox's 1146 opens of /proc/self/statm in 10 s malloc'd and freed
     // 293 MB of it between them (53126 ms of CPU, and every thread waiting in futex for it).
-    size_t cap = make == proc_smaps ? (512u << 10) : (256 * 1024);
+    size_t cap = make == proc_smaps ? (24u << 20) : (256 * 1024);
     char stackbuf[4096];
     char *text = NULL;
     int on_heap = 0; // free() below must not get the stack buffer
@@ -1422,13 +1246,6 @@ int droid_proc_open(const char *path) {
         if (!text) { errno = ENOMEM; return -1; }
         on_heap = 1;
         n = make(text, cap);
-        if (make == proc_smaps && n == 0) {
-            free(text);
-            cap = 24u << 20;
-            text = malloc(cap);
-            if (!text) { errno = ENOMEM; return -1; }
-            n = make(text, cap);
-        }
         proc_cache_put(f, text, n);
     }
     if (!text) { errno = ENOMEM; return -1; }
@@ -1559,7 +1376,6 @@ static void open_counted(const char *path, double ms) {
                 droid_log("files: %s opened %d times in 10 s, %.0f ms (from %s)%s", top[k].path, top[k].n, top[k].ms,
                           top[k].from, ps5 > 1000 ? " - SLOW ON THE PS5 (about that many seconds' worth per 10 s)" : "");
             }
-        memset(top, 0, sizeof(top));
         used = 0;
         since = now;
     }
@@ -1575,18 +1391,13 @@ void ib2_sixty(const char *path, int flags) {
     if (on < 0) on = droid_game_in("com.ib2port.") != 0;
     const size_t n = strlen(path), k = strlen("/Library/Caches/port/Commands.txt");
     if (!on || (flags & 3) != 0 || n < k || strcmp(path + n - k, "/Library/Caches/port/Commands.txt")) return;
-    // (the buffer is on the heap: this runs in every fopen/open of every game, and Roblox's x86
-    // workers run their jobs on small stacks - 64 KB here walked off them, test 19)
     FILE *f = fopen(path, "rb");
     if (!f) return;
-    char *buf = malloc(65536);
-    if (!buf) { fclose(f); return; }
-    const size_t got = fread(buf, 1, 65535, f);
+    char buf[65536];
+    const size_t got = fread(buf, 1, sizeof(buf) - 1, f);
     fclose(f);
     buf[got] = 0;
-    const int has = strstr(buf, "MaxSmoothedFrameRate") != NULL;
-    free(buf);
-    if (has) return; // (the player's own .ipa or setting says)
+    if (strstr(buf, "MaxSmoothedFrameRate")) return; // (the player's own .ipa or setting says)
     if ((f = fopen(path, "ab"))) {
         fputs("\n; Added by Hydroid: 60 fps, as the Community Patch\nSet Engine MaxSmoothedFrameRate 62\n", f);
         fclose(f);
@@ -1674,17 +1485,11 @@ static int l_open(const char *path, int flags, int mode) {
         const char *disk = droid_real_path(path, real, sizeof(real));
         char fastp[600];
         if ((flags & 3) == 0 && !(flags & 0100 /* O_CREAT */)) disk = droid_fast_read_path(disk, fastp, sizeof(fastp));
-        const int rdb_slot = ramdb_slot_for(disk);
         uint64_t ticket = 0;
-        if (rdb_slot >= 0) {
-            hflags &= ~O_TRUNC; // (truncated in RAM by ramdb_open_fd; avoids disk wait)
+        fd = (flags & (3 | 0100 | 01000 | 0200000)) ? -1 : rbx_cache_fd(disk, &ticket);
+        if (fd < 0) {
             fd = open(disk, hflags, mode | 0666);
-        } else {
-            fd = (flags & (3 | 0100 | 01000 | 0200000)) ? -1 : rbx_cache_fd(disk, &ticket);
-            if (fd < 0) {
-                fd = open(disk, hflags, mode | 0666); // (0666: hydroid-apps' write service, another process, writes it too)
-                if (fd >= 0 && ticket) rbx_cache_fill(disk, fd, ticket);
-            }
+            if (fd >= 0 && ticket) rbx_cache_fill(disk, fd, ticket);
         }
         const size_t own = !strncmp(disk, "/data/homebrew/HYDROID-", 23) ? 23 : !strncmp(disk, APP0 "/data/", sizeof(APP0 "/data/") - 1) ? sizeof(APP0 "/data/") - 1 : 0;
         if (fd < 0 && errno == ENOENT && (hflags & O_CREAT) && own) {
@@ -1704,10 +1509,7 @@ static int l_open(const char *path, int flags, int mode) {
         }
         cache_fs_end(ct);
         fs_slow("open", path, t0);
-        if (fd >= 0) {
-            if (rdb_slot >= 0) ramdb_open_fd(fd, rdb_slot, disk, flags);
-            else { ramdb_clear_fd(fd); wb_open(fd, path, flags); }
-        }
+        if (fd >= 0) wb_open(fd, path, flags);
         // (a file opened to write that an older engine made 0600: readable by the file manager too)
         if (fd >= 0 && (flags & 03) && !(flags & 0100)) { // (O_CREAT: made 0644 above; one call less per new file)
             struct stat st;
@@ -1971,7 +1773,6 @@ static ssize_t l_read_chk(int fd, void *buf, size_t n, size_t buflen) {
         ssize_t r;
         if (net_nb_read(fd, buf, n, &r)) return r;
     }
-    { ssize_t rr; if (ramdb_read(fd, buf, n, &rr)) return rr; }
     return vfile_owns(fd) ? vfile_read(fd, buf, n) : droid_read_stdin_check(fd, read(fd, buf, n));
 }
 
@@ -2244,7 +2045,6 @@ static long l_write(int fd, const void *p, size_t n) {
         int net_nb_write(int fd, const void *buf, size_t n, ssize_t *out); // net_shim.c: a non-blocking socket
         ssize_t w;
         if (net_nb_write(fd, p, n, &w)) return (long)w;
-        if (ramdb_write(fd, p, n, &w)) return (long)w;
     }
     long r = wb_write(fd, p, n);
     if (r == -2) r = big_direct(fd, p, n, -1) ? (long)n : (long)write(fd, p, n);
@@ -2253,14 +2053,12 @@ static long l_write(int fd, const void *p, size_t n) {
     return r;
 }
 static long l_pwrite(int fd, const void *p, size_t n, long off) {
-    { ssize_t w; if (ramdb_pwrite(fd, p, n, (int64_t)off, &w)) return (long)w; }
     wb_flush(fd);
     wb_size_unknown(fd);
     if (off >= 0 && big_direct(fd, p, n, off)) return (long)n;
     return (long)pwrite(fd, p, n, off);
 }
 static long l_writev(int fd, const struct iovec *v, int n) {
-    { ssize_t w; if (ramdb_writev(fd, v, n, &w)) return (long)w; }
     wb_flush(fd);
     wb_size_unknown(fd);
     wb_seeked(fd, -1); // (written where the system says: our idea of where it is, gone)
@@ -2268,9 +2066,7 @@ static long l_writev(int fd, const struct iovec *v, int n) {
 }
 static long l_lseek(int fd, long off, int whence) {
     long at;
-    int64_t rat;
     if (vfile_owns(fd)) return (long)vfile_lseek(fd, off, whence);
-    if (ramdb_lseek(fd, (int64_t)off, whence, &rat)) return (long)rat;
     if (wb_lseek(fd, off, whence, &at)) return at; // where it is: no wait for the disk
     at = (long)lseek(fd, off, whence);
     if (at >= 0) wb_seeked(fd, at);
@@ -2299,7 +2095,6 @@ static int l_fsync(int fd) {
 }
 static int l_fdatasync(int fd) { return l_fsync(fd); }
 static int l_ftruncate(int fd, long len) {
-    { int r; if (ramdb_ftruncate(fd, (int64_t)len, &r)) return r; }
     wb_flush(fd);
     wb_size_unknown(fd);
     return ftruncate(fd, len);
@@ -2341,33 +2136,12 @@ int mc_forget(const char *path); // bionic_shim.c: the noise cache in memory, no
 // moment longer holds the right bytes, so the delete is queued and done by a thread of ours. A
 // path made again first (open with O_CREAT, a rename onto it, fopen to write) takes its entry off
 // the queue - and waits for one already under way - so nothing new is ever deleted.
-// The queue grows (to UL_MAX): a cache rebuilt from an empty rbx-storage.db deletes its ~9,000+
-// orphans in one go, and a full 4,096 queue sent the rest to the game's threads (~0.4 s each, the
-// Home at 1 fps for half an hour, 2026-12-14).
-#define UL_MAX 65536
-static char **ul_q;
-static int ul_n, ul_cap;
+#define UL_MAX 4096
+static char *ul_q[UL_MAX];
+static int ul_n;
 static const char *ul_busy; // the path the thread is deleting now
 static pthread_mutex_t ul_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ul_cond = PTHREAD_COND_INITIALIZER, ul_done = PTHREAD_COND_INITIALIZER;
-// Quiet window for background disk maintenance (mc_writer + ul_main) during Home / game transitions
-// so PS5's /data write throttle does not starve Roblox's own SQLite and Home asset loading.
-static volatile int64_t io_quiet_until_ms;
-static int64_t io_now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-void droid_io_quiet(int ms) {
-    const int64_t until = io_now_ms() + ms;
-    int64_t cur = __atomic_load_n(&io_quiet_until_ms, __ATOMIC_RELAXED);
-    while (until > cur && !__atomic_compare_exchange_n(&io_quiet_until_ms, &cur, until, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-}
-int droid_io_is_quiet(void) {
-    return io_now_ms() < __atomic_load_n(&io_quiet_until_ms, __ATOMIC_RELAXED);
-}
-
-int mc_writer_is_busy(void); // bionic_shim.c
 static int ul_started;
 static long ul_count;
 static void *ul_main(void *arg) {
@@ -2375,29 +2149,16 @@ static void *ul_main(void *arg) {
     pthread_mutex_lock(&ul_lock);
     for (;;) {
         while (!ul_n) pthread_cond_wait(&ul_cond, &ul_lock);
-        if ((droid_io_is_quiet() && ul_n < UL_MAX / 2) || mc_writer_is_busy()) {
-            pthread_mutex_unlock(&ul_lock);
-            usleep(200 * 1000);
-            pthread_mutex_lock(&ul_lock);
-            continue;
-        }
         char *p = ul_q[0];
         memmove(ul_q, ul_q + 1, (size_t)(ul_n - 1) * sizeof(ul_q[0]));
         ul_n--;
         ul_busy = p;
         pthread_mutex_unlock(&ul_lock);
-        const int64_t t0 = io_now_ms();
         unlink(p);
-        const int64_t dt = io_now_ms() - t0;
         pthread_mutex_lock(&ul_lock);
         ul_busy = NULL;
         pthread_cond_broadcast(&ul_done);
         free(p);
-        if (dt >= 200 && ul_n > 0) { // PS5 /data throttle active: yield briefly so game I/O can proceed
-            pthread_mutex_unlock(&ul_lock);
-            usleep(150 * 1000);
-            pthread_mutex_lock(&ul_lock);
-        }
     }
     return NULL;
 }
@@ -2426,16 +2187,10 @@ static int unlink_later(const char *p) {
             free(copy);
             return 1;
         }
-    if (ul_n >= ul_cap) {
-        const int cap = ul_cap ? ul_cap * 2 : 4096;
-        char **q = cap <= UL_MAX ? realloc(ul_q, (size_t)cap * sizeof(*q)) : NULL;
-        if (!q) {
-            pthread_mutex_unlock(&ul_lock);
-            free(copy);
-            return 0;
-        }
-        ul_q = q;
-        ul_cap = cap;
+    if (ul_n >= UL_MAX) {
+        pthread_mutex_unlock(&ul_lock);
+        free(copy);
+        return 0;
     }
     if (!ul_started) {
         pthread_t t;
@@ -2486,7 +2241,6 @@ static int l_unlink(const char *p) {
     rbx_cache_forget(p);
     int mc = mc_forget(b1); // (su cache de ruido: los bytes estaban en memoria, no en el disco)
     if (mc) return 0;
-    if (ramdb_slot_for(p) >= 0) return ramdb_unlink_path(p, unlink);
     if (unlink_later(p)) return 0;
     double t0 = fs_now();
     int ct = cache_fs_begin("unlink", p);
@@ -2500,463 +2254,12 @@ static int l_remove(const char *p) {
     DATA_ABS(p, b1);
     rbx_cache_forget(p);
     if (mc_forget(b1)) return 0; // (su cache de ruido: en memoria)
-    if (ramdb_slot_for(p) >= 0) return ramdb_unlink_path(p, remove);
     if (unlink_later(p)) return 0; // (a cache entry: deleted off the game's thread, above)
     int r = remove(p);
     if (r == 0) {
         big_unlinked(p);
         big_rmdir(p);
     }
-    return r;
-}
-
-// ---- ramdb implementation ----------------------------------------------------
-#define RAMDB_SLOTS 3
-#define RAMDB_FDS 4096
-#define RAMDB_FLUSH_INTERVAL_MS 60000
-
-typedef struct {
-    pthread_rwlock_t rw;
-    char path[512];
-    uint8_t *buf;
-    size_t len, cap;
-    unsigned gen;
-    int loaded, dirty, unlinked, open_refs;
-} ramdb_file;
-
-static ramdb_file ramdb_files[RAMDB_SLOTS] = {
-    { .rw = PTHREAD_RWLOCK_INITIALIZER },
-    { .rw = PTHREAD_RWLOCK_INITIALIZER },
-    { .rw = PTHREAD_RWLOCK_INITIALIZER },
-};
-static int ramdb_fd_slot[RAMDB_FDS];    // slot + 1 (0 = not owned)
-static int64_t ramdb_fd_pos[RAMDB_FDS]; // per-fd sequential offset
-static uint8_t ramdb_fd_app[RAMDB_FDS]; // O_APPEND flag per fd
-static pthread_mutex_t ramdb_flush_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t ramdb_init_lock = PTHREAD_MUTEX_INITIALIZER;
-static int ramdb_flusher_started;
-
-static int ramdb_ends_with(const char *s, const char *suf) {
-    const size_t ls = strlen(s), lf = strlen(suf);
-    return ls >= lf && memcmp(s + ls - lf, suf, lf) == 0;
-}
-static int ramdb_slot_for(const char *path) {
-    if (!path) return -1;
-    static int on = -1;
-    if (on < 0) {
-        int droid_tool(const char *name);    // game_settings.c
-        int droid_game_in(const char *list); // game_settings.c
-        // Opt-in (tools.txt "RamDb"): its snapshots rewrite the .db, then the -wal, in place - a
-        // close in the middle of one (the PS button, a crash) can leave a pair SQLite can't read
-        on = droid_game_in("com.roblox.") && droid_tool("RamDb");
-    }
-    if (!on) return -1;
-    if (ramdb_ends_with(path, "/files/appData/rbx-storage.db")) return 0;
-    if (ramdb_ends_with(path, "/files/appData/rbx-storage.db-wal")) return 1;
-    if (ramdb_ends_with(path, "/files/appData/rbx-storage.db-journal")) return 2;
-    return -1;
-}
-static int ramdb_slot_of(int fd) {
-    if (fd < 0 || fd >= RAMDB_FDS) return -1;
-    const int v = __atomic_load_n(&ramdb_fd_slot[fd], __ATOMIC_ACQUIRE);
-    return v > 0 && v <= RAMDB_SLOTS ? v - 1 : -1;
-}
-int ramdb_owns(int fd) { return ramdb_slot_of(fd) >= 0; }
-static void ramdb_clear_fd(int fd) {
-    if (fd >= 0 && fd < RAMDB_FDS && __atomic_load_n(&ramdb_fd_slot[fd], __ATOMIC_RELAXED))
-        __atomic_store_n(&ramdb_fd_slot[fd], 0, __ATOMIC_RELEASE);
-}
-static int ramdb_grow_locked(ramdb_file *f, size_t need) {
-    if (need <= f->cap) return 1;
-    size_t ncap = f->cap ? f->cap : (64u << 10);
-    if (need > (16u << 20)) {
-        ncap = (need + (4u << 20) - 1) & ~((size_t)(4u << 20) - 1);
-    } else {
-        while (ncap < need) ncap <<= 1;
-    }
-    uint8_t *nb = realloc(f->buf, ncap);
-    if (!nb) return 0;
-    f->buf = nb;
-    f->cap = ncap;
-    return 1;
-}
-static void ramdb_flush_impl(int force) {
-    typedef struct {
-        char path[512];
-        uint8_t *buf;
-        size_t len;
-        unsigned gen;
-        int valid;
-    } ramdb_snap;
-    ramdb_snap snaps[RAMDB_SLOTS];
-    memset(snaps, 0, sizeof(snaps));
-
-    pthread_mutex_lock(&ramdb_flush_lock);
-    // Snapshot all dirty slots under rdlocks in fixed order 0..RAMDB_SLOTS-1 (consistent .db + -wal)
-    for (int i = 0; i < RAMDB_SLOTS; i++) pthread_rwlock_rdlock(&ramdb_files[i].rw);
-    int any = 0;
-    for (int i = 0; i < RAMDB_SLOTS; i++) {
-        ramdb_file *f = &ramdb_files[i];
-        if (f->loaded && !f->unlinked && f->dirty && f->path[0]) {
-            uint8_t *cp = malloc(f->len ? f->len : 1);
-            if (cp) {
-                if (f->len > 0) memcpy(cp, f->buf, f->len);
-                snprintf(snaps[i].path, sizeof(snaps[i].path), "%s", f->path);
-                snaps[i].buf = cp;
-                snaps[i].len = f->len;
-                snaps[i].gen = f->gen;
-                snaps[i].valid = 1;
-                any = 1;
-            }
-        }
-    }
-    for (int i = RAMDB_SLOTS - 1; i >= 0; i--) pthread_rwlock_unlock(&ramdb_files[i].rw);
-    if (!any) {
-        pthread_mutex_unlock(&ramdb_flush_lock);
-        return;
-    }
-
-    const double t0 = fs_now();
-    int wrote_any = 0;
-    for (int i = 0; i < RAMDB_SLOTS; i++) {
-        if (!snaps[i].valid) continue;
-        int wfd = open(snaps[i].path, O_WRONLY | O_CREAT, 0666);
-        int ok = (wfd >= 0);
-        if (ok) {
-            size_t off = 0;
-            while (off < snaps[i].len) {
-                if (!force && (droid_io_is_quiet() || mc_writer_is_busy())) {
-                    usleep(200000);
-                    continue;
-                }
-                const size_t chunk = (snaps[i].len - off) > (1u << 20) ? (1u << 20) : (snaps[i].len - off);
-                const double ct0 = fs_now();
-                const ssize_t w = pwrite(wfd, snaps[i].buf + off, chunk, (off_t)off);
-                const double cdt = fs_now() - ct0; // fs_now() is already in ms
-                if (w <= 0) { ok = 0; break; }
-                off += (size_t)w;
-                if (!force && cdt >= 200.0) usleep(100000);
-            }
-            if (ok && ftruncate(wfd, (off_t)snaps[i].len) != 0) ok = 0;
-            close(wfd);
-        }
-        if (ok) {
-            pthread_rwlock_wrlock(&ramdb_files[i].rw);
-            if (ramdb_files[i].gen == snaps[i].gen) ramdb_files[i].dirty = 0;
-            pthread_rwlock_unlock(&ramdb_files[i].rw);
-            wrote_any = 1;
-        }
-        free(snaps[i].buf);
-    }
-    const double dt = fs_now() - t0;
-    if (wrote_any) {
-        droid_log("ramdb: flushed%s (db %zu KB, wal %zu KB) in %.0f ms", force ? " [sync]" : "",
-                  snaps[0].valid ? (snaps[0].len >> 10) : 0, snaps[1].valid ? (snaps[1].len >> 10) : 0, dt);
-    }
-    pthread_mutex_unlock(&ramdb_flush_lock);
-}
-void droid_ramdb_flush(void) { ramdb_flush_impl(1); }
-static void *ramdb_flusher_main(void *arg) {
-    (void)arg;
-    int64_t last_ms = io_now_ms();
-    for (;;) {
-        usleep(2000000);
-        const int64_t now = io_now_ms();
-        if (now - last_ms < RAMDB_FLUSH_INTERVAL_MS) continue;
-        if (droid_io_is_quiet() || mc_writer_is_busy()) continue;
-        int dirty = 0;
-        for (int i = 0; i < RAMDB_SLOTS; i++) {
-            pthread_rwlock_rdlock(&ramdb_files[i].rw);
-            if (ramdb_files[i].loaded && !ramdb_files[i].unlinked && ramdb_files[i].dirty) dirty = 1;
-            pthread_rwlock_unlock(&ramdb_files[i].rw);
-        }
-        if (!dirty) {
-            last_ms = now;
-            continue;
-        }
-        ramdb_flush_impl(0);
-        last_ms = io_now_ms();
-    }
-    return NULL;
-}
-static void ramdb_ensure_flusher(void) {
-    if (__atomic_load_n(&ramdb_flusher_started, __ATOMIC_ACQUIRE)) return;
-    pthread_mutex_lock(&ramdb_init_lock);
-    if (!ramdb_flusher_started) {
-        pthread_t t;
-        if (pthread_create(&t, NULL, ramdb_flusher_main, NULL) == 0) pthread_detach(t);
-        atexit(droid_ramdb_flush);
-        __atomic_store_n(&ramdb_flusher_started, 1, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&ramdb_init_lock);
-}
-static void ramdb_open_fd(int fd, int slot, const char *disk_path, int linux_flags) {
-    if (fd < 0 || fd >= RAMDB_FDS || slot < 0 || slot >= RAMDB_SLOTS) return;
-    ramdb_file *f = &ramdb_files[slot];
-    pthread_rwlock_wrlock(&f->rw);
-    if (!f->loaded || f->unlinked) {
-        snprintf(f->path, sizeof(f->path), "%s", disk_path);
-        f->len = 0;
-        f->dirty = 0;
-        if (linux_flags & 01000 /* O_TRUNC */) {
-            f->dirty = 1;
-            f->gen++;
-        } else {
-            struct stat st;
-            if (fstat(fd, &st) == 0 && st.st_size > 0) {
-                const size_t sz = (size_t)st.st_size;
-                if (ramdb_grow_locked(f, sz)) {
-                    size_t done = 0;
-                    while (done < sz) {
-                        const ssize_t r = pread(fd, f->buf + done, sz - done, (off_t)done);
-                        if (r <= 0) break;
-                        done += (size_t)r;
-                    }
-                    f->len = done;
-                }
-            }
-        }
-        f->loaded = 1;
-        f->unlinked = 0;
-        droid_log("ramdb: %s in memory (%zu KB)", f->path, f->len >> 10);
-    } else if (linux_flags & 01000 /* O_TRUNC */) {
-        f->len = 0;
-        f->dirty = 1;
-        f->gen++;
-    }
-    const int64_t init_pos = (linux_flags & 02000 /* O_APPEND */) ? (int64_t)f->len : 0;
-    f->open_refs++;
-    pthread_rwlock_unlock(&f->rw);
-    __atomic_store_n(&ramdb_fd_pos[fd], init_pos, __ATOMIC_RELAXED);
-    ramdb_fd_app[fd] = (linux_flags & 02000) ? 1 : 0;
-    __atomic_store_n(&ramdb_fd_slot[fd], slot + 1, __ATOMIC_RELEASE);
-    ramdb_ensure_flusher();
-}
-void ramdb_close_fd(int fd) {
-    const int s = ramdb_slot_of(fd);
-    if (s < 0) return;
-    __atomic_store_n(&ramdb_fd_slot[fd], 0, __ATOMIC_RELEASE);
-    ramdb_file *f = &ramdb_files[s];
-    pthread_rwlock_wrlock(&f->rw);
-    if (f->open_refs > 0) f->open_refs--;
-    pthread_rwlock_unlock(&f->rw);
-}
-static void ramdb_dup_fd(int old_fd, int new_fd) {
-    if (new_fd < 0 || new_fd >= RAMDB_FDS) return;
-    const int s = ramdb_slot_of(old_fd);
-    if (s < 0) { ramdb_clear_fd(new_fd); return; }
-    ramdb_file *f = &ramdb_files[s];
-    pthread_rwlock_wrlock(&f->rw);
-    f->open_refs++;
-    pthread_rwlock_unlock(&f->rw);
-    __atomic_store_n(&ramdb_fd_pos[new_fd], __atomic_load_n(&ramdb_fd_pos[old_fd], __ATOMIC_RELAXED), __ATOMIC_RELAXED);
-    ramdb_fd_app[new_fd] = ramdb_fd_app[old_fd];
-    __atomic_store_n(&ramdb_fd_slot[new_fd], s + 1, __ATOMIC_RELEASE);
-}
-int ramdb_pread(int fd, void *buf, size_t n, int64_t off, ssize_t *out) {
-    const int s = ramdb_slot_of(fd);
-    if (s < 0) return 0;
-    if (off < 0) { errno = EINVAL; *out = -1; return 1; }
-    ramdb_file *f = &ramdb_files[s];
-    pthread_rwlock_rdlock(&f->rw);
-    size_t got = 0;
-    if ((size_t)off < f->len && n > 0) {
-        const size_t avail = f->len - (size_t)off;
-        got = n < avail ? n : avail;
-        memcpy(buf, f->buf + off, got);
-    }
-    pthread_rwlock_unlock(&f->rw);
-    *out = (ssize_t)got;
-    return 1;
-}
-int ramdb_read(int fd, void *buf, size_t n, ssize_t *out) {
-    const int s = ramdb_slot_of(fd);
-    if (s < 0) return 0;
-    ramdb_file *f = &ramdb_files[s];
-    pthread_rwlock_rdlock(&f->rw);
-    const int64_t off = __atomic_load_n(&ramdb_fd_pos[fd], __ATOMIC_RELAXED);
-    size_t got = 0;
-    if (off >= 0 && (size_t)off < f->len && n > 0) {
-        const size_t avail = f->len - (size_t)off;
-        got = n < avail ? n : avail;
-        memcpy(buf, f->buf + off, got);
-        __atomic_store_n(&ramdb_fd_pos[fd], off + (int64_t)got, __ATOMIC_RELAXED);
-    }
-    pthread_rwlock_unlock(&f->rw);
-    *out = (ssize_t)got;
-    return 1;
-}
-static int ramdb_pwrite(int fd, const void *buf, size_t n, int64_t off, ssize_t *out) {
-    const int s = ramdb_slot_of(fd);
-    if (s < 0) return 0;
-    if (off < 0) { errno = EINVAL; *out = -1; return 1; }
-    ramdb_file *f = &ramdb_files[s];
-    pthread_rwlock_wrlock(&f->rw);
-    const size_t end = (size_t)off + n;
-    if (end > f->cap && !ramdb_grow_locked(f, end)) {
-        pthread_rwlock_unlock(&f->rw);
-        errno = ENOSPC;
-        *out = -1;
-        return 1;
-    }
-    if ((size_t)off > f->len) memset(f->buf + f->len, 0, (size_t)off - f->len);
-    if (n > 0) memcpy(f->buf + off, buf, n);
-    if (end > f->len) f->len = end;
-    f->dirty = 1;
-    f->gen++;
-    pthread_rwlock_unlock(&f->rw);
-    *out = (ssize_t)n;
-    return 1;
-}
-static int ramdb_write(int fd, const void *buf, size_t n, ssize_t *out) {
-    const int s = ramdb_slot_of(fd);
-    if (s < 0) return 0;
-    ramdb_file *f = &ramdb_files[s];
-    pthread_rwlock_wrlock(&f->rw);
-    const int64_t off = ramdb_fd_app[fd] ? (int64_t)f->len : __atomic_load_n(&ramdb_fd_pos[fd], __ATOMIC_RELAXED);
-    if (off < 0) {
-        pthread_rwlock_unlock(&f->rw);
-        errno = EINVAL;
-        *out = -1;
-        return 1;
-    }
-    const size_t end = (size_t)off + n;
-    if (end > f->cap && !ramdb_grow_locked(f, end)) {
-        pthread_rwlock_unlock(&f->rw);
-        errno = ENOSPC;
-        *out = -1;
-        return 1;
-    }
-    if ((size_t)off > f->len) memset(f->buf + f->len, 0, (size_t)off - f->len);
-    if (n > 0) memcpy(f->buf + off, buf, n);
-    if (end > f->len) f->len = end;
-    f->dirty = 1;
-    f->gen++;
-    __atomic_store_n(&ramdb_fd_pos[fd], off + (int64_t)n, __ATOMIC_RELAXED);
-    pthread_rwlock_unlock(&f->rw);
-    *out = (ssize_t)n;
-    return 1;
-}
-static int ramdb_writev(int fd, const struct iovec *v, int n, ssize_t *out) {
-    const int s = ramdb_slot_of(fd);
-    if (s < 0) return 0;
-    size_t total = 0;
-    for (int i = 0; i < n; i++) total += v[i].iov_len;
-    ramdb_file *f = &ramdb_files[s];
-    pthread_rwlock_wrlock(&f->rw);
-    int64_t off = ramdb_fd_app[fd] ? (int64_t)f->len : __atomic_load_n(&ramdb_fd_pos[fd], __ATOMIC_RELAXED);
-    if (off < 0) {
-        pthread_rwlock_unlock(&f->rw);
-        errno = EINVAL;
-        *out = -1;
-        return 1;
-    }
-    const size_t end = (size_t)off + total;
-    if (end > f->cap && !ramdb_grow_locked(f, end)) {
-        pthread_rwlock_unlock(&f->rw);
-        errno = ENOSPC;
-        *out = -1;
-        return 1;
-    }
-    if ((size_t)off > f->len) memset(f->buf + f->len, 0, (size_t)off - f->len);
-    size_t at = (size_t)off;
-    for (int i = 0; i < n; i++) {
-        if (v[i].iov_len > 0) {
-            memcpy(f->buf + at, v[i].iov_base, v[i].iov_len);
-            at += v[i].iov_len;
-        }
-    }
-    if (end > f->len) f->len = end;
-    f->dirty = 1;
-    f->gen++;
-    __atomic_store_n(&ramdb_fd_pos[fd], (int64_t)at, __ATOMIC_RELAXED);
-    pthread_rwlock_unlock(&f->rw);
-    *out = (ssize_t)total;
-    return 1;
-}
-static int ramdb_lseek(int fd, int64_t off, int whence, int64_t *out) {
-    const int s = ramdb_slot_of(fd);
-    if (s < 0) return 0;
-    ramdb_file *f = &ramdb_files[s];
-    pthread_rwlock_rdlock(&f->rw);
-    int64_t base;
-    if (whence == SEEK_SET) base = 0;
-    else if (whence == SEEK_CUR) base = __atomic_load_n(&ramdb_fd_pos[fd], __ATOMIC_RELAXED);
-    else if (whence == SEEK_END) base = (int64_t)f->len;
-    else {
-        pthread_rwlock_unlock(&f->rw);
-        errno = EINVAL;
-        *out = -1;
-        return 1;
-    }
-    const int64_t pos = base + off;
-    if (pos < 0) {
-        pthread_rwlock_unlock(&f->rw);
-        errno = EINVAL;
-        *out = -1;
-        return 1;
-    }
-    __atomic_store_n(&ramdb_fd_pos[fd], pos, __ATOMIC_RELAXED);
-    pthread_rwlock_unlock(&f->rw);
-    *out = pos;
-    return 1;
-}
-static int ramdb_ftruncate(int fd, int64_t len, int *out) {
-    const int s = ramdb_slot_of(fd);
-    if (s < 0) return 0;
-    if (len < 0) { errno = EINVAL; *out = -1; return 1; }
-    ramdb_file *f = &ramdb_files[s];
-    pthread_rwlock_wrlock(&f->rw);
-    if ((size_t)len > f->len) {
-        if ((size_t)len > f->cap && !ramdb_grow_locked(f, (size_t)len)) {
-            pthread_rwlock_unlock(&f->rw);
-            errno = ENOSPC;
-            *out = -1;
-            return 1;
-        }
-        memset(f->buf + f->len, 0, (size_t)len - f->len);
-    }
-    f->len = (size_t)len;
-    f->dirty = 1;
-    f->gen++;
-    pthread_rwlock_unlock(&f->rw);
-    *out = 0;
-    return 1;
-}
-static void ramdb_fstat_fix(int fd, struct stat *s) {
-    const int slot = ramdb_slot_of(fd);
-    if (slot < 0) return;
-    ramdb_file *f = &ramdb_files[slot];
-    pthread_rwlock_rdlock(&f->rw);
-    s->st_size = (off_t)f->len;
-    s->st_blocks = (blkcnt_t)((f->len + 511) / 512);
-    pthread_rwlock_unlock(&f->rw);
-}
-static void ramdb_stat_fix(const char *path, struct stat *s) {
-    const int slot = ramdb_slot_for(path);
-    if (slot < 0) return;
-    ramdb_file *f = &ramdb_files[slot];
-    pthread_rwlock_rdlock(&f->rw);
-    if (f->loaded && !f->unlinked) {
-        s->st_size = (off_t)f->len;
-        s->st_blocks = (blkcnt_t)((f->len + 511) / 512);
-    }
-    pthread_rwlock_unlock(&f->rw);
-}
-static int ramdb_unlink_path(const char *path, int (*fn)(const char *)) {
-    const int slot = ramdb_slot_for(path);
-    pthread_mutex_lock(&ramdb_flush_lock);
-    if (slot >= 0) {
-        ramdb_file *f = &ramdb_files[slot];
-        pthread_rwlock_wrlock(&f->rw);
-        f->len = 0;
-        f->dirty = 0;
-        f->unlinked = 1;
-        f->gen++;
-        pthread_rwlock_unlock(&f->rw);
-    }
-    const int r = fn(path);
-    pthread_mutex_unlock(&ramdb_flush_lock);
     return r;
 }
 static int l_access(const char *p, int m) {
@@ -2977,11 +2280,10 @@ static int l_truncate(const char *p, long len) { ABS(p, b1); rbx_cache_forget(p)
 // even that is refused), the old one removed
 static int copy_file(const char *a, const char *b) {
     int in = open(a, O_RDONLY), out = in >= 0 ? open(b, O_WRONLY | O_CREAT | O_TRUNC, 0666) : -1;
-    char *buf = malloc(65536); // (heap: the x86 library's workers call in on small stacks)
-    ssize_t r = buf ? 0 : -1;
-    while (buf && out >= 0 && (r = read(in, buf, 65536)) > 0)
+    char buf[65536];
+    ssize_t r = 0;
+    while (out >= 0 && (r = read(in, buf, sizeof(buf))) > 0)
         if (write(out, buf, (size_t)r) != r) { r = -1; break; }
-    free(buf);
     if (in >= 0) close(in);
     if (out >= 0) close(out);
     return out >= 0 && r == 0 ? 0 : -1;
@@ -3406,14 +2708,8 @@ typedef struct {
     int lazy;           // the protection its pages get when first touched (0: only by mprotect / MAP_FIXED)
     int file_fd;        // (a file's read-only mapping, lazy) its pieces read from here at their first touch; -1: none
     int64_t file_off;
-    size_t asked;       // the length the game asked (len is it rounded up to 2 MB pieces)
-    uint32_t *gone;     // per VCHUNK: its 64 KB parts the game unmapped (vres_unmap_part); NULL: none yet
 } vreserve;
-// (256 was full after a few Roblox teleports: every reservation it unmapped in parts, or whole
-// but smaller than its 2 MB piece, stayed here for ever - "no way to reserve 24 KB", then its
-// allocator's memory taken as real memory and the console out of it, 2026-12-11)
-#define VRES_MAX 1024
-static vreserve vres[VRES_MAX];
+static vreserve vres[256];
 static int vres_count;
 
 static vreserve *vres_at(const void *addr) {
@@ -3433,11 +2729,7 @@ static void *vres_reserve(size_t len, void *hint) {
     static int tries_logged;
     int log = tries_logged++ < 4;
     size_t sz = (len + VCHUNK - 1) & ~(size_t)(VCHUNK - 1);
-    if (vres_count == VRES_MAX) {
-        static int told;
-        if (!told++) droid_log("reserve: the reservations' table is full (%d)", vres_count);
-        return NULL;
-    }
+    if (vres_count == 256) return NULL;
     // where the game asked, when it is free (Linux's hint: Genshin Impact's GC builds its heap
     // at 0x7000000000 and counts from there - elsewhere, its sizes came out negative)
     if (hint && !((uintptr_t)hint & (VCHUNK - 1))) {
@@ -3461,8 +2753,6 @@ static void *vres_reserve(size_t len, void *hint) {
             if (!v->committed || !v->phys) return NULL;
             v->base = got;
             v->len = sz;
-            v->asked = len;
-            v->gone = NULL;
             v->file_fd = -1;
             v->file_off = 0;
             vres_count++;
@@ -3501,10 +2791,7 @@ static void *vres_reserve(size_t len, void *hint) {
     if (!v->committed || !v->phys) return NULL;
     v->base = a;
     v->len = sz;
-    v->asked = len;
-    v->gone = NULL;
     vres_count++;
-    if ((vres_count & 127) == 0) droid_log("reserve: %d reservations open", vres_count);
     return a;
 }
 
@@ -3777,53 +3064,7 @@ static void vres_release(vreserve *v) {
     sceKernelMunmap(v->base, v->len);
     free(v->committed);
     free(v->phys);
-    free(v->dropped);
-    free(v->gone);
     *v = vres[--vres_count];
-}
-
-// munmap of part of a reservation (an allocator trimming its alignment, or freeing one segment of
-// its arena): its whole 64 KB parts are marked gone; a 2 MB piece all gone gives its memory back
-// (and stays reserved, nobody else's); the reservation all gone is released. Parts only partly
-// unmapped are kept (never one freed that may still be in use). The parts past what the game
-// asked (the rounding to 2 MB) count as gone from the start.
-static void vres_unmap_part(vreserve *v, const void *addr, size_t len) {
-    const size_t chunks = v->len / VCHUNK;
-    if (!v->gone) {
-        v->gone = calloc(chunks, sizeof(uint32_t));
-        if (!v->gone) return;
-        const size_t asked = (v->asked + VPART - 1) / VPART; // parts in use, from the start
-        for (size_t p = asked; p < chunks * 32; p++) v->gone[p / 32] |= 1u << (p % 32);
-    }
-    const char *lo = (const char *)addr, *hi = lo + len;
-    if (lo < v->base) lo = v->base;
-    if (hi > v->base + v->len) hi = v->base + v->len;
-    const size_t p0 = ((size_t)(lo - v->base) + VPART - 1) / VPART, p1 = (size_t)(hi - v->base) / VPART;
-    for (size_t p = p0; p < p1; p++) v->gone[p / 32] |= 1u << (p % 32);
-    int all = 1;
-    for (size_t i = 0; i < chunks; i++) {
-        if (v->gone[i] != 0xFFFFFFFFu) {
-            all = 0;
-            continue;
-        }
-        if (!v->committed[i]) continue;
-        char *chunk = v->base + i * VCHUNK;
-        void *at = chunk;
-        sceKernelMunmap(chunk, VCHUNK);
-        sceKernelReleaseDirectMemory(v->phys[i], VCHUNK);
-        v->committed[i] = 0;
-        v->phys[i] = 0;
-        if (v->dropped) v->dropped[i] = 0;
-        if (sceKernelReserveVirtualRange(&at, VCHUNK, 0x10 /* fixed */, 0) != 0 || at != (void *)chunk) {
-            static int told;
-            if (!told++) droid_log("reserve: a piece unmapped could not be reserved again (%p)", (void *)chunk);
-        }
-    }
-    if (all) {
-        static int told;
-        if (told++ < 4) droid_log("reserve: %zu KB released in parts (%d reservations open)", v->len >> 10, vres_count - 1);
-        vres_release(v);
-    }
 }
 
 // ---- speed test (once at start): our committed memory vs malloc, file reads into each --
@@ -4276,11 +3517,6 @@ static void *l_mmap(void *addr, size_t len, int prot, int flags, int fd, long of
     dmap_enter();
     vreserve *v = (flags & L_MAP_FIXED) ? vres_at(addr) : NULL;
     if (v) { // MAP_FIXED over a reservation: turn that part on
-        if (v->gone) { // (parts unmapped before: in use again)
-            const char *lo = addr, *hi = lo + len;
-            if (hi > v->base + v->len) hi = v->base + v->len;
-            for (size_t p = (size_t)(lo - v->base) / VPART; v->base + p * VPART < hi; p++) v->gone[p / 32] &= ~(1u << (p % 32));
-        }
         int rc = vres_commit(v, addr, len, prot ? prot : 3);
         dmap_leave();
         return rc == 0 ? addr : MAP_FAILED;
@@ -4322,16 +3558,6 @@ static void *l_mmap(void *addr, size_t len, int prot, int flags, int fd, long of
     // A file (IL2CPP's global-metadata.dat ...): read into our own memory, never a
     // host file mapping (a title's file mmap isn't to be trusted). Read-only use only.
     int file = !(flags & L_MAP_ANON) && fd >= 0 && !(flags & L_MAP_FIXED) && !getenv("DROID_HOST_MMAP");
-    if (file && ramdb_owns(fd)) { errno = ENODEV; return MAP_FAILED; }
-    // X86Native: a big shared, writable file mapping (Roblox's memProfStorage*.json: 1.2 GB) can only be a
-    // copy in direct memory here, never written back - refused as Linux would without the memory; the game
-    // logs it and goes on without (it checks MAP_FAILED). The ARM path never asked for it.
-    extern int droid_x86_game;
-    if (droid_x86_game && file && (prot & 2) && (flags & 1) && len >= (256u << 20)) {
-        droid_log("mmap file: fd %d, %zu MB shared and writable: refused (ENOMEM)", fd, len >> 20);
-        errno = ENOMEM;
-        return MAP_FAILED;
-    }
     struct stat fst;
     int cacheable = file && !(prot & 2) && fstat(fd, &fst) == 0;
     if (cacheable) {
@@ -4483,8 +3709,7 @@ static int l_munmap(void *addr, size_t len) {
     }
     vreserve *v = vres_at(addr);
     if (v) { // the whole reservation goes; part of it stays reserved
-        if ((char *)addr == v->base && (len >= v->len || len >= v->asked)) vres_release(v);
-        else vres_unmap_part(v, addr, len);
+        if ((char *)addr == v->base && len >= v->len) vres_release(v);
         dmap_leave();
         return 0;
     }

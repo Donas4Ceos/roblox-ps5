@@ -48,83 +48,6 @@ int gameactivity_detect(so_module *mod) {
 
 // Roblox: the APK's assets/ unpacked into a folder (its Activity does: uk.c, getDir("assets")), once
 static char rbx_assets[400];
-static void (*rbx_init_params)(void *, void *, void *); // MainGameActivity.nativeAppBridgeSetInitParams
-static void *rbx_init_cls;
-static volatile int rbx_engine_up;
-void rbx_engine_created(void) { rbx_engine_up = 1; } // android_shim.c: Roblox's "Create a new NativeEngine" line
-typedef struct {
-    uint32_t p_type, p_flags;
-    uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align;
-} rbx_phdr;
-
-static const uint8_t *rbx_memmem(const uint8_t *hay, size_t hlen, const void *ndl, size_t nlen) {
-    if (!hay || !ndl || !nlen || nlen > hlen) return NULL;
-    const uint8_t *n = (const uint8_t *)ndl;
-    const uint8_t *end = hay + hlen - nlen;
-    for (const uint8_t *p = hay; p <= end; p++) {
-        p = (const uint8_t *)memchr(p, n[0], (size_t)(end - p + 1));
-        if (!p) return NULL;
-        if (memcmp(p, n, nlen) == 0) return p;
-    }
-    return NULL;
-}
-
-// The Lua app turns on RunService's idle throttle (setThrottleFramerateEnabled): RenderingThrottleDelayInMS
-// after the last input, Roblox draws one frame a second. No flag sets that variable (0 ms: throttled from
-// the start), so the Home drew at 1 fps until the pad was touched (2026-12-14). A console on mains power
-// has no battery to save: the delay at its most. Resolved dynamically in any libroblox.so x86-64 by
-// finding the "RenderingThrottleDelayInMS" string in rodata and its writable FInt entry { int delay;
-// const char *name; size_t len; } in PT_LOAD writable segments (no hardcoded version offsets).
-static void rbx_idle_throttle_off(void) {
-    static int probed;
-    static volatile int *delay_ptr;
-    extern int droid_x86_game;
-    if (!droid_x86_game || !game || !game->phdr) return;
-    if (!probed) {
-        probed = 1;
-        static const char tag[] = "RenderingThrottleDelayInMS";
-        const size_t tag_len = sizeof(tag) - 1;
-        const rbx_phdr *ph = (const rbx_phdr *)game->phdr;
-        const uint8_t *str_addr = NULL;
-        for (int i = 0; i < game->phnum && !str_addr; i++) {
-            if (ph[i].p_type != 1 || !(ph[i].p_flags & 1)) continue; // PT_LOAD PF_X (text + rodata)
-            const uint8_t *seg = (const uint8_t *)(uintptr_t)(game->bias + ph[i].p_vaddr);
-            str_addr = rbx_memmem(seg, (size_t)ph[i].p_filesz, tag, sizeof(tag));
-        }
-        if (!str_addr) {
-            droid_log("roblox: idle throttle string not found in libroblox.so");
-            return;
-        }
-        for (int i = 0; i < game->phnum && !delay_ptr; i++) {
-            if (ph[i].p_type != 1 || !(ph[i].p_flags & 2)) continue; // PT_LOAD PF_W (.data/.data.rel.ro)
-            uint8_t *seg = (uint8_t *)(uintptr_t)(game->bias + ph[i].p_vaddr);
-            const size_t sz = (size_t)ph[i].p_filesz;
-            for (size_t off = 8; off + 16 <= sz; off += 8) {
-                const uint8_t *ptr;
-                memcpy(&ptr, seg + off, sizeof(ptr));
-                if (ptr != str_addr) continue;
-                uint64_t slen = 0;
-                uint32_t lo = 0, hi = 0;
-                memcpy(&slen, seg + off + 8, sizeof(slen));
-                memcpy(&lo, seg + off - 8, sizeof(lo));
-                memcpy(&hi, seg + off - 4, sizeof(hi));
-                if (slen != tag_len || hi != 0 || lo > 60000) continue; // skip .data.rel.ro descriptor
-                delay_ptr = (volatile int *)(seg + off - 8);
-                break;
-            }
-        }
-        if (!delay_ptr) {
-            droid_log("roblox: idle throttle entry not found in writable segments");
-            return;
-        }
-    }
-    if (delay_ptr && *delay_ptr != 0x7fffffff) {
-        const int was = *delay_ptr;
-        *delay_ptr = 0x7fffffff;
-        droid_log("roblox: idle throttle off (RenderingThrottleDelayInMS at +%#zx, was %d, now %d)",
-                  (size_t)((const uint8_t *)delay_ptr - (const uint8_t *)game->base), was, *delay_ptr);
-    }
-}
 // what the app gives the library as its asset path: getDir("assets")/content (uk.c: path.resolve("content").toRealPath()).
 // The library takes its parent as the folder of the whole unpacked assets/ (it looks for <parent>/android)
 static char rbx_content[420];
@@ -284,37 +207,6 @@ static void *registered(const char *name) {
     return p;
 }
 
-// The game told it goes away, as Android does before an app ends (Close Game in the quick menu):
-// focus lost, paused, stopped. Roblox writes its own caches then - its compiled Vulkan pipelines
-// (shadercachevk.bin: a temp file renamed) among them - which a console title killed outright never
-// did. Then 2 s for its threads to write, and the caller ends the app.
-static void *ga_activity;
-static int64_t ga_handle;
-extern int droid_x86_game;
-void droid_log_flush(void);
-void droid_game_going_away(void) {
-    void vulkan_pipeline_cache_flush(void) __attribute__((weak));
-    if (vulkan_pipeline_cache_flush) vulkan_pipeline_cache_flush();
-    if (!ga_handle || !game) return;
-    typedef void (*h_fn)(void *, void *, int64_t);
-    typedef void (*h_bool_fn)(void *, void *, int64_t, int32_t);
-    h_bool_fn on_focus = (h_bool_fn)jni_find_native("onWindowFocusChangedNative");
-    h_fn on_pause = (h_fn)jni_find_native("onPauseNative"), on_stop = (h_fn)jni_find_native("onStopNative");
-    void *e = game->arm64 || droid_x86_game ? arm_jni_env() : env; // (this thread's own JNI env)
-    if (on_focus) on_focus(e, ga_activity, ga_handle, 0);
-    if (on_pause) on_pause(e, ga_activity, ga_handle);
-    if (on_stop) on_stop(e, ga_activity, ga_handle);
-    droid_log("gameactivity: the game told it goes away (focus lost%s%s): 2 s for it to save", on_pause ? ", paused" : "",
-              on_stop ? ", stopped" : "");
-    droid_log_flush();
-    usleep(250000);
-    { void droid_ramdb_flush(void); droid_ramdb_flush(); }
-    droid_log_flush();
-    usleep(1500000);
-    { void droid_ramdb_flush(void); droid_ramdb_flush(); }
-    droid_log_flush();
-}
-
 // the ARM address behind a registered native (our trampoline: mov r10, <guest>; mov r11, ...)
 static uint64_t guest_of(void *tramp) {
     const uint8_t *p = tramp;
@@ -371,6 +263,8 @@ static void rbx_mouse_move(float x, float y, float dx, float dy) {
 }
 static int rbx_gp_mode; // 1: the pad is a gamepad for Roblox, 0: the cursor / touchpad as touchscreen
 static void rbx_gp_tick(void);
+static void *ga_activity;
+static int64_t ga_handle;
 static int64_t now_ms_i(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -576,264 +470,6 @@ static droid_input_event rbx_last_motion; // the last stick / trigger state seen
 static float rbx_stick_m;                 // the biggest stick tilt of it (0..1)
 static int64_t rbx_stick_since;           // since when a stick is at full tilt (0: not)
 static int rbx_l2_prev;
-static void rbx_x86_capture_lua_dm(void);
-static int rbx_l2_prev;
-// ---- Roblox DualSense haptics (fork-only): HapticProtocol MessageBus + nativeUpdateMobileHapticsState
-// Roblox Android routes BOTH HapticService:SetMotor(Gamepad1, Large/Small, intensity) (via
-// HapticProtocol.UpdateSingletonVibration) and HapticEffect waveforms (via HapticProtocol.SetMotorState)
-// through MobileHaptics (libroblox.so). Subscribing to HapticProtocol via MessageBus and calling
-// nativeUpdateMobileHapticsState(true, motorsJson) makes IsVibrationSupported/IsMotorSupported return
-// true and streams vibration straight to the PS5 DualSense motors. (tools.txt "NoRbxHaptics": off.)
-extern void droid_pad_rumble_motors(float large, float small, int ms); // app_main.c
-extern jobject java_new_object(const char *cls);                       // java_layer.c
-extern jobject java_new_string(const char *s);                         // java_layer.c
-
-#define RBX_HAPTIC_MOTORS_JSON "{\"large\":{\"x\":-1.0,\"y\":0.0,\"z\":0.0},\"small\":{\"x\":1.0,\"y\":0.0,\"z\":0.0}}"
-#define RBX_HAPTIC_MAX_SAMPLES 256
-
-typedef struct {
-    float samples[RBX_HAPTIC_MAX_SAMPLES];
-    int count;
-    double ms_per_sample;
-    int64_t start_ms;
-} rbx_haptic_wave;
-
-static uint64_t rbx_hap_sub_fn, rbx_hap_pub_fn, rbx_hap_upd_fn;
-static void *rbx_hap_bus_cls, *rbx_hap_gl_cls;
-static jobject rbx_hap_jproto, rbx_hap_jsup, rbx_hap_jmot, rbx_hap_jempty;
-static jobject rbx_hap_jsup_resp, rbx_hap_jmot_resp;
-static int rbx_hap_inited, rbx_hap_bad;
-static volatile int rbx_hap_reply_support, rbx_hap_reply_motors, rbx_hap_need_push;
-static pthread_mutex_t rbx_hap_lock = PTHREAD_MUTEX_INITIALIZER;
-static float rbx_hap_singleton;
-static rbx_haptic_wave rbx_hap_wave[2]; // 0 = large (left), 1 = small (right)
-static float rbx_hap_last_l = -1.0f, rbx_hap_last_s = -1.0f;
-static int64_t rbx_hap_last_push_ms;
-
-static float rbx_hap_clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
-
-static int rbx_hap_parse_num_after(const char *s, const char *key, float *out) {
-    const char *p = strstr(s, key);
-    if (!p) return 0;
-    p = strchr(p + strlen(key), ':');
-    if (!p) return 0;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    char *end = NULL;
-    float v = strtof(p, &end);
-    if (end == p) return 0;
-    *out = v;
-    return 1;
-}
-
-static int rbx_hap_parse_motor_obj(const char *obj, const char *limit, rbx_haptic_wave *w, int64_t now) {
-    // Parse {"millisecondsPerSample": N, "intensities": [f0, f1, ...]} bounded by limit (or NUL)
-    float mps = 10.0f;
-    const char *p_mps = strstr(obj, "\"millisecondsPerSample\"");
-    if (p_mps && (!limit || p_mps < limit)) {
-        const char *c = strchr(p_mps + 23, ':');
-        if (c && (!limit || c < limit)) {
-            char *end = NULL;
-            float v = strtof(c + 1, &end);
-            if (end != c + 1 && v >= 1.0f && v <= 1000.0f) mps = v;
-        }
-    }
-    const char *p_int = strstr(obj, "\"intensities\"");
-    if (!p_int || (limit && p_int >= limit)) return 0;
-    const char *p = strchr(p_int + 13, '[');
-    if (!p || (limit && p >= limit)) return 0;
-    p++;
-    int n = 0;
-    while (*p && (!limit || p < limit) && *p != ']' && n < RBX_HAPTIC_MAX_SAMPLES) {
-        while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\r' || *p == '\n') p++;
-        if (!*p || *p == ']' || (limit && p >= limit)) break;
-        char *end = NULL;
-        float v = strtof(p, &end);
-        if (end == p) break;
-        w->samples[n++] = rbx_hap_clamp01(v);
-        p = end;
-    }
-    w->count = n;
-    w->ms_per_sample = (double)mps;
-    w->start_ms = now;
-    return 1;
-}
-
-static float rbx_hap_wave_eval(rbx_haptic_wave *w, int64_t now) {
-    if (w->count <= 0 || w->ms_per_sample <= 0.0) return 0.0f;
-    double elapsed = (double)(now - w->start_ms);
-    if (elapsed < 0.0) elapsed = 0.0;
-    int idx = (int)(elapsed / w->ms_per_sample);
-    if (idx >= w->count) {
-        w->count = 0;
-        return 0.0f;
-    }
-    return w->samples[idx];
-}
-
-static void rbx_hap_apply_locked(int64_t now, int force) {
-    float wl = rbx_hap_wave_eval(&rbx_hap_wave[0], now);
-    float ws = rbx_hap_wave_eval(&rbx_hap_wave[1], now);
-    float l = rbx_hap_singleton > wl ? rbx_hap_singleton : wl;
-    float s = rbx_hap_singleton > ws ? rbx_hap_singleton : ws;
-    int changed = force || fabsf(l - rbx_hap_last_l) > 0.004f || fabsf(s - rbx_hap_last_s) > 0.004f;
-    int refresh = (l > 0.0f || s > 0.0f) && (now - rbx_hap_last_push_ms >= 5000);
-    if (!changed && !refresh) return;
-    rbx_hap_last_l = l;
-    rbx_hap_last_s = s;
-    rbx_hap_last_push_ms = now;
-    droid_pad_rumble_motors(l, s, 0);
-}
-
-static void rbx_haptics_push_state(void) {
-    if (!rbx_hap_upd_fn || !env || !rbx_hap_gl_cls || !rbx_hap_jmot_resp) return;
-    const uint64_t xr[4] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_hap_gl_cls, 1,
-                             (uint64_t)(uintptr_t)rbx_hap_jmot_resp };
-    rbx_call(rbx_hap_upd_fn, xr, 4, NULL, 0);
-}
-
-static void rbx_haptics_init(void) {
-    if (rbx_hap_inited || rbx_hap_bad || !game || !env) return;
-    extern int droid_tool(const char *name);
-    if (droid_tool("NoRbxHaptics")) {
-        rbx_hap_bad = 1;
-        return;
-    }
-    rbx_hap_sub_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_universalapp_messagebus_MessageBus_doSubscribeProtocolMethodRequestRaw");
-    rbx_hap_pub_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_universalapp_messagebus_MessageBus_publishProtocolMethodResponseRaw");
-    rbx_hap_upd_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_engine_jni_NativeGLInterface_nativeUpdateMobileHapticsState");
-    if (!rbx_hap_sub_fn || !rbx_hap_upd_fn) {
-        droid_log("roblox: DualSense haptics skipped (missing MessageBus/Haptics symbols)");
-        rbx_hap_bad = 1;
-        return;
-    }
-    rbx_hap_bus_cls = strdup("com/roblox/universalapp/messagebus/MessageBus");
-    rbx_hap_gl_cls = strdup("com/roblox/engine/jni/NativeGLInterface");
-    rbx_hap_jproto = java_new_string("HapticProtocol");
-    rbx_hap_jsup = java_new_string("SupportsHaptics");
-    rbx_hap_jmot = java_new_string("GetMotors");
-    rbx_hap_jempty = java_new_string("{}");
-    rbx_hap_jsup_resp = java_new_string("{\"supportsHaptics\":true}");
-    rbx_hap_jmot_resp = java_new_string(RBX_HAPTIC_MOTORS_JSON);
-
-    static const struct { const char *method; const char *cb_cls; int sticky; } subs[4] = {
-        { "SupportsHaptics", "com/roblox/ps5/HapticSupportCb", 1 },
-        { "GetMotors", "com/roblox/ps5/HapticMotorsCb", 1 },
-        { "UpdateSingletonVibration", "com/roblox/ps5/HapticSingletonCb", 0 },
-        { "SetMotorState", "com/roblox/ps5/HapticStateCb", 0 },
-    };
-    for (int i = 0; i < 4; i++) {
-        jobject jmeth = java_new_string(subs[i].method);
-        jobject cb = java_new_object(subs[i].cb_cls);
-        const uint64_t xr[6] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_hap_bus_cls,
-                                 (uint64_t)(uintptr_t)rbx_hap_jproto, (uint64_t)(uintptr_t)jmeth,
-                                 (uint64_t)(uintptr_t)cb, (uint64_t)subs[i].sticky };
-        rbx_call(rbx_hap_sub_fn, xr, 6, NULL, 0);
-    }
-    rbx_haptics_push_state();
-    rbx_hap_inited = 1;
-    droid_log("roblox: DualSense haptics ready (HapticProtocol + nativeUpdateMobileHapticsState)");
-}
-
-void rbx_haptics_on_game(void) {
-    if (rbx_hap_inited) rbx_hap_need_push = 1;
-}
-
-static void rbx_haptics_stop(void) {
-    pthread_mutex_lock(&rbx_hap_lock);
-    rbx_hap_singleton = 0.0f;
-    rbx_hap_wave[0].count = 0;
-    rbx_hap_wave[1].count = 0;
-    rbx_hap_apply_locked(now_ms_i(), 1);
-    pthread_mutex_unlock(&rbx_hap_lock);
-}
-
-void rbx_haptic_on_message(int kind, const char *json) {
-    if (!json) json = "";
-    if (kind == 0) {
-        rbx_hap_reply_support = 1;
-        return;
-    }
-    if (kind == 1) {
-        rbx_hap_reply_motors = 1;
-        return;
-    }
-    const int64_t now = now_ms_i();
-    if (kind == 2) { // UpdateSingletonVibration: {"intensity": 0..1}
-        float v = 0.0f;
-        if (!rbx_hap_parse_num_after(json, "\"intensity\"", &v)) v = 0.0f;
-        v = rbx_hap_clamp01(v);
-        static int told;
-        if (v > 0.0f && told++ < 8) droid_log("roblox: haptic singleton intensity=%.2f (DualSense)", v);
-        pthread_mutex_lock(&rbx_hap_lock);
-        rbx_hap_singleton = v;
-        rbx_hap_apply_locked(now, 0);
-        pthread_mutex_unlock(&rbx_hap_lock);
-        return;
-    }
-    if (kind == 3) { // SetMotorState: {"large":{...}, "small":{...}}
-        const char *p_large = strstr(json, "\"large\"");
-        const char *p_small = strstr(json, "\"small\"");
-        int got = 0;
-        pthread_mutex_lock(&rbx_hap_lock);
-        if (p_large) {
-            const char *lim = (p_small && p_small > p_large) ? p_small : NULL;
-            got += rbx_hap_parse_motor_obj(p_large, lim, &rbx_hap_wave[0], now);
-        }
-        if (p_small) {
-            const char *lim = (p_large && p_large > p_small) ? p_large : NULL;
-            got += rbx_hap_parse_motor_obj(p_small, lim, &rbx_hap_wave[1], now);
-        }
-        if (!got) { // fallback if Roblox emits "defaultMotor" or another key
-            rbx_haptic_wave tmp;
-            memset(&tmp, 0, sizeof(tmp));
-            if (rbx_hap_parse_motor_obj(json, NULL, &tmp, now)) {
-                rbx_hap_wave[0] = tmp;
-                rbx_hap_wave[1] = tmp;
-                got = 1;
-            }
-        }
-        if (got) {
-            static int told;
-            if (told++ < 8)
-                droid_log("roblox: haptic waveform (large %d, small %d samples, %.1f ms/sample)",
-                          rbx_hap_wave[0].count, rbx_hap_wave[1].count,
-                          rbx_hap_wave[0].count ? rbx_hap_wave[0].ms_per_sample : rbx_hap_wave[1].ms_per_sample);
-            rbx_hap_apply_locked(now, 0);
-        }
-        pthread_mutex_unlock(&rbx_hap_lock);
-    }
-}
-
-static void rbx_haptics_tick(void) {
-    if (!rbx_hap_inited) return;
-    if (rbx_hap_reply_support && rbx_hap_pub_fn) {
-        rbx_hap_reply_support = 0;
-        const uint64_t xr[7] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_hap_bus_cls,
-                                 (uint64_t)(uintptr_t)rbx_hap_jproto, (uint64_t)(uintptr_t)rbx_hap_jsup,
-                                 (uint64_t)(uintptr_t)rbx_hap_jsup_resp, 0, (uint64_t)(uintptr_t)rbx_hap_jempty };
-        rbx_call(rbx_hap_pub_fn, xr, 7, NULL, 0);
-    }
-    if (rbx_hap_reply_motors && rbx_hap_pub_fn) {
-        rbx_hap_reply_motors = 0;
-        const uint64_t xr[7] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_hap_bus_cls,
-                                 (uint64_t)(uintptr_t)rbx_hap_jproto, (uint64_t)(uintptr_t)rbx_hap_jmot,
-                                 (uint64_t)(uintptr_t)rbx_hap_jmot_resp, 0, (uint64_t)(uintptr_t)rbx_hap_jempty };
-        rbx_call(rbx_hap_pub_fn, xr, 7, NULL, 0);
-    }
-    if (rbx_hap_need_push) {
-        rbx_hap_need_push = 0;
-        rbx_haptics_push_state();
-    }
-    const int64_t now = now_ms_i();
-    pthread_mutex_lock(&rbx_hap_lock);
-    if (rbx_hap_wave[0].count > 0 || rbx_hap_wave[1].count > 0 || rbx_hap_singleton > 0.0f ||
-        rbx_hap_last_l > 0.0f || rbx_hap_last_s > 0.0f) {
-        rbx_hap_apply_locked(now, 0);
-    }
-    pthread_mutex_unlock(&rbx_hap_lock);
-}
-
 static void rbx_gp_connect(void) {
     if (rbx_gp_up || rbx_gp_bad) return;
     static const char *names[6] = { "nativeGamepadConnectEventWithGamepadType", "nativeSetGamepadSupportedKeyWithGamepadType",
@@ -865,10 +501,7 @@ static void rbx_gp_connect(void) {
     memset(rbx_gp_last, 0, sizeof(rbx_gp_last));
     rbx_gp_up = 1;
     droid_log("roblox: gamepad connected (id %d, type %d): 14 keys, 8 axes", RBX_GP_DEV, RBX_GP_TYPE);
-    rbx_haptics_init();
-    rbx_x86_capture_lua_dm();
 }
-static volatile int rbx_gp_post_home_log; // log a few events after returning to Home
 static void rbx_gp_button(int key, int down) {
     if (!rbx_gp_up || key < 0 || key > 127 || rbx_gp_down[key] == down) return;
     rbx_gp_down[key] = (unsigned char)down;
@@ -876,10 +509,7 @@ static void rbx_gp_button(int key, int down) {
     rbx_call(rbx_gp_fn[3], xr, 5, NULL, 0);
     static int told, base_diag;
     if (!base_diag && down) { base_diag = 1; rbx_input_diag("baseline-luaapp"); }
-    told++;
-    const int post = rbx_gp_post_home_log > 0;
-    if (post) rbx_gp_post_home_log--;
-    if (told <= 24 || told % 200 == 0 || post) droid_log("roblox: gamepad button %d %s (#%d)", key, down ? "down" : "up", told);
+    if (told++ < 24) droid_log("roblox: gamepad button %d %s", key, down ? "down" : "up");
     if (rbx_diag_post_leave_btns > 0) {
         rbx_diag_post_leave_btns--;
         droid_log("roblox: post-leave gamepad button %d %s (gp_mode=%d gp_up=%d)", key, down ? "down" : "up", rbx_gp_mode, rbx_gp_up);
@@ -894,9 +524,7 @@ static void rbx_gp_axis(int idx, int axis, float x, float y, float z) {
     const float fr[3] = { x, y, z };
     rbx_call(rbx_gp_fn[4], xr, 4, fr, 3);
     static int told;
-    const int post = rbx_gp_post_home_log > 0 && (fabsf(x) > 0.3f || fabsf(y) > 0.3f || fabsf(z) > 0.3f);
-    if (post) rbx_gp_post_home_log--;
-    if (told++ < 12 || post) droid_log("roblox: gamepad axis %d (%.2f, %.2f, %.2f)", axis, x, y, z);
+    if (told++ < 12) droid_log("roblox: gamepad axis %d (%.2f, %.2f, %.2f)", axis, x, y, z);
 }
 // uk/f$e.onGenericMotion: the left stick as axes 0 and 1 (x, -y), the right one (Z, RZ) as 11 and 14, the triggers 17 / 18, the hat 15 / 16
 static void rbx_gp_motion(const droid_input_event *e) {
@@ -920,22 +548,13 @@ static void rbx_gp_release_all(void) {
     memset(&z, 0, sizeof(z));
     rbx_gp_motion(&z);
 }
-static volatile int64_t rbx_gp_rejoin_at; // when a teleport / server disconnect was seen (0: none)
-static int64_t rbx_gp_reconn_at;          // step 2 of resync: reconnect after async DisconnectTask finishes
-static const char *rbx_gp_reconn_why;
-static volatile int64_t rbx_home_return_at;
-static void rbx_gp_resync(void);
-static void rbx_home_rebind_tick(void);
 static void rbx_gp_switch(int to_gamepad) {
     if (to_gamepad) {
         ga_click = ga_cross = ga_r2 = 0; // the cursor's finger lets go
         ga_cursor_hold();
         cursor_sx = cursor_sy = 0;
         rbx_gp_mode = 1;
-        if (!rbx_gp_up && !rbx_gp_reconn_at) {
-            rbx_gp_connect();
-            rbx_gp_rejoin_at = 0; // just connected cleanly: don't immediately disconnect + reconnect
-        }
+        rbx_gp_connect();
         rbx_stick_m = 0;
         rbx_stick_since = 0;
         droid_notice("Roblox: gamepad mode. Click the touchpad for the mouse cursor.");
@@ -944,12 +563,7 @@ static void rbx_gp_switch(int to_gamepad) {
         rbx_stick_m = 0;
         rbx_stick_since = 0;
         rbx_gp_release_all();
-        rbx_haptics_stop();
-        // Keep the gamepad connected in Roblox (as on Android when touching the screen): calling
-        // nativeGamepadDisconnectEvent here tears down LuaApp's gamepad focus if the user leaves
-        // a game from cursor mode. (tools.txt "RbxDisconnectOnCursor" restores the old disconnect.)
-        extern int droid_tool(const char *name);
-        if (rbx_gp_up && droid_tool("RbxDisconnectOnCursor")) {
+        if (rbx_gp_up) {
             const uint64_t xr[3] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, RBX_GP_DEV };
             rbx_call(rbx_gp_fn[5], xr, 3, NULL, 0);
             rbx_gp_up = 0;
@@ -1084,9 +698,6 @@ static void rbx_remote_tick(void) {
 }
 
 static void rbx_gp_tick(void) {
-    rbx_haptics_tick();
-    if (rbx_home_return_at) rbx_home_rebind_tick();
-    if (rbx_gp_reconn_at) rbx_gp_resync();
     static int off = -1;
     if (off < 0) {
         extern int droid_tool(const char *name); // game_settings.c
@@ -1107,225 +718,9 @@ static void rbx_gp_tick(void) {
         if (rbx_gp_mode) rbx_gp_motion(&rbx_last_motion);
     }
 }
-// After a teleport or a server change Roblox builds its input again, and the pad it was told about
-// at the start could be gone from it (the controller "not detected" in the next server); and a
-// controller that dropped and came back (app_main.c: droid_pad_epoch) is a new device to it. Either
-// way the pad is announced again in two steps (disconnect, wait 150 ms for Roblox's async
-// DisconnectTask on the DataModel to finish, then connect), on the first input 1.5 s after the
-// event. Returning to Home (returnToLuaApp) needs it too: without it the Home ignored the pad's
-// buttons and Roblox dropped to ~5 fps after 30 s (ca730e4, pid 132: 0ee8067 had suppressed it).
-extern int droid_pad_epoch; // app_main.c
-void rbx_gp_rejoin(void) { if (!rbx_home_return_at) rbx_gp_rejoin_at = now_ms_i(); }
-// Returning from a game to Home (pid 499, 501):
-// Entering a UGC game switches UserInputAndroid from the LuaApp Home DataModel to the game's
-// DataModel. On returnToLuaApp, the game's DataModel is destroyed (ctrl+8 strong count -> -1),
-// leaving ui4->dataModel expired so BOTH clicks and gamepad events are silently dropped.
-// Resolve get_user_input(4), UserInput::setDataModel, get_in2(4), Input2::setDataModel, and the
-// ui4->dataModel field offset dynamically from exported JNI symbols + .text call-site pattern
-// (works across Roblox x86-64 updates with zero hardcoded version offsets).
-typedef void *(*rbx_get_ui_fn)(int);
-typedef void (*rbx_set_dm_fn)(void *, void *);
-static struct {
-    int tried, ok;
-    rbx_get_ui_fn get_ui;
-    rbx_set_dm_fn ui_set_dm;
-    rbx_get_ui_fn get_in2;
-    rbx_set_dm_fn in2_set_dm;
-    uint32_t dm_off;
-} rbx_ui;
-static void *rbx_x86_lua_dm, *rbx_x86_lua_ctrl;
-
-static int rbx_in_range(const uint8_t *p, const uint8_t *lo, const uint8_t *hi) { return p >= lo && p < hi; }
-static const uint8_t *rbx_call_target(const uint8_t *call_e8) {
-    int32_t rel = 0;
-    memcpy(&rel, call_e8 + 1, sizeof(rel));
-    return call_e8 + 5 + rel;
-}
-static int rbx_resolve_user_input(void) {
-    if (rbx_ui.tried) return rbx_ui.ok;
-    extern int droid_x86_game;
-    if (!droid_x86_game || !game || !game->phdr) return 0;
-    rbx_ui.tried = 1;
-
-    const rbx_phdr *ph = (const rbx_phdr *)game->phdr;
-    const uint8_t *tx_lo = NULL, *tx_hi = NULL;
-    for (int i = 0; i < game->phnum; i++) {
-        if (ph[i].p_type == 1 && (ph[i].p_flags & 1)) {
-            tx_lo = (const uint8_t *)(uintptr_t)(game->bias + ph[i].p_vaddr);
-            tx_hi = tx_lo + ph[i].p_filesz;
-            break;
-        }
-    }
-    if (!tx_lo || tx_hi - tx_lo < 256) return 0;
-
-    // 1. Exported JNI entry calls `movl $4, %edi; call <get_user_input>`
-    const uint8_t *gpc = (const uint8_t *)so_sym(game, "Java_com_roblox_engine_jni_NativeInputInterface_nativeGamepadConnectEventWithGamepadType");
-    if (!gpc) gpc = (const uint8_t *)so_sym(game, "Java_com_roblox_engine_jni_NativeInputInterface_nativePassMouseButton");
-    if (!gpc || !rbx_in_range(gpc, tx_lo, tx_hi - 0x60)) return 0;
-    static const uint8_t mov4_call[6] = { 0xbf, 0x04, 0x00, 0x00, 0x00, 0xe8 };
-    const uint8_t *m0 = rbx_memmem(gpc, 0x60, mov4_call, sizeof(mov4_call));
-    if (!m0) return 0;
-    const uint8_t *get_ui = rbx_call_target(m0 + 5);
-    if (!rbx_in_range(get_ui, tx_lo, tx_hi)) return 0;
-
-    // 2. Scan .text for call sites: call get_ui -> mov %rax,%rdi; call fn1 -> mov $4,%edi; call fn2 -> mov %rax,%rdi; call fn3
-    struct { const uint8_t *fn1, *fn2, *fn3; int votes; } cands[8];
-    int nc = 0;
-    static const uint8_t rdi_call[4] = { 0x48, 0x89, 0xc7, 0xe8 };
-    const uint8_t *scan_end = tx_hi - 120;
-    for (const uint8_t *p = tx_lo; p < scan_end; p++) {
-        p = (const uint8_t *)memchr(p, 0xe8, (size_t)(scan_end - p));
-        if (!p) break;
-        if (rbx_call_target(p) != get_ui) continue;
-        const uint8_t *m1 = rbx_memmem(p + 5, 24, rdi_call, sizeof(rdi_call));
-        if (!m1) continue;
-        const uint8_t *fn1 = rbx_call_target(m1 + 3);
-        if (!rbx_in_range(fn1, tx_lo, tx_hi - 0x500)) continue;
-        const uint8_t *m2 = rbx_memmem(m1 + 8, 12, mov4_call, sizeof(mov4_call));
-        if (!m2) continue;
-        const uint8_t *fn2 = rbx_call_target(m2 + 5);
-        if (fn2 == get_ui || !rbx_in_range(fn2, tx_lo, tx_hi)) continue;
-        const uint8_t *m3 = rbx_memmem(m2 + 10, 70, rdi_call, sizeof(rdi_call));
-        if (!m3) continue;
-        const uint8_t *fn3 = rbx_call_target(m3 + 3);
-        if (fn3 == fn1 || !rbx_in_range(fn3, tx_lo, tx_hi)) continue;
-        int found = 0;
-        for (int i = 0; i < nc; i++) {
-            if (cands[i].fn1 == fn1 && cands[i].fn2 == fn2 && cands[i].fn3 == fn3) { cands[i].votes++; found = 1; break; }
-        }
-        if (!found && nc < 8) { cands[nc].fn1 = fn1; cands[nc].fn2 = fn2; cands[nc].fn3 = fn3; cands[nc].votes = 1; nc++; }
-    }
-    int best = -1;
-    for (int i = 0; i < nc; i++)
-        if (best < 0 || cands[i].votes > cands[best].votes) best = i;
-    if (best < 0) return 0;
-
-    // 3. Extract ui4->dataModel offset from fn1: `movq (dm_off+8)(%rbx), %rdi; movups %xmm0, dm_off(%rbx)`
-    const uint8_t *fn1 = cands[best].fn1;
-    uint32_t dm_off = 0;
-    static const uint8_t mov_rbx_rdi[3] = { 0x48, 0x8b, 0xbb };
-    static const uint8_t movups_rbx[3] = { 0x0f, 0x11, 0x83 };
-    for (const uint8_t *q = fn1; q < fn1 + 0x480; q++) {
-        q = rbx_memmem(q, (size_t)(fn1 + 0x480 - q), mov_rbx_rdi, sizeof(mov_rbx_rdi));
-        if (!q) break;
-        uint32_t ctrl_off = 0;
-        memcpy(&ctrl_off, q + 3, sizeof(ctrl_off));
-        if (ctrl_off < 0x100 || ctrl_off >= 0x10000) continue;
-        const uint8_t *q2 = rbx_memmem(q + 7, 16, movups_rbx, sizeof(movups_rbx));
-        if (!q2) continue;
-        uint32_t d = 0;
-        memcpy(&d, q2 + 3, sizeof(d));
-        if (d + 8 == ctrl_off) { dm_off = d; break; }
-    }
-    if (!dm_off) return 0;
-
-    rbx_ui.get_ui = (rbx_get_ui_fn)get_ui;
-    rbx_ui.ui_set_dm = (rbx_set_dm_fn)fn1;
-    rbx_ui.get_in2 = (rbx_get_ui_fn)cands[best].fn2;
-    rbx_ui.in2_set_dm = (rbx_set_dm_fn)cands[best].fn3;
-    rbx_ui.dm_off = dm_off;
-    rbx_ui.ok = 1;
-    const uint8_t *base = (const uint8_t *)game->base;
-    droid_log("roblox: UserInput resolved dynamically (get_ui +%#zx, ui_set_dm +%#zx, get_in2 +%#zx, in2_set_dm +%#zx, dm_off %#x, votes %d)",
-              (size_t)(get_ui - base), (size_t)(fn1 - base), (size_t)(cands[best].fn2 - base),
-              (size_t)(cands[best].fn3 - base), dm_off, cands[best].votes);
-    return 1;
-}
-
-static void rbx_x86_capture_lua_dm(void) {
-    if (rbx_x86_lua_dm || !rbx_resolve_user_input()) return;
-    char *ui4 = (char *)rbx_ui.get_ui(4);
-    if (!ui4) return;
-    void *dm4 = *(void **)(ui4 + rbx_ui.dm_off);
-    void *c4 = *(void **)(ui4 + rbx_ui.dm_off + 8);
-    if (dm4 && c4 && *(int64_t *)((char *)c4 + 8) >= 0) {
-        rbx_x86_lua_dm = dm4;
-        rbx_x86_lua_ctrl = c4;
-    }
-}
-void rbx_gp_home_leave(void) {
-    rbx_haptics_stop();
-}
-void rbx_gp_home_return(void) {
-    rbx_haptics_stop();
-    rbx_home_return_at = now_ms_i();
-    rbx_gp_rejoin_at = 0; // handled cleanly by rbx_home_rebind_tick() once old DM expires
-    rbx_gp_post_home_log = 8;
-}
-static void rbx_home_rebind_tick(void) {
-    const int64_t at = rbx_home_return_at;
-    if (!at) return;
-    const int64_t t = now_ms_i();
-    if (t - at < 300) return; // let onLuaAppDidReturn finish switching stage
-    if (!rbx_resolve_user_input() || !rbx_x86_lua_dm || !rbx_x86_lua_ctrl) { rbx_home_return_at = 0; return; }
-    char *ui4 = (char *)rbx_ui.get_ui(4);
-    if (!ui4) { rbx_home_return_at = 0; return; }
-    void *dm4 = *(void **)(ui4 + rbx_ui.dm_off);
-    void *c4 = *(void **)(ui4 + rbx_ui.dm_off + 8);
-    int64_t s4 = c4 ? *(int64_t *)((char *)c4 + 8) : -1;
-    // Wait until the exited game DataModel has actually expired (s4 < 0), or up to 5 s safety fallback.
-    if (dm4 == rbx_x86_lua_dm && s4 >= 0) { rbx_home_return_at = 0; return; }
-    if (s4 >= 0 && t - at < 5000) return;
-    rbx_home_return_at = 0;
-    if (*(int64_t *)((char *)rbx_x86_lua_ctrl + 8) < 0) return;
-    rbx_ui.ui_set_dm(ui4, rbx_x86_lua_dm);
-    void *in2 = rbx_ui.get_in2(4);
-    if (in2) {
-        void *sp[2] = { rbx_x86_lua_dm, rbx_x86_lua_ctrl };
-        __atomic_add_fetch((int64_t *)((char *)rbx_x86_lua_ctrl + 8), 1, __ATOMIC_RELAXED);
-        rbx_ui.in2_set_dm(in2, sp);
-        __atomic_sub_fetch((int64_t *)((char *)rbx_x86_lua_ctrl + 8), 1, __ATOMIC_ACQ_REL);
-    }
-    droid_log("roblox: UserInput rebound to Home LuaApp DataModel %p (was %p, strong %lld)",
-              rbx_x86_lua_dm, dm4, (long long)s4);
-    // Re-announce the gamepad after the async setDataModel task runs on LuaApp
-    if (!rbx_gp_bad) {
-        if (rbx_gp_up) {
-            rbx_gp_release_all();
-            const uint64_t xr[3] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, RBX_GP_DEV };
-            rbx_call(rbx_gp_fn[5], xr, 3, NULL, 0);
-            rbx_gp_up = 0;
-        }
-        rbx_gp_reconn_at = t + 200;
-        rbx_gp_reconn_why = "return to Home";
-    }
-}
-static void rbx_gp_resync(void) {
-    static int epoch_seen;
-    const int64_t t = now_ms_i();
-    if (rbx_gp_reconn_at) {
-        if (t < rbx_gp_reconn_at) return;
-        rbx_gp_reconn_at = 0;
-        rbx_gp_connect();
-        droid_log("roblox: gamepad announced again (%s)", rbx_gp_reconn_why ? rbx_gp_reconn_why : "resync");
-        rbx_gp_reconn_why = NULL;
-        return;
-    }
-    if (rbx_home_return_at) return; // Home return owns the resync until old DM finishes expiring
-    const int64_t at = rbx_gp_rejoin_at;
-    const int epoch = droid_pad_epoch;
-    const int teleported = at && t - at >= 1500;
-    if (!teleported && epoch == epoch_seen) return;
-    epoch_seen = epoch;
-    if (teleported) rbx_gp_rejoin_at = 0;
-    if (rbx_gp_bad) return;
-    if (rbx_gp_up) {
-        rbx_gp_release_all();
-        const uint64_t xr[3] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_in_cls, RBX_GP_DEV };
-        rbx_call(rbx_gp_fn[5], xr, 3, NULL, 0);
-        rbx_gp_up = 0;
-        rbx_gp_reconn_at = t + 150;
-        rbx_gp_reconn_why = teleported ? "teleport / new server" : "the controller came back";
-        return;
-    }
-    rbx_gp_connect();
-    droid_log("roblox: gamepad announced again (%s)", teleported ? "teleport / new server" : "the controller came back");
-}
 // in gamepad mode: 1 = the event was Roblox's gamepad's
 static int rbx_gp_input(const droid_input_event *e) {
     if (e->type == DROID_EVENT_TOUCH) return 1; // the touchpad's fingers are not a touchscreen while the pad is a gamepad
-    rbx_gp_resync();
-    if (rbx_gp_reconn_at) return 1; // waiting 150 ms for async DisconnectTask before reconnecting
     rbx_gp_connect();
     if (!rbx_gp_mode) return 0; // (a missing native: back to the cursor)
     if (e->type == 1) {
@@ -1528,38 +923,9 @@ static int rbx_json_set_flag(char **json_p, const char *key, const char *val) {
     *json_p = out;
     return 1;
 }
-static int rbx_settings_write_atomic(const char *path, const char *data, size_t len) {
-    char tmp[520];
-    snprintf(tmp, sizeof(tmp), "%s.new", path);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return -1;
-    const int ok = fwrite(data, 1, len, f) == len;
-    fclose(f);
-    if (ok && rename(tmp, path) == 0) return 0;
-    unlink(tmp);
-    return -1;
-}
-static char *rbx_settings_read_file(const char *path, long *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *json = n > 100 && n < (32L << 20) ? malloc((size_t)n + 1) : NULL;
-    if (json && fread(json, 1, (size_t)n, f) == (size_t)n) {
-        json[n] = 0;
-        if (out_len) *out_len = n;
-    } else {
-        free(json);
-        json = NULL;
-    }
-    fclose(f);
-    return json;
-}
-// Refresh cached client_settings.json in the background so startup doesn't block ~0.6-1.5 s on HTTPS.
-static void *rbx_settings_refresh(void *arg) {
-    char *cache = arg;
-    sleep(5); // let Home's own initial network burst go first
+static char *rbx_client_settings(void) {
+    char cache[500];
+    snprintf(cache, sizeof(cache), "%s/client_settings.json", game_dir);
     https_req rq;
     memset(&rq, 0, sizeof(rq));
     rq.method = "GET";
@@ -1567,83 +933,28 @@ static void *rbx_settings_refresh(void *arg) {
     rq.headers = "Accept: application/json\r\nUser-Agent: Roblox/AndroidApp\r\n";
     https_resp rs;
     memset(&rs, 0, sizeof(rs));
+    char *json = NULL;
     if (https_request(&rq, &rs) && rs.status == 200 && rs.body && rs.len > 100) {
-        if (rbx_settings_write_atomic(cache, rs.body, rs.len) == 0)
-            droid_log("roblox: client settings refreshed in background (%zu bytes)", rs.len);
+        json = strdup(rs.body);
+        FILE *f = fopen(cache, "wb");
+        if (f) { fwrite(rs.body, 1, rs.len, f); fclose(f); }
+        droid_log("roblox: client settings downloaded (%zu bytes)", rs.len);
+    } else {
+        droid_log("roblox: client settings download failed (status %d)", rs.status);
+        FILE *f = fopen(cache, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long n = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            json = n > 0 ? malloc((size_t)n + 1) : NULL;
+            if (json && fread(json, 1, (size_t)n, f) == (size_t)n) { json[n] = 0; droid_log("roblox: client settings from the cache (%ld bytes)", n); }
+            else { free(json); json = NULL; }
+            fclose(f);
+        }
     }
     https_resp_free(&rs);
-    free(cache);
-    return NULL;
-}
-static char *rbx_client_settings(void) {
-    char cache[500];
-    snprintf(cache, sizeof(cache), "%s/client_settings.json", game_dir);
-    char *json = NULL;
-    struct stat st;
-    const time_t now = time(NULL);
-    if (!droid_tool("RbxFreshSettings") && stat(cache, &st) == 0 && st.st_size > 100 &&
-        now >= st.st_mtime && (now - st.st_mtime) < 6 * 3600) {
-        long n = 0;
-        json = rbx_settings_read_file(cache, &n);
-        if (json) {
-            const long age = (long)(now - st.st_mtime);
-            droid_log("roblox: client settings from cache (%ld bytes, %ld s old)", n, age);
-            if (age > 1800) {
-                char *cp = strdup(cache);
-                pthread_t t;
-                if (cp && pthread_create(&t, NULL, rbx_settings_refresh, cp) == 0) pthread_detach(t);
-                else free(cp);
-            }
-        }
-    }
-    if (!json) {
-        https_req rq;
-        memset(&rq, 0, sizeof(rq));
-        rq.method = "GET";
-        rq.url = "https://clientsettingscdn.roblox.com/v2/settings/application/AndroidApp";
-        rq.headers = "Accept: application/json\r\nUser-Agent: Roblox/AndroidApp\r\n";
-        https_resp rs;
-        memset(&rs, 0, sizeof(rs));
-        if (https_request(&rq, &rs) && rs.status == 200 && rs.body && rs.len > 100) {
-            json = strdup(rs.body);
-            rbx_settings_write_atomic(cache, rs.body, rs.len);
-            droid_log("roblox: client settings downloaded (%zu bytes)", rs.len);
-        } else {
-            droid_log("roblox: client settings download failed (status %d)", rs.status);
-            long n = 0;
-            json = rbx_settings_read_file(cache, &n);
-            if (json) droid_log("roblox: client settings from the cache (%ld bytes)", n);
-        }
-        https_resp_free(&rs);
-    }
-    // Local override file Roblox reads last (wins over cache/cache/flag_cache.dat):
-    // - FFlagSlowDownRendering=False: disables 10 s 1-fps startup render throttle.
-    // - FFlagEnableSeamlessForceOTAUpdate2=False: prevents launchUGCGame(stage:LuaApp) from
-    //   destroying RenderView[1] on the 2nd game (76 s shadercachevk write + RenderJob stall).
-    {
-        char dir[500], path[560];
-        snprintf(dir, sizeof(dir), "%s/files/exe", game_data_dir);
-        mkdir(dir, 0777);
-        snprintf(dir, sizeof(dir), "%s/files/exe/ClientSettings", game_data_dir);
-        mkdir(dir, 0777);
-        snprintf(path, sizeof(path), "%s/ClientAppSettings.json", dir);
-        if (droid_tool("RbxSlowStartup")) unlink(path);
-        else {
-            char over[600];
-            snprintf(over, sizeof(over), "{\"FFlagSlowDownRendering\":\"False\",\"FLogUserInputProfile\":\"0\","
-                     "\"FFlagEnableSeamlessForceOTAUpdate2\":\"False\"%s%s%s}",
-                     droid_tool("RbxSurfaceLog") ? ",\"FLogSurfaceController\":\"7\",\"FLogSurfaceControllerDebug\":\"7\",\"FLogNativeEngine\":\"7\"" : "",
-                     droid_tool("RbxCodegenLog") || droid_tool("RbxCodegenAll") ? ",\"FLogLuauRuntimeCodegen\":\"7\"" : "",
-                     droid_tool("RbxCodegenAll") ? ",\"FFlagDebugLuauCodegenAll\":\"True\",\"DFFlagDebugLuauCodegenAll\":\"True\"" : "");
-            droid_log("roblox: %s written (%s)", path,
-                      rbx_settings_write_atomic(path, over, strlen(over)) == 0 ? "ok" : "FAILED");
-        }
-    }
-    if (json && !droid_tool("RbxSlowStartup")) {
-        rbx_json_set_flag(&json, "FFlagSlowDownRendering", "False");
-        rbx_json_set_flag(&json, "FFlagEnableSeamlessForceOTAUpdate2", "False");
-        droid_log("roblox: FFlagSlowDownRendering=False, FFlagEnableSeamlessForceOTAUpdate2=False");
-    }
+    // tools.txt "RbxFLog": Roblox's own log categories on (FLog levels are fast flags: put them in the settings it gets)
+    extern int droid_tool(const char *name); // game_settings.c
     if (json && !droid_tool("NoRbxPerfFlags")) {
         // PS5 hardware profile: lift mobile-phone asset/mesh/texture/streaming throttles.
         static const struct { const char *k, *v; } perf_flags[] = {
@@ -1681,7 +992,6 @@ static char *rbx_client_settings(void) {
             applied += rbx_json_set_flag(&json, perf_flags[i].k, perf_flags[i].v);
         droid_log("roblox: applied %d PS5 performance FastFlags", applied);
     }
-    // tools.txt "RbxFLog": Roblox's own log categories on (FLog levels are fast flags: put them in the settings it gets)
     if (json && droid_tool("RbxFLog")) {
         static const char add[] = "\"FLogNativeDM\":\"7\",\"FLogAppBridge\":\"7\",\"FLogGraphics\":\"7\",\"FLogVulkan\":\"7\","
                                   "\"FLogRender\":\"7\",\"FLogTaskScheduler\":\"7\",\"FLogAppShell\":\"7\",\"FLogNative\":\"7\","
@@ -2237,9 +1547,8 @@ static void rbx_boot(void *env_, void *surface_, void *(*exp)(const char *)) {
 
 void gameactivity_run(so_module *mod, void (*poll)(void (*)(const droid_input_event *))) {
     game = mod;
-    extern int droid_x86_game; // X86Native: arm_jni_env is the x86 table with the same checks
-    env = mod->arm64 || droid_x86_game ? arm_jni_env() : (void *)&jni;
-    void *vm = mod->arm64 || droid_x86_game ? arm_java_vm() : (void *)&jvm;
+    env = mod->arm64 ? arm_jni_env() : (void *)&jni;
+    void *vm = mod->arm64 ? arm_java_vm() : (void *)&jvm;
     mkdir(APP0 "/data", 0777);
     // System.loadLibrary: JNI_OnLoad first (GameActivity and King register their natives there)
     void *onload = so_sym(mod, "JNI_OnLoad");
@@ -2318,7 +1627,8 @@ void gameactivity_run(so_module *mod, void (*poll)(void (*)(const droid_input_ev
             if (set_device) set_device(env, ncls, java_rbx_device_params());
             droid_log("roblox: nativeSetDeviceInfo done");
         }
-        rbx_init_params = init_params, rbx_init_cls = cls; // (sent once its NativeEngine exists: below)
+        if (init_params) init_params(env, cls, strdup("com/roblox/engine/jni/autovalue/InitParams"));
+        droid_log("roblox: nativeAppBridgeSetInitParams done");
     }
     void *assets = strdup("android/content/res/AssetManager");
     void *options = strdup("com/king/core/GameView$InitializationOptions"); // its fields read as 0: false, false
@@ -2375,15 +1685,6 @@ void gameactivity_run(so_module *mod, void (*poll)(void (*)(const droid_input_ev
     if (on_focus) on_focus(env, activity, handle, 1);
     droid_log("gameactivity: started, resumed, surface %dx%d, focus: the game's thread runs it",
               w ? w->width : 1920, w ? w->height : 1080);
-    if (roblox && rbx_init_params) {
-        // InitParams once android_main has made its NativeEngine (as on a phone, where onCreate sends them after
-        // GameActivity's thread starts). Sent before it, they were dropped ("nativeEngine is not created!"):
-        // setEngineSettings never ran, the engine stayed in state 2 and android_main slept until an event -
-        // the Home at 1 fps until the pad was touched (2026-12-14).
-        for (int i = 0; i < 400 && !rbx_engine_up; i++) sceKernelUsleep(5000);
-        rbx_init_params(env, rbx_init_cls, strdup("com/roblox/engine/jni/autovalue/InitParams"));
-        droid_log("roblox: nativeAppBridgeSetInitParams done (engine %s)", rbx_engine_up ? "made" : "not seen in 2 s");
-    }
     if (roblox) rbx_boot(env, surface, exported);
     ga_activity = activity;
     ga_handle = handle;
@@ -2407,7 +1708,6 @@ void gameactivity_run(so_module *mod, void (*poll)(void (*)(const droid_input_ev
             ph ^= 1;
             rbx_mouse_move(700.0f + 3 * ph, 700.0f, ph ? 3.0f : -3.0f, 0);
         }
-        if (roblox && s % 120 == 0) rbx_idle_throttle_off();
         if (roblox && s == 120 * 14 && droid_tool("RbxCookieTest")) rbx_cookie_test();
         if (roblox && droid_tool("RbxPadTest") && s >= 120 * 20 && s <= 120 * 30 + 1) {
             droid_input_event t;
@@ -2443,8 +1743,7 @@ void gameactivity_run(so_module *mod, void (*poll)(void (*)(const droid_input_ev
             if (on_resume) on_resume(env, activity, handle);
             droid_log("roblox: window events sent again (RbxResend)");
         }
-        extern int droid_x86_game;
-        if (!droid_x86_game && s % 2400 == 0 && s <= 14400) {
+        if (s % 2400 == 0 && s <= 14400) {
             droid_log("gameactivity: %d s in: what every thread is doing:", s / 120);
             arm_threads_report();
         }
