@@ -573,7 +573,32 @@ static void *leave_sampler(void *arg) {
     __atomic_store_n(&leave_sampler_busy, 0, __ATOMIC_RELEASE);
     return NULL;
 }
+// Roblox's servers turned this version away (libroblox 2.748's own texts, as its disconnect reasons):
+// a new version asked for the next start (game_update.h: checked with Roblox's server first, then
+// downloaded and checked by Roblox's certificate). Once a run; the game goes on as it is.
+static int rbx_too_old_seen;
+static void rbx_too_old_check(const char *text) {
+    if (rbx_too_old_seen || !text) return;
+    const int too_old = strstr(text, "Please upgrade to the latest version of Roblox") ||
+                        strstr(text, "Disconnected due to unsupported version") || strstr(text, "DisconnectWrongVersion") ||
+                        strstr(text, "DisconnectProtocolMismatch") || strstr(text, "Error_IncompatibleProtocol") ||
+                        strstr(text, "ConnectIncompatibleProtocolVersion");
+    if (!too_old) return;
+    extern int droid_game_in(const char *list); // game_settings.c
+    if (!droid_game_in("com.roblox.")) return;
+    rbx_too_old_seen = 1;
+    extern const char *droid_version_name; // app_main.c: the APK's versionName
+    char why[600];
+    snprintf(why, sizeof(why), "auto %s\n%.500s", droid_version_name && droid_version_name[0] ? droid_version_name : "?", text);
+    int update_request(const char *marker, const char *why); // game_update.c
+    const int r = update_request("/data/hydroid/update-needed.txt", why);
+    droid_log("roblox: its server says this version is too old (\"%.200s\"): update asked for the next start (rc %d)", text, r);
+    void droid_notice(const char *text); // app_main.c
+    droid_notice("Roblox says this version is too old: it updates itself the next time you open the app");
+}
+
 int __android_log_write(int prio, const char *tag, const char *text) {
+    if (text && (strstr(text, "ersion") || strstr(text, "Protocol"))) rbx_too_old_check(text); // (version / Version)
     if (text && strstr(text, "[android_main] Create a new NativeEngine")) rbx_engine_created();
     if (text && (strstr(text, "returnToLuaApp: (stage:UGCGame)") || strstr(text, "leaveUGCGameInternal"))) {
         rbx_gp_home_leave();

@@ -44,6 +44,8 @@ static int ends_with(const char *s, const char *end) {
     return a >= b && strcasecmp(s + a - b, end) == 0;
 }
 
+int update_want_x86;
+
 int update_split_wanted(const char *name) {
     const char *c = strstr(name, "config.");
     if (!c) return 0;
@@ -51,7 +53,8 @@ int update_split_wanted(const char *name) {
     char part[32];
     size_t n = strcspn(c, ".-_");
     // arm64_v8a / x86_64 (X86Native on PS5) / armeabi_v7a have an underscore in them
-    if (!strncmp(c, "arm64_v8a", 9) || !strncmp(c, "x86_64", 6)) return 1;
+    if (!strncmp(c, "arm64_v8a", 9)) return 1;
+    if (!strncmp(c, "x86_64", 6)) return update_want_x86; // (only for X86Native: 56 MB more)
     if (!strncmp(c, "armeabi", 7) || !strncmp(c, "x86", 3)) return 0;
     if (n == 0 || n >= sizeof(part)) return 0;
     memcpy(part, c, n);
@@ -147,10 +150,14 @@ static int dl_head(void *ctx, int status, long long length) {
     if (length >= 0) d->total = d->got + length;
     return status == 200 || status == 206;
 }
+volatile long long update_got, update_total; // the file downloading now (the start screen's bar)
+volatile int update_file_at, update_file_n;   // which of how many (1-based; 0: not downloading)
 static int dl_sink(void *ctx, const void *data, size_t len) {
     dl *d = ctx;
     if (fwrite(data, 1, len, d->f) != len) return 0;
     d->got += (long long)len;
+    update_got = d->got;
+    update_total = d->total;
     if (d->total > 0 && d->show) {
         const int pct = (int)(d->got * 100 / d->total);
         if (pct / 5 != d->last_pct / 5) {
@@ -288,6 +295,10 @@ int update_set(const char *config, int on, const char *repo) {
 int game_update_check(const char *pkg, const char *games_dir, const char *config, void (*show)(const char *)) {
     char text[4096];
     if (!load_config(config, text, sizeof(text))) return 0; // not asked for
+    return game_update_from(pkg, games_dir, text, config, show);
+}
+
+int game_update_from(const char *pkg, const char *games_dir, const char *text, const char *config, void (*show)(const char *)) {
     char repo[200];
     unsigned char trusted[8 + sizeof(known_certs) / sizeof(known_certs[0])][32];
     int nt = update_parse_config(text, repo, sizeof(repo), trusted, 8);
@@ -337,7 +348,13 @@ int game_update_check(const char *pkg, const char *games_dir, const char *config
         snprintf(path[i], sizeof(path[0]), "%s/%s", work, rel.name[i]);
         char what[200];
         snprintf(what, sizeof(what), "the new version (%d of %d)", i + 1, rel.n);
-        if (download(rel.url[i], path[i], what, show) != 0) {
+        update_file_at = i + 1;
+        update_file_n = rel.n;
+        update_got = 0;
+        update_total = -1;
+        const int dl_rc = download(rel.url[i], path[i], what, show);
+        update_file_at = 0;
+        if (dl_rc != 0) {
             droid_log("update: %s didn't download: the game as it is", rel.name[i]);
             return -1;
         }
@@ -379,11 +396,106 @@ int game_update_check(const char *pkg, const char *games_dir, const char *config
         char to[420];
         snprintf(to, sizeof(to), "%s/%s", games_dir, rel.name[i]);
         if (rename(path[i], to) != 0) {
-            droid_log("update: %s not put in (errno %d)", rel.name[i], errno);
+            droid_log("update: %s not put in (errno %d): the old version back", rel.name[i], errno);
+            for (int k = 0; k < i; k++) { // (the new ones already in: out again, the old ones back)
+                char in[420];
+                snprintf(in, sizeof(in), "%s/%s", games_dir, rel.name[k]);
+                unlink(in);
+            }
+            for (int k = 0; k < no; k++) {
+                char from[620];
+                const char *b = strrchr(olds[k], '/');
+                snprintf(from, sizeof(from), "%s%s", old_dir, b);
+                rename(from, olds[k]);
+            }
             return -1;
         }
     }
     rmdir(work);
     droid_log("update: version %lld in (%d file(s)); %d old file(s) in old/", rel.version, rel.n, no);
     return 1;
+}
+
+// ---- only when the game stopped working ----------------------------------------------------
+
+const char *update_default_source = "Roblox-DeployHistory-Updates/android-runner";
+
+int update_request(const char *marker, const char *why) {
+    FILE *f = fopen(marker, "w");
+    if (!f) return -1;
+    fputs(why && *why ? why : "manual", f);
+    fputc('\n', f);
+    return fclose(f) == 0 ? 0 : -1;
+}
+int update_requested(const char *marker) {
+    struct stat st;
+    return stat(marker, &st) == 0;
+}
+
+// "UpgradeAction" for this version, as Roblox's own app asks before it starts (its
+// UpgradeCheckHelper): 1 Required / Recommended, 0 None, -1 not known (no answer)
+static int upgrade_action(const char *version_name) {
+    char url[300];
+    snprintf(url, sizeof(url), "https://clientsettings.roblox.com/v1/mobile-client-version?appVersion=AppAndroidV%s", version_name);
+    https_req q = { .method = "GET", .url = url, .headers = "User-Agent: Hydroid\r\nAccept: application/json\r\n" };
+    https_resp a;
+    memset(&a, 0, sizeof(a));
+    int r = -1;
+    if (https_request(&q, &a) && a.status == 200 && a.body) {
+        char act[32];
+        if (json_str(a.body, "UpgradeAction", act, sizeof(act))) {
+            r = strcmp(act, "None") != 0;
+            droid_log("update: Roblox says UpgradeAction %s for %s", act, version_name);
+        }
+    }
+    https_resp_free(&a);
+    return r;
+}
+
+int game_update_when_needed(const char *pkg, const char *games_dir, const char *config, const char *marker,
+                            void (*show)(const char *)) {
+    char why[600] = "";
+    FILE *mf = fopen(marker, "r");
+    if (!mf) return 0; // the game works: nothing asked, no network
+    const size_t wn = fread(why, 1, sizeof(why) - 1, mf);
+    fclose(mf);
+    why[wn] = 0;
+    droid_log("update: asked (%s)", why);
+    // the console's update.txt: "off" turns this off too, "github <owner/repo>" another source
+    char text[4096] = "", repo[200];
+    unsigned char certs[8][32];
+    FILE *cf = fopen(config, "r");
+    if (cf) {
+        const size_t tn = fread(text, 1, sizeof(text) - 1, cf);
+        fclose(cf);
+        text[tn] = 0;
+    }
+    const int nc = update_parse_config(text, repo, sizeof(repo), certs, 8);
+    if (nc == -2) {
+        droid_log("update: turned off (%s says off)", config);
+        return 0;
+    }
+    if (nc < 0) { // no source of its own: the built-in one (Google Play's files, each checked by Roblox's certificate)
+        const size_t tl = strlen(text);
+        snprintf(text + tl, sizeof(text) - tl, "\ngithub %s\n", update_default_source);
+    }
+    // Seen in the game's log (android_shim.c: "auto <its version>"): Roblox's server is asked too, so a
+    // line misread never brings 150 MB. Asked from the menu ("manual"): as asked.
+    char ver[64];
+    if (sscanf(why, "auto %63s", ver) == 1) {
+        const int act = upgrade_action(ver);
+        if (act == 0) {
+            droid_log("update: Roblox says %s needs no update: not updated", ver);
+            unlink(marker);
+            return 0;
+        }
+        if (act < 0) {
+            droid_log("update: Roblox's server didn't answer: next time");
+            return -1;
+        }
+    }
+    if (show) show("Roblox needs an update: downloading it (the game stays as it is if anything fails)");
+    const int r = game_update_from(pkg, games_dir, text, config, show);
+    if (r >= 0) unlink(marker); // in, or already the newest there is
+    return r;
 }

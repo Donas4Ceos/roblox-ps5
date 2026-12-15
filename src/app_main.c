@@ -1437,6 +1437,7 @@ static int prepare_apk(const char *file) {
     snprintf(base_path, sizeof(base_path), "%s", file);
     split_count = 0;
     prep_state = -1;
+    if (droid_single_game) game_version_note(library_version_code(file)); // (a new version in the same folder: the old one's unpacked files go)
     game_path(apk_dir, sizeof(apk_dir), "apk");
     game_path(apk_libs, sizeof(apk_libs), "apk-lib");
     mkdir(apk_libs, 0777);
@@ -1805,10 +1806,10 @@ static void run_apk(const char *file) {
         say(0, "arm: exact atomics (the exclusive monitor) for this game");
     }
     if (!droid_tool("NoX86Native") && !droid_tool("ForceArm64") && droid_game_in("com.roblox.")) {
-        // Prefer Roblox's native x86_64 library when present (extracted automatically from a
-        // config.x86_64 split or placed at /data/hydroid/x86/libroblox.so). If unavailable (e.g.
-        // ARM64-only XAPK or offline without x86_64), fall back cleanly to ARM64 dynarmic below.
-        // tools.txt "NoX86Native" (or "ForceArm64") forces ARM64; "X86Native [path] [trace]" overrides.
+        // Opt-in only (tools.txt "X86Native [path] [trace]"): Roblox's native x86_64 library, taken
+        // from a config.x86_64 split or /data/hydroid/x86/libroblox.so. Its raw system call sites are
+        // known for one Roblox build only (x86_imports.c: rbx_syscall_sites), so it is never chosen
+        // by itself; the ARM64 path (dynarmic) below is the default. Without the library: ARM64.
         so_module *x86_native_load(void);
         const int prev_arm = droid_arm_game;
         droid_arm_game = 0;
@@ -2242,6 +2243,79 @@ static void exit_note(void) {
     droid_trace_write(l, k);
 }
 
+// ---- the start screen of an update: the download seen on the screen, then the game starts ----
+// (the menus' drawing, ui_gl / ui_font, on its own EGL window - let go before the game opens the screen)
+#include "ui_font.h"
+static char upd_status[200] = "Checking for the new version...";
+static volatile int upd_done, upd_rc;
+static const char *upd_pkg;
+static void upd_show(const char *text) {
+    snprintf(upd_status, sizeof(upd_status), "%s", text);
+    droid_log("update screen: %s", text);
+}
+static void *upd_thread(void *arg) {
+    (void)arg;
+    upd_rc = game_update_when_needed(upd_pkg, "/data/hydroid/games", "/data/hydroid/update.txt", UPDATE_MARKER, upd_show);
+    __atomic_store_n(&upd_done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+static void upd_frame(const char *title, const char *line, float frac, const char *detail) {
+    ui_frame_begin();
+    ui_rect_gradient(0, 0, UI_W, UI_H, 0, UI_RGBA(14, 20, 38, 1), UI_RGBA(4, 6, 14, 1));
+    ui_text(UI_TEXT_TITLE, UI_W / 2, 360, title, UI_RGBA(255, 255, 255, 1), UI_ALIGN_CENTER);
+    ui_text_fit(UI_TEXT_BODY, UI_W / 2, 450, 1400, line, UI_RGBA(200, 210, 230, 1), UI_ALIGN_CENTER);
+    if (frac >= 0) {
+        if (frac > 1) frac = 1;
+        ui_rect(460, 540, 1000, 26, 13, 1, UI_RGBA(40, 50, 75, 1));
+        if (frac > 0.005f) ui_rect(460, 540, 26 + (1000 - 26) * frac, 26, 13, 1, UI_RGBA(80, 160, 255, 1));
+    }
+    if (detail && detail[0]) ui_text(UI_TEXT_SMALL, UI_W / 2, 590, detail, UI_RGBA(160, 170, 195, 1), UI_ALIGN_CENTER);
+    ui_text(UI_TEXT_SMALL, UI_W / 2, 940, "Your Roblox account and settings stay. If anything fails, the current version starts.",
+            UI_RGBA(120, 130, 155, 1), UI_ALIGN_CENTER);
+    ui_frame_end();
+}
+// 1 when a new version went in. Without a request (update-needed.txt): nothing, at once.
+static int update_with_screen(const char *pkg) {
+    if (!pkg[0] || !update_requested(UPDATE_MARKER)) return 0;
+    upd_pkg = pkg;
+    const int ui = ui_open() == 0 && ui_font_init(APP0 "/assets/fonts") == 0;
+    if (!ui) { // (no screen of our own: as before, the console's notifications)
+        say(0, "update screen: the UI didn't open: notifications instead");
+        ui_close();
+        return game_update_when_needed(pkg, "/data/hydroid/games", "/data/hydroid/update.txt", UPDATE_MARKER, droid_show) > 0;
+    }
+    pthread_t t;
+    pthread_attr_t ta;
+    pthread_attr_init(&ta);
+    pthread_attr_setstacksize(&ta, 4 << 20); // (apk_verify ~66 KB + game_update_from ~30 KB of stack, TLS's own)
+    const int made = pthread_create(&t, &ta, upd_thread, NULL) == 0;
+    pthread_attr_destroy(&ta);
+    if (!made) upd_thread(NULL);
+    else pthread_detach(t);
+    while (!__atomic_load_n(&upd_done, __ATOMIC_ACQUIRE)) {
+        const int at = update_file_at, n = update_file_n;
+        const long long got = update_got, total = update_total;
+        float frac = -1;
+        char detail[120] = "";
+        if (at > 0 && n > 0) {
+            const float part = total > 0 ? (float)got / (float)total : 0;
+            frac = ((float)(at - 1) + part) / (float)n;
+            if (total > 0)
+                snprintf(detail, sizeof(detail), "File %d of %d - %lld of %lld MB", at, n, got >> 20, total >> 20);
+            else
+                snprintf(detail, sizeof(detail), "File %d of %d - %lld MB", at, n, got >> 20);
+        }
+        upd_frame("Updating Roblox", at > 0 ? "Downloading the new version" : upd_status, frac, detail);
+    }
+    const int ok = upd_rc > 0;
+    for (int i = 0; i < 90; i++) // ~1.5 s: the result, then the game
+        upd_frame(ok ? "Roblox updated" : "Roblox", ok ? "Starting the new version..." :
+                  upd_rc < 0 ? "The update didn't finish: starting the current version (it tries again next time)" : "Starting...",
+                  ok ? 1.0f : -1, "");
+    ui_close();
+    return ok;
+}
+
 // A one-game app (the "Subway Surfers" app): /app0/single_game.txt names its package, and that
 // game starts straight away, no launcher. Its file goes in /app0/game.
 // -1: not a one-game app; 0: *g is the game; 1: its file isn't there
@@ -2261,10 +2335,12 @@ static int single_game_pick(lib_game *g) {
     mkdir("/data/hydroid", 0777);
     const int roblox = !strcmp(pkg, "com.roblox.client");
     int attempted = 0;
-    // the game's newest version first, when /data/hydroid/update.txt says where from (checked:
-    // signed by the game's own certificate; anything wrong and the game stays as it was)
-    if (pkg[0] && game_update_check(pkg, "/data/hydroid/games", "/data/hydroid/update.txt", droid_show) > 0)
-        say(1, "New version of the game in");
+    // A new version of the game only when the one here stopped working: the game said so in its log
+    // (android_shim.c) or the player asked in the Quick menu - a request in UPDATE_MARKER. Without one:
+    // nothing, no network. Each APK checked (signed by the game's own certificate); anything wrong and
+    // the game stays as it was (game_update.h).
+    update_want_x86 = !droid_tool("NoX86Native") && !droid_tool("ForceArm64");
+    if (update_with_screen(pkg)) say(1, "New version of the game in");
     for (int k = 0; k < 2; k++) {
         const int n = library_scan_in(folders[k], games, LIB_MAX);
         int pick = -1;
@@ -2301,6 +2377,36 @@ static int single_game_pick(lib_game *g) {
         if (pkg[0] && !strchr(pkg, '/') && strcmp(by_pkg, g->dir) && stat(mark_old, &st) != 0 && stat(fast_old, &st) != 0) {
             snprintf(g->dir, sizeof(g->dir), "%s", by_pkg);
             mkdir(g->dir, 0777);
+        }
+        // And the folder used last goes on whatever the file is called now: Roblox for PS5 kept its
+        // data under the file's name (roblox.xapk), a new version comes as com.roblox.client-<versionCode>.apk.
+        // /data/hydroid/<package>.datadir names that folder (outside the app's: a store's update of the
+        // app leaves it); the old version's unpacked files go at its first start (game_version_note).
+        if (pkg[0] && !strchr(pkg, '/')) {
+            char keyf[200], key[200] = "";
+            snprintf(keyf, sizeof(keyf), "/data/hydroid/%s.datadir", pkg);
+            FILE *kf = fopen(keyf, "r");
+            if (kf) {
+                if (!fgets(key, sizeof(key), kf)) key[0] = 0;
+                fclose(kf);
+                key[strcspn(key, "\r\n")] = 0;
+            }
+            if (key[0] && !strchr(key, '/') && strcmp(key, ".") && strcmp(key, "..")) {
+                char kept[300], kept_fast[340];
+                snprintf(kept, sizeof(kept), APP0 "/data/games/%s", key);
+                fast_data_path(kept, kept_fast, sizeof(kept_fast));
+                if (strcmp(kept, g->dir) && (stat(kept_fast, &st) == 0 || stat(kept, &st) == 0)) {
+                    say(0, "one-game app: its data stays where it was (%s)", kept);
+                    snprintf(g->dir, sizeof(g->dir), "%s", kept);
+                    mkdir(g->dir, 0777);
+                }
+            }
+            const char *now = strrchr(g->dir, '/');
+            now = now ? now + 1 : g->dir;
+            if (strcmp(now, key) && (kf = fopen(keyf, "w"))) {
+                fprintf(kf, "%s\n", now);
+                fclose(kf);
+            }
         }
         say(0, "one-game app: %s, its data in %s", g->path, g->dir);
         return 0;

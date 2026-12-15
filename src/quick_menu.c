@@ -2,7 +2,7 @@
 // (0.45 s in the library). Hold Options: the game pauses at its
 // next swap, its frame frozen behind frosted glass, a dark green glass card fading up over it:
 // the game's icon and name, then Resume, Stats overlay (Off / FPS / Full), Resolution, Audio
-// output, Game updates (On / Off / Not set), Keymap Editor and Close Game.
+// output, Roblox updates (Auto / Off / Next start), Keymap Editor and Close Game.
 //
 // All of it drawn on the CPU (the card with Outfit, as the stats panel): the swaps of GL,
 // ANGLE and Vulkan only put two pictures on the screen. The card's parts that don't move (its
@@ -321,13 +321,24 @@ static void icon(layer *L, float x, float y, float s, float r) {
 
 // ---- the menu --------------------------------------------------------------------------------
 enum { IT_RESUME, IT_STATS, IT_RES, IT_AUDIO, IT_UPDATE, IT_CONTROLS, IT_CLOSE, IT_COUNT };
-static const char *const item_names[IT_COUNT] = { "Resume", "Stats overlay", "Resolution", "Audio output", "Game updates",
+static const char *const item_names[IT_COUNT] = { "Resume", "Stats overlay", "Resolution", "Audio output", "Roblox updates",
                                                   "Keymap Editor", "Close Game" };
-// Game updates (game_update.h): the console's /data/hydroid/update.txt - on, off, or no source yet;
-// from the game's next start
+// Roblox updates (game_update.h): only when the version here stopped working (Roblox's server turns
+// it away: "Auto"), or asked here (Cross: "Next start"); "Off": never (update.txt says off)
 #define UPDATE_CFG "/data/hydroid/update.txt"
-static const char *const update_names[3] = { "Not set", "Off", "On" };
-static int update_on = -2; // update_state(): -1 / 0 / 1; -2 not read yet
+static const char *const update_names[3] = { "Next start", "Off", "Auto" };
+static int update_on = -2; // update_names' index; -2 not read yet
+static int update_read(void) {
+    char text[2048] = "", repo[200];
+    unsigned char certs[8][32];
+    FILE *f = fopen(UPDATE_CFG, "r");
+    if (f) {
+        text[fread(text, 1, sizeof(text) - 1, f)] = 0;
+        fclose(f);
+    }
+    if (update_parse_config(text, repo, sizeof(repo), certs, 8) == -2) return 1;
+    return update_requested(UPDATE_MARKER) ? 0 : 2;
+}
 static const char *const stats_names[3] = { "Off", "FPS", "Full" };
 // the Resolution setting (game_settings.h RES_*): from the game's next start
 static const char *const res_names[4] = { "Game's", "1080p", "1440p", "4K" };
@@ -635,9 +646,8 @@ static void draw_words(void) {
             if (k == IT_RES) v = settings.resolution < 0 ? 0 : settings.resolution > 3 ? 3 : settings.resolution;
             if (k == IT_AUDIO) v = settings.audio_out < 0 ? 0 : settings.audio_out > 2 ? 2 : settings.audio_out;
             if (k == IT_UPDATE) {
-                char repo[200];
-                if (update_on == -2) update_on = update_state(UPDATE_CFG, repo, sizeof(repo));
-                v = update_on + 1;
+                if (update_on == -2) update_on = update_read();
+                v = update_on;
             }
             const float vw = 184 * S, vh = 50 * S, vx = x + (CW - 44) * S - vw, vy = cy - vh / 2;
             rgb chip = rgb_mix(P->chip, P->chip_on, lit); // a solid chip (lighter on the filled row)
@@ -1196,27 +1206,22 @@ static void set_audio(int dir) {
     m.kick_item = IT_AUDIO;
     fx(SND_CHANGE, 1.0f, 0.28f, 26);
 }
-// Game updates: left / right turn them on or off; Cross asks for the source (owner/repo) on the
-// console's keyboard (a console without one: where to write it, on screen)
+// Roblox updates: left / right "Auto" / "Off"; Cross asks for one at the next start (the app's
+// start screen shows it downloading, then the game starts - its account kept)
 static void set_update(int ask) {
-    char repo[200];
-    const int st = update_state(UPDATE_CFG, repo, sizeof(repo));
-    if (ask || st < 0) {
-        char typed[200];
-        const int got = droid_keyboard_ask("Game updates: GitHub repository (owner/repo)", repo, 120, typed, sizeof(typed));
-        if (got < 0) {
-            droid_show("Game updates: write \"github owner/repo\" in /data/hydroid/update.txt");
-            return;
-        }
-        if (got == 0 || !typed[0]) return;
-        if (update_set(UPDATE_CFG, 1, typed) != 0) {
-            droid_show("Game updates: that isn't owner/repo");
-            return;
-        }
-    } else if (update_set(UPDATE_CFG, !st, NULL) != 0) {
-        return;
+    if (ask) {
+        if (update_request(UPDATE_MARKER, "manual") != 0) return;
+        droid_show("Roblox updates the next time you open the app");
+    } else if (update_read() == 1) {
+        unlink(UPDATE_CFG); // (on again: no update.txt, the built-in source)
+    } else {
+        FILE *f = fopen(UPDATE_CFG, "w");
+        if (!f) return;
+        fputs("off\n", f);
+        fclose(f);
+        unlink(UPDATE_MARKER);
     }
-    update_on = update_state(UPDATE_CFG, repo, sizeof(repo));
+    update_on = update_read();
     m.kick = 1;
     m.kick_item = IT_UPDATE;
     fx(SND_CHANGE, 1.0f, 0.28f, 26);

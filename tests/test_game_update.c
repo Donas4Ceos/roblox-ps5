@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include "game_file.h"
 #include "game_update.h"
 #include "https.h"
@@ -26,11 +27,21 @@ static int failures;
 // serve/<latest file>, "https://example.test/<path>" answers serve/<path>; anything else, no network
 static char serve[400], latest_file[64] = "latest.json";
 static int requests;
+static const char *upgrade_json; // Roblox's mobile-client-version answer (NULL: no network)
+static char last_repo_url[300];
 int https_request(const https_req *r, https_resp *out) {
     memset(out, 0, sizeof(*out));
     out->total = -1;
     requests++;
     char path[600];
+    if (strstr(r->url, "https://clientsettings.roblox.com/v1/mobile-client-version?appVersion=AppAndroidV") == r->url) {
+        if (!upgrade_json) return 0;
+        out->status = 200;
+        out->body = strdup(upgrade_json);
+        out->len = strlen(upgrade_json);
+        return 1;
+    }
+    if (strstr(r->url, "https://api.github.com/repos/") == r->url) snprintf(last_repo_url, sizeof last_repo_url, "%s", r->url);
     if (strstr(r->url, "https://api.github.com/repos/") == r->url) snprintf(path, sizeof path, "%s/%s", serve, latest_file);
     else if (strstr(r->url, "https://example.test/") == r->url) snprintf(path, sizeof path, "%s/%s", serve, r->url + 21);
     else return 0;
@@ -74,7 +85,9 @@ int main(int argc, char **argv) {
     snprintf(old, sizeof old, "%s/old", games);
     snprintf(cfg, sizeof cfg, "%s/update.txt", dir);
 
-    // the pieces
+    // the pieces (the x86_64 split only for X86Native)
+    CHECK(!update_split_wanted("com.roblox.client-config.x86_64-24086.apk"));
+    update_want_x86 = 1;
     CHECK(update_split_wanted("com.roblox.client-config.arm64_v8a-24086.apk"));
     CHECK(update_split_wanted("split_config.xxhdpi.apk"));
     CHECK(update_split_wanted("config.en.apk"));
@@ -169,6 +182,47 @@ int main(int argc, char **argv) {
     CHECK(update_state(none, repo, sizeof repo) == 1 && !strcmp(repo, "app/default"));
     update_default_config = "/nonexistent/update.txt";
     CHECK(update_state(none, repo, sizeof repo) == -1);
+
+    // ---- only when the game stopped working (game_update_when_needed) ----
+    char marker[420];
+    snprintf(marker, sizeof marker, "%s/update-needed.txt", dir);
+    unlink(marker);
+    int at = requests;
+    // no request: nothing asked, no network
+    CHECK(game_update_when_needed("com.example.game", games, cfg, marker, shown) == 0 && requests == at);
+    CHECK(!update_requested(marker));
+    // seen in the log, but Roblox's server says this version is fine: no download, the request dropped
+    CHECK(update_request(marker, "auto 2.748.1527\nDisconnected due to unsupported version") == 0 && update_requested(marker));
+    upgrade_json = "{\"activeVersion\":\"x\",\"data\":{\"UpgradeAction\":\"None\"}}";
+    at = requests;
+    CHECK(game_update_when_needed("com.example.game", games, cfg, marker, shown) == 0 && requests == at + 1);
+    CHECK(!update_requested(marker));
+    // the server didn't answer: nothing downloaded, asked again next time
+    update_request(marker, "auto 2.748.1527");
+    upgrade_json = NULL;
+    CHECK(game_update_when_needed("com.example.game", games, cfg, marker, shown) == -1 && update_requested(marker));
+    // Required: the release is looked at (200 is already here: nothing to do) and the request dropped
+    upgrade_json = "{\"data\":{\"UpgradeAction\":\"Required\"}}";
+    at = requests;
+    CHECK(game_update_when_needed("com.example.game", games, cfg, marker, shown) == 0 && requests == at + 2);
+    CHECK(!update_requested(marker));
+    // update.txt without a source: the built-in one (its certificate lines still trusted)
+    f = fopen(cfg, "w");
+    fprintf(f, "cert %s\n", cert);
+    fclose(f);
+    update_request(marker, "manual");
+    at = requests;
+    CHECK(game_update_when_needed("com.example.game", games, cfg, marker, shown) == 0 && requests == at + 1); // (manual: no server check)
+    CHECK(strstr(last_repo_url, update_default_source) != NULL);
+    CHECK(!update_requested(marker));
+    // update.txt says off: not even looked at, the request kept
+    f = fopen(cfg, "w");
+    fprintf(f, "off\n");
+    fclose(f);
+    update_request(marker, "manual");
+    at = requests;
+    CHECK(game_update_when_needed("com.example.game", games, cfg, marker, shown) == 0 && requests == at && update_requested(marker));
+    unlink(marker);
 
     if (failures) fprintf(stderr, "%d check(s) failed\n", failures);
     else printf("test_game_update: all checks passed\n");
