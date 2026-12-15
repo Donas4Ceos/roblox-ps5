@@ -430,8 +430,9 @@ int32_t AAudioStream_requestStart(aaudio_stream *s) {
     return AAUDIO_OK;
 }
 int32_t AAudioStream_requestStop(aaudio_stream *s) {
-    droid_log("AAudio: port %#x stopped by the game", s->port);
+    if (!s) return AAUDIO_OK;
     if (s->state == AAUDIO_STREAM_STATE_STARTED) {
+        droid_log("AAudio: port %#x stopped by the game", s->port);
         s->state = AAUDIO_STREAM_STATE_STOPPED;
         if (s->has_thread) pthread_join(s->thread, NULL);
         s->has_thread = 0;
@@ -483,7 +484,12 @@ int32_t AAudioStream_write(aaudio_stream *s, const void *buffer, int32_t frames,
 }
 int32_t AAudioStream_requestPause(aaudio_stream *s) { return AAudioStream_requestStop(s); }
 int32_t AAudioStream_close(aaudio_stream *s) {
+    if (!s) return AAUDIO_OK;
     AAudioStream_requestStop(s);
+    if (s->port >= 0) {
+        sceAudioOutClose(s->port);
+        s->port = -1;
+    }
     free(s);
     return AAUDIO_OK;
 }
@@ -535,6 +541,12 @@ static int log_min_prio(void) {
 
 void rbx_signin_hint(int challenge); // gameactivity_host.c
 void arm_threads_report(void);       // arm_cpu.cpp
+void rbx_gp_rejoin(void);            // gameactivity_host.c: a teleport / new server, announce the pad again
+void rbx_gp_home_leave(void);        // gameactivity_host.c: starting to leave a game (stop haptics immediately)
+void rbx_gp_home_return(void);       // gameactivity_host.c: onLuaAppDidReturn (Home active again: rebind UserInput + pad)
+void rbx_haptics_on_game(void);      // gameactivity_host.c: push DualSense haptics state once a game DataModel loads
+void rbx_engine_created(void);       // gameactivity_host.c: android_main made its NativeEngine
+void droid_io_quiet(int ms);         // linux_abi.c: pause background cache flush/unlink during transitions
 // Leaving an experience freezes the screen for 7 to 110 s (the menu's scene, "Future is bright", made
 // late), then its pictures and videos slow to come: sample what every thread is doing from the leave
 // until 30 s after the menu draws again - every second for 20 s, then every 3 s, at most 60 samples -
@@ -561,7 +573,44 @@ static void *leave_sampler(void *arg) {
     __atomic_store_n(&leave_sampler_busy, 0, __ATOMIC_RELEASE);
     return NULL;
 }
+// Roblox's servers turned this version away (libroblox 2.748's own texts, as its disconnect reasons):
+// a new version asked for the next start (game_update.h: checked with Roblox's server first, then
+// downloaded and checked by Roblox's certificate). Once a run; the game goes on as it is.
+static int rbx_too_old_seen;
+static void rbx_too_old_check(const char *text) {
+    if (rbx_too_old_seen || !text) return;
+    const int too_old = strstr(text, "Please upgrade to the latest version of Roblox") ||
+                        strstr(text, "Disconnected due to unsupported version") || strstr(text, "DisconnectWrongVersion") ||
+                        strstr(text, "DisconnectProtocolMismatch") || strstr(text, "Error_IncompatibleProtocol") ||
+                        strstr(text, "ConnectIncompatibleProtocolVersion");
+    if (!too_old) return;
+    extern int droid_game_in(const char *list); // game_settings.c
+    if (!droid_game_in("com.roblox.")) return;
+    rbx_too_old_seen = 1;
+    extern const char *droid_version_name; // app_main.c: the APK's versionName
+    char why[600];
+    snprintf(why, sizeof(why), "auto %s\n%.500s", droid_version_name && droid_version_name[0] ? droid_version_name : "?", text);
+    int update_request(const char *marker, const char *why); // game_update.c
+    const int r = update_request("/data/hydroid/update-needed.txt", why);
+    droid_log("roblox: its server says this version is too old (\"%.200s\"): update asked for the next start (rc %d)", text, r);
+    void droid_notice(const char *text); // app_main.c
+    droid_notice("Roblox says this version is too old: it updates itself the next time you open the app");
+}
+
 int __android_log_write(int prio, const char *tag, const char *text) {
+    if (text && (strstr(text, "ersion") || strstr(text, "Protocol"))) rbx_too_old_check(text); // (version / Version)
+    if (text && strstr(text, "[android_main] Create a new NativeEngine")) rbx_engine_created();
+    if (text && (strstr(text, "returnToLuaApp: (stage:UGCGame)") || strstr(text, "leaveUGCGameInternal"))) {
+        rbx_gp_home_leave();
+        droid_io_quiet(12000);
+    }
+    if (text && strstr(text, "launchUGCGame:"))
+        droid_io_quiet(12000);
+    if (text && strstr(text, "onLuaAppDidReturn"))
+        rbx_gp_home_return();
+    if (text && strstr(text, "onGameLoaded: placeId:") && !strstr(text, "placeId:0."))
+        rbx_haptics_on_game();
+    if (text && (strstr(text, "doTeleport") || strstr(text, "Teleported") || strstr(text, "Client:Disconnect"))) rbx_gp_rejoin();
     if (tag && text && tag[0] == 'R' && !strcmp(tag, "Roblox") && strstr(text, "SingleSurfaceApp] leaveUGCGameInternal")) {
         extern int droid_tool(const char *name); // game_settings.c: tools.txt "LeaveScope" turns the sampler on
         if (droid_tool("LeaveScope") && !__atomic_exchange_n(&leave_sampler_busy, 1, __ATOMIC_ACQ_REL)) {

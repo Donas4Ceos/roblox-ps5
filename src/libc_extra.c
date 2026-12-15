@@ -77,13 +77,22 @@ static int x_vsprintf_chk(char *buf, int flags, size_t slen, const char *fmt, co
 }
 int vfile_owns(int fd); // vfile.c: a file read out of the .ipa (the Infinity Blade ports)
 ssize_t vfile_pread(int fd, void *buf, size_t n, int64_t off);
+int ramdb_owns(int fd); // linux_abi.c: Roblox rbx-storage.db in RAM
+int ramdb_pread(int fd, void *buf, size_t n, int64_t off, ssize_t *out);
 size_t droid_lazy_step(const void *addr, size_t len); // linux_abi.c
 static ssize_t x_pread(int fd, void *buf, size_t n, int64_t off) {
     size_t done = 0;
     for (;;) { // (one pass unless buf is lazy memory: then a megabyte a pass)
         const size_t step = droid_lazy_step((char *)buf + done, n - done);
-        ssize_t r = vfile_owns(fd) ? vfile_pread(fd, (char *)buf + done, step, off + (int64_t)done)
-                                   : pread(fd, (char *)buf + done, step, (off_t)(off + (int64_t)done));
+        ssize_t r;
+        if (ramdb_pread(fd, (char *)buf + done, step, off + (int64_t)done, &r)) {
+            if (r < 0) return done ? (ssize_t)done : r;
+            done += (size_t)r;
+            if ((size_t)r < step || done >= n) return (ssize_t)done;
+            continue;
+        }
+        r = vfile_owns(fd) ? vfile_pread(fd, (char *)buf + done, step, off + (int64_t)done)
+                           : pread(fd, (char *)buf + done, step, (off_t)(off + (int64_t)done));
         if (r <= 0 && !vfile_owns(fd)) { // (an anonymous-memory file: pread reads nothing on the PS5)
             struct stat st;
             const int e = errno;

@@ -45,6 +45,14 @@ void *so_sym(so_module *mod, const char *name);
 // the host answers by name. Unknown names call a stub returning 0.
 extern void *(*so_import_resolver)(const char *name);
 extern void (*so_missing_import)(const char *name);
+// An x86-64 library's missing import: a stub of its own for the name (NULL: the shared one, which
+// returns 0 and says nothing)
+extern void *(*so_missing_stub)(const char *name);
+// While so_import_resolver is asked: 1 when the import is data (an object), not a function
+extern int so_import_is_data;
+// An x86-64 library, relocated, before its constructors: base, its lowest vaddr, its program headers
+// (as read from the file) and a writable slack after it (code may go there: in a call's reach)
+extern void (*so_x86_fixup)(uint8_t *base, uint64_t lo, const void *phdr, int phnum, uint8_t *slack, size_t slack_len);
 // For ARM64 libraries: is_data = the symbol is an object, not a function.
 extern void *(*so_arm_import_resolver)(const char *name, int is_data);
 // An ARM library's own definition of a symbol, bound elsewhere instead (non-NULL: there) - the

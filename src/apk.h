@@ -17,6 +17,9 @@ const char *apk_archive_path(int i);
 int apk_extract(const char *name, const char *dest);
 // The same, a chunk at a time (an 800 MB OBB must not go through memory). 0 = ok.
 int apk_extract_stream(const char *name, const char *dest);
+// Extract one entry from a specific APK/zip path without adding it to the open archive list.
+// When force is 0, skips extraction if dest already has the exact uncompressed size. 0 = ok.
+int apk_extract_from(const char *apk_path, const char *entry_name, const char *dest, int force);
 // An entry in memory (malloc'd, free it), its size in *size; NULL: not there.
 void *apk_load(const char *name, size_t *size);
 

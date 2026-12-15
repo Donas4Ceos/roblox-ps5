@@ -24,7 +24,7 @@ dyn_out=${DYNARMIC_OUT:-$HOME/ps5/ps5droid/build-dynarmic}
 boost=${BOOST_DIR:-$HOME/ps5/ps5droid/third_party/boost}
 zlib=${ZLIB_DIR:-$vk/.deps/native/zlib/zlib-1.3.2}
 gles=${GLES:-ps5-opengl}
-export PS5_CLANG=${PS5_CLANG:-$(command -v clang || command -v clang-18)}
+export PS5_CLANG=${PS5_CLANG:-$(command -v clang-18 || command -v clang)} # (clang-18 first: a newer clang on the PATH broke arm_imports.c's va_list code)
 
 title_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["titleId"])' "$param")
 cc() { PS5_PAYLOAD_SDK="$sdk" sh "$vk/tooling/prospero-clang18" "$@"; }
@@ -53,13 +53,13 @@ mbedtls_lib=${MBEDTLS_OUT:-$HOME/ps5/ps5droid/build-mbedtls}/ps5/libmbedtls_all.
 ffmpeg=${FFMPEG_PREFIX:-$HOME/ps5/vlc-ps5/prefix-ps5}
 ffmpeg_libs=("$ffmpeg/lib/libavformat.a" "$ffmpeg/lib/libavcodec.a" "$ffmpeg/lib/libswscale.a"
     "$ffmpeg/lib/libswresample.a" "$ffmpeg/lib/libavutil.a")
-cflags=(-O2 -march=znver2 -Wall -std=gnu11 -I"$repo/src" -I"$fjni" -I"$repo/src/compat" -I"$mbedtls_src/include"
+cflags=(-O2 -march=znver2 -Wall -Wframe-larger-than=16384 -std=gnu11 -I"$repo/src" -I"$fjni" -I"$repo/src/compat" -I"$mbedtls_src/include"
     -I"$repo/third_party" -idirafter "$ffmpeg/include" '-DMBEDTLS_USER_CONFIG_FILE="mbedtls_hydroid.h"')
 cc "${cflags[@]}" -c "$repo/src/app_main.c" -o "$work/obj/app_main.o"
 cc "${cflags[@]}" -c "$repo/src/soloader.c" -o "$work/obj/soloader.o"
 vk_include=$vk/.deps/native/radv-release/include
 for f in rbx_cache rbx_download android_shim wide32 ipa_install vfile imangi_xls texspy phone_gl https game_backup firebase_rc mediandk video_tex video_player gameactivity_host write_behind guest_heap big_files thread_place libc_extra gtasa_host cocos_host mortar_host blast_host ps5_keyboard epoll_kqueue hoyo_login web_check qr bionic_shim native_activity display opensl arm_imports linux_abi apk godot_host \
-    arm_modules unity_host java_layer vulkan_bridge overlay_stats quick_menu ui_icons sensors dpad_grid keymap vk_ps5 overlay_art game_settings ui_gl ui_font ui_sound game_file net_shim libc_missing unity_patch apk_sign arm_trace; do
+    arm_modules unity_host java_layer vulkan_bridge overlay_stats quick_menu ui_icons sensors dpad_grid keymap vk_ps5 overlay_art game_settings ui_gl ui_font ui_sound game_file net_shim libc_missing unity_patch apk_sign arm_trace apk_verify game_update droid_locale x86_probe x86_imports; do
     cc "${cflags[@]}" -I"$zlib" -I"$vk_include" -I"$gl_sdk/include" -I"$repo/third_party/stb" -c "$repo/src/$f.c" -o "$work/obj/$f.o"
 done
 gl_inputs=()

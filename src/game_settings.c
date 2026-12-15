@@ -215,6 +215,33 @@ static long remove_tree(const char *path) {
     return n;
 }
 
+// The game's version (its versionCode) this folder's unpacked files are of: another one now (a new
+// version of the game kept in the same folder, its account with it - app_main.c single_game_pick)
+// and what was unpacked from the old file goes - apk/, apk-lib/, app_assets/ (unpacked again by
+// size: a file of the new version as big as the old one would have stayed). The game's own data
+// (its account, its caches) is in game_data_dir and stays.
+void game_version_note(long long vc) {
+    if (vc <= 0) return;
+    char p[400];
+    long long had = 0;
+    FILE *f = fopen(game_path(p, sizeof(p), "game-version.txt"), "r");
+    if (f) {
+        if (fscanf(f, "%lld", &had) != 1) had = 0;
+        fclose(f);
+    }
+    if (had == vc) return;
+    if (had > 0) {
+        static const char *const unpacked[] = { "apk", "apk-lib", "app_assets", NULL };
+        long n = 0;
+        for (int i = 0; unpacked[i]; i++) n += remove_tree(game_path(p, sizeof(p), unpacked[i]));
+        droid_log("game: version %lld here now (was %lld): the old version's unpacked files removed (%ld)", vc, had, n);
+    }
+    if ((f = fopen(game_path(p, sizeof(p), "game-version.txt"), "w"))) {
+        fprintf(f, "%lld\n", vc);
+        fclose(f);
+    }
+}
+
 long game_clear(const char *dir, int everything) {
     // ours, always kept: the Options, the game's name/icon/engine notes
     static const char *const ours[] = { "settings.txt", "game-info.txt", "icon.rgba", "engine.txt", "tools.txt", NULL };
@@ -320,7 +347,7 @@ static const char *fast_root(void) {
 // our files: they stay in the game's folder (the rest moves to the data folder once)
 // (with what we make again from the game's file or keep for a launch: the assets unpacked, the
 // shader and translation caches, the run marker, the debug tools' captures)
-static const char *const ours_kept[] = { "apk", "apk-lib", "settings.txt", "game-info.txt", "icon.rgba", "engine.txt",
+static const char *const ours_kept[] = { "apk", "apk-lib", "game-version.txt", "settings.txt", "game-info.txt", "icon.rgba", "engine.txt",
                                          "tools.txt", "obb", "data-moved.txt", "xtool.txt", "xtool-names.txt",
                                          "javamap.txt", "touchmap.txt", "maps.txt", "big", "big-files.txt",
                                          "last-run.txt", "launcher.txt", "warm_blocks.txt", "client_settings.json",
