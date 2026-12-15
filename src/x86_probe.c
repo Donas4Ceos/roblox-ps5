@@ -8,6 +8,7 @@
 // - with "run": its constructors (so_load runs an x86-64 library's at once) and JNI_OnLoad,
 //   natively, with this app's JavaVM; then it stops (the ARM game is not started after it).
 // Without "run" only the file is read (no code of the library runs) and the game goes on as ever.
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -18,6 +19,8 @@
 #include <unistd.h>
 
 #include "FalsoJNI.h"
+#include "apk.h"
+#include "game_file.h"
 #include "soloader.h"
 
 void droid_log(const char *fmt, ...);
@@ -153,15 +156,67 @@ int x86_probe(void) {
 // imports through x86_imports.c's resolver, its system calls fixed up, its constructors run; from
 // here on droid_x86_game makes the ARM side's calls / callbacks / JNI env native ones. NULL: it did
 // not load (the caller says so and stops). tools.txt "X86Native [path] [notrace]".
+// If /data/hydroid/games/ holds a config.x86_64 split APK for com.roblox.client whose versionCode
+// differs from /data/hydroid/x86/version.txt (or dest does not exist yet), extract
+// lib/x86_64/libroblox.so straight out of that verified split on the console (no PC needed).
+static void x86_sync_from_split(const char *games_dir, const char *pkg, const char *dest) {
+    DIR *d = opendir(games_dir);
+    if (!d) return;
+    char best_apk[320] = "";
+    long long best_vc = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        size_t n = strlen(e->d_name);
+        if (n < 5 || strcmp(e->d_name + n - 4, ".apk") != 0) continue;
+        char full[320], split[64], p[128];
+        long long vc = 0;
+        snprintf(full, sizeof(full), "%s/%s", games_dir, e->d_name);
+        if (apk_split_info(full, split, sizeof(split), p, sizeof(p), &vc) == 1 &&
+            !strcmp(p, pkg) && !strcmp(split, "config.x86_64") && vc > best_vc) {
+            best_vc = vc;
+            snprintf(best_apk, sizeof(best_apk), "%s", full);
+        }
+    }
+    closedir(d);
+    if (!best_apk[0]) return;
+    const char *ver_file = "/data/hydroid/x86/version.txt";
+    long long have_vc = 0;
+    FILE *vf = fopen(ver_file, "r");
+    if (vf) {
+        if (fscanf(vf, "%lld", &have_vc) != 1) have_vc = 0;
+        fclose(vf);
+    }
+    struct stat st;
+    const int have_so = stat(dest, &st) == 0 && st.st_size > (10 << 20);
+    if (have_so && have_vc == best_vc) return;
+    mkdir("/data/hydroid", 0777);
+    mkdir("/data/hydroid/x86", 0777);
+    droid_notice("X86Native: unpacking x86_64 Roblox library...");
+    droid_log("X86Native: syncing %s from %s (versionCode %lld, had %lld)", dest, best_apk, best_vc, have_vc);
+    if (apk_extract_from(best_apk, "lib/x86_64/libroblox.so", dest, have_vc != best_vc) == 0) {
+        FILE *wf = fopen(ver_file, "w");
+        if (wf) {
+            fprintf(wf, "%lld\n", best_vc);
+            fclose(wf);
+        }
+        droid_log("X86Native: extracted lib/x86_64/libroblox.so (versionCode %lld) ok", best_vc);
+    } else {
+        droid_log("X86Native: failed to extract lib/x86_64/libroblox.so from %s", best_apk);
+    }
+}
+
 so_module *x86_native_load(void) {
     char args[160] = "", path[160] = "/data/hydroid/x86/libroblox.so";
+    int custom_path = 0;
     const char *a = droid_tool_args("X86Native");
     if (a) snprintf(args, sizeof args, "%s", a);
     extern int x86_imports_trace;
     for (char *t = strtok(args, " \t"); t; t = strtok(NULL, " \t")) {
         if (!strcmp(t, "notrace")) x86_imports_trace = 0;
-        else snprintf(path, sizeof path, "%s", t);
+        else { snprintf(path, sizeof path, "%s", t); custom_path = 1; }
     }
+    if (!custom_path) x86_sync_from_split("/data/hydroid/games", "com.roblox.client", path);
     droid_log("X86Native: %s, imports %s", path, x86_imports_trace ? "traced (CRASH x86 lines)" : "direct");
     droid_notice("X86Native: Roblox's x86_64 library, natively...");
     extern int droid_x86_game;

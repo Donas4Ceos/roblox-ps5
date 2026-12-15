@@ -52,26 +52,70 @@ static void (*rbx_init_params)(void *, void *, void *); // MainGameActivity.nati
 static void *rbx_init_cls;
 static volatile int rbx_engine_up;
 void rbx_engine_created(void) { rbx_engine_up = 1; } // android_shim.c: Roblox's "Create a new NativeEngine" line
+typedef struct {
+    uint32_t p_type, p_flags;
+    uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align;
+} rbx_phdr;
+
+static const uint8_t *rbx_memmem(const uint8_t *hay, size_t hlen, const void *ndl, size_t nlen) {
+    if (!hay || !ndl || !nlen || nlen > hlen) return NULL;
+    const uint8_t *n = (const uint8_t *)ndl;
+    const uint8_t *end = hay + hlen - nlen;
+    for (const uint8_t *p = hay; p <= end; p++) {
+        p = (const uint8_t *)memchr(p, n[0], (size_t)(end - p + 1));
+        if (!p) return NULL;
+        if (memcmp(p, n, nlen) == 0) return p;
+    }
+    return NULL;
+}
+
 // The Lua app turns on RunService's idle throttle (setThrottleFramerateEnabled): RenderingThrottleDelayInMS
 // after the last input, Roblox draws one frame a second. No flag sets that variable (0 ms: throttled from
 // the start), so the Home drew at 1 fps until the pad was touched (2026-12-14). A console on mains power
-// has no battery to save: the delay at its most. shortcut: the variable's place in 2.749.1427's
-// libroblox.so, checked by the name stored next to it (another version: left alone); find it by that
-// name's relocation if the APK changes often.
+// has no battery to save: the delay at its most. Resolved dynamically in any libroblox.so x86-64 by
+// finding the "RenderingThrottleDelayInMS" string in rodata and its writable FInt entry { int delay;
+// const char *name; size_t len; } in PT_LOAD writable segments (no hardcoded version offsets).
 static void rbx_idle_throttle_off(void) {
     static int done;
-    if (done || !rbx_init_params) return;
-    const char *lib = (const char *)rbx_init_params - 0x2cdb410; // nativeAppBridgeSetInitParams' offset
-    const char *const *name = (const char *const *)(lib + 0x715ee68);
-    volatile int *delay = (volatile int *)(lib + 0x715ee60);
+    extern int droid_x86_game;
+    if (done || !droid_x86_game || !game || !game->phdr) return;
     done = 1;
-    extern const char *droid_version_name; // app_main.c: the APK's versionName
-    if (!droid_version_name || strcmp(droid_version_name, "2.749.1427") != 0 || strcmp(*name, "RenderingThrottleDelayInMS") != 0) {
-        droid_log("roblox: idle throttle left as it is (another libroblox.so)");
+    static const char tag[] = "RenderingThrottleDelayInMS";
+    const size_t tag_len = sizeof(tag) - 1;
+    const rbx_phdr *ph = (const rbx_phdr *)game->phdr;
+    const uint8_t *str_addr = NULL;
+    for (int i = 0; i < game->phnum && !str_addr; i++) {
+        if (ph[i].p_type != 1 || !(ph[i].p_flags & 1)) continue; // PT_LOAD PF_X (text + rodata)
+        const uint8_t *seg = (const uint8_t *)(uintptr_t)(game->bias + ph[i].p_vaddr);
+        str_addr = rbx_memmem(seg, (size_t)ph[i].p_filesz, tag, sizeof(tag));
+    }
+    if (!str_addr) {
+        droid_log("roblox: idle throttle string not found in libroblox.so");
         return;
     }
-    *delay = 0x7fffffff;
-    droid_log("roblox: idle throttle off (RenderingThrottleDelayInMS was 0, now %d)", *delay);
+    for (int i = 0; i < game->phnum; i++) {
+        if (ph[i].p_type != 1 || !(ph[i].p_flags & 2)) continue; // PT_LOAD PF_W (.data/.data.rel.ro)
+        uint8_t *seg = (uint8_t *)(uintptr_t)(game->bias + ph[i].p_vaddr);
+        const size_t sz = (size_t)ph[i].p_filesz;
+        for (size_t off = 8; off + 16 <= sz; off += 8) {
+            const uint8_t *ptr;
+            memcpy(&ptr, seg + off, sizeof(ptr));
+            if (ptr != str_addr) continue;
+            uint64_t slen = 0;
+            uint32_t lo = 0, hi = 0;
+            memcpy(&slen, seg + off + 8, sizeof(slen));
+            memcpy(&lo, seg + off - 8, sizeof(lo));
+            memcpy(&hi, seg + off - 4, sizeof(hi));
+            if (slen != tag_len || hi != 0 || lo > 60000) continue; // skip .data.rel.ro descriptor
+            volatile int *delay = (volatile int *)(seg + off - 8);
+            const int was = *delay;
+            *delay = 0x7fffffff;
+            droid_log("roblox: idle throttle off (RenderingThrottleDelayInMS at +%#zx, was %d, now %d)",
+                      (size_t)((const uint8_t *)delay - (const uint8_t *)game->base), was, *delay);
+            return;
+        }
+    }
+    droid_log("roblox: idle throttle entry not found in writable segments");
 }
 // what the app gives the library as its asset path: getDir("assets")/content (uk.c: path.resolve("content").toRealPath()).
 // The library takes its parent as the folder of the whole unpacked assets/ (it looks for <parent>/android)
@@ -1050,28 +1094,127 @@ static void rbx_gp_tick(void) {
 extern int droid_pad_epoch; // app_main.c
 void rbx_gp_rejoin(void) { if (!rbx_home_return_at) rbx_gp_rejoin_at = now_ms_i(); }
 // Returning from a game to Home (pid 499, 501):
-// Entering a UGC game switches UserInputAndroid (libroblox 2.749.1427 x86-64: ui4 @ +0x74e8520) from the
-// LuaApp Home DataModel to the game's DataModel. On returnToLuaApp, the game's DataModel is destroyed
-// (ctrl+8 strong count -> -1), leaving ui4->dataModel (+0x1370/+0x1378) expired so BOTH clicks and gamepad
-// events are silently dropped. Capture LuaApp's DataModel at boot, and after onLuaAppDidReturn() wait until
-// the old game DataModel has finished expiring (strong < 0) before rebinding ui4 (+ Input2) to LuaApp and
-// re-announcing the gamepad. Guarded by exact symbol distance so future Roblox builds skip cleanly.
+// Entering a UGC game switches UserInputAndroid from the LuaApp Home DataModel to the game's
+// DataModel. On returnToLuaApp, the game's DataModel is destroyed (ctrl+8 strong count -> -1),
+// leaving ui4->dataModel expired so BOTH clicks and gamepad events are silently dropped.
+// Resolve get_user_input(4), UserInput::setDataModel, get_in2(4), Input2::setDataModel, and the
+// ui4->dataModel field offset dynamically from exported JNI symbols + .text call-site pattern
+// (works across Roblox x86-64 updates with zero hardcoded version offsets).
+typedef void *(*rbx_get_ui_fn)(int);
+typedef void (*rbx_set_dm_fn)(void *, void *);
+static struct {
+    int tried, ok;
+    rbx_get_ui_fn get_ui;
+    rbx_set_dm_fn ui_set_dm;
+    rbx_get_ui_fn get_in2;
+    rbx_set_dm_fn in2_set_dm;
+    uint32_t dm_off;
+} rbx_ui;
 static void *rbx_lua_dm, *rbx_lua_ctrl;
-static char *rbx_x86_2749_base(void) {
-    extern int droid_x86_game;
-    if (!droid_x86_game || !game) return NULL;
-    char *jni = (char *)so_sym(game, "JNI_OnLoad");
-    char *gpc = (char *)so_sym(game, "Java_com_roblox_engine_jni_NativeInputInterface_nativeGamepadConnectEventWithGamepadType");
-    if (!jni || !gpc || (gpc - jni) != (0x2cb6cc9 - 0x1fef447)) return NULL;
-    return jni - 0x1fef447;
+
+static int rbx_in_range(const uint8_t *p, const uint8_t *lo, const uint8_t *hi) { return p >= lo && p < hi; }
+static const uint8_t *rbx_call_target(const uint8_t *call_e8) {
+    int32_t rel = 0;
+    memcpy(&rel, call_e8 + 1, sizeof(rel));
+    return call_e8 + 5 + rel;
 }
+static int rbx_resolve_user_input(void) {
+    if (rbx_ui.tried) return rbx_ui.ok;
+    extern int droid_x86_game;
+    if (!droid_x86_game || !game || !game->phdr) return 0;
+    rbx_ui.tried = 1;
+
+    const rbx_phdr *ph = (const rbx_phdr *)game->phdr;
+    const uint8_t *tx_lo = NULL, *tx_hi = NULL;
+    for (int i = 0; i < game->phnum; i++) {
+        if (ph[i].p_type == 1 && (ph[i].p_flags & 1)) {
+            tx_lo = (const uint8_t *)(uintptr_t)(game->bias + ph[i].p_vaddr);
+            tx_hi = tx_lo + ph[i].p_filesz;
+            break;
+        }
+    }
+    if (!tx_lo || tx_hi - tx_lo < 256) return 0;
+
+    // 1. Exported JNI entry calls `movl $4, %edi; call <get_user_input>`
+    const uint8_t *gpc = (const uint8_t *)so_sym(game, "Java_com_roblox_engine_jni_NativeInputInterface_nativeGamepadConnectEventWithGamepadType");
+    if (!gpc) gpc = (const uint8_t *)so_sym(game, "Java_com_roblox_engine_jni_NativeInputInterface_nativePassMouseButton");
+    if (!gpc || !rbx_in_range(gpc, tx_lo, tx_hi - 0x60)) return 0;
+    static const uint8_t mov4_call[6] = { 0xbf, 0x04, 0x00, 0x00, 0x00, 0xe8 };
+    const uint8_t *m0 = rbx_memmem(gpc, 0x60, mov4_call, sizeof(mov4_call));
+    if (!m0) return 0;
+    const uint8_t *get_ui = rbx_call_target(m0 + 5);
+    if (!rbx_in_range(get_ui, tx_lo, tx_hi)) return 0;
+
+    // 2. Scan .text for call sites: call get_ui -> mov %rax,%rdi; call fn1 -> mov $4,%edi; call fn2 -> mov %rax,%rdi; call fn3
+    struct { const uint8_t *fn1, *fn2, *fn3; int votes; } cands[8];
+    int nc = 0;
+    static const uint8_t rdi_call[4] = { 0x48, 0x89, 0xc7, 0xe8 };
+    const uint8_t *scan_end = tx_hi - 120;
+    for (const uint8_t *p = tx_lo; p < scan_end; p++) {
+        p = (const uint8_t *)memchr(p, 0xe8, (size_t)(scan_end - p));
+        if (!p) break;
+        if (rbx_call_target(p) != get_ui) continue;
+        const uint8_t *m1 = rbx_memmem(p + 5, 24, rdi_call, sizeof(rdi_call));
+        if (!m1) continue;
+        const uint8_t *fn1 = rbx_call_target(m1 + 3);
+        if (!rbx_in_range(fn1, tx_lo, tx_hi - 0x500)) continue;
+        const uint8_t *m2 = rbx_memmem(m1 + 8, 12, mov4_call, sizeof(mov4_call));
+        if (!m2) continue;
+        const uint8_t *fn2 = rbx_call_target(m2 + 5);
+        if (fn2 == get_ui || !rbx_in_range(fn2, tx_lo, tx_hi)) continue;
+        const uint8_t *m3 = rbx_memmem(m2 + 10, 70, rdi_call, sizeof(rdi_call));
+        if (!m3) continue;
+        const uint8_t *fn3 = rbx_call_target(m3 + 3);
+        if (fn3 == fn1 || !rbx_in_range(fn3, tx_lo, tx_hi)) continue;
+        int found = 0;
+        for (int i = 0; i < nc; i++) {
+            if (cands[i].fn1 == fn1 && cands[i].fn2 == fn2 && cands[i].fn3 == fn3) { cands[i].votes++; found = 1; break; }
+        }
+        if (!found && nc < 8) { cands[nc].fn1 = fn1; cands[nc].fn2 = fn2; cands[nc].fn3 = fn3; cands[nc].votes = 1; nc++; }
+    }
+    int best = -1;
+    for (int i = 0; i < nc; i++)
+        if (best < 0 || cands[i].votes > cands[best].votes) best = i;
+    if (best < 0) return 0;
+
+    // 3. Extract ui4->dataModel offset from fn1: `movq (dm_off+8)(%rbx), %rdi; movups %xmm0, dm_off(%rbx)`
+    const uint8_t *fn1 = cands[best].fn1;
+    uint32_t dm_off = 0;
+    static const uint8_t mov_rbx_rdi[3] = { 0x48, 0x8b, 0xbb };
+    static const uint8_t movups_rbx[3] = { 0x0f, 0x11, 0x83 };
+    for (const uint8_t *q = fn1; q < fn1 + 0x480; q++) {
+        q = rbx_memmem(q, (size_t)(fn1 + 0x480 - q), mov_rbx_rdi, sizeof(mov_rbx_rdi));
+        if (!q) break;
+        uint32_t ctrl_off = 0;
+        memcpy(&ctrl_off, q + 3, sizeof(ctrl_off));
+        if (ctrl_off < 0x100 || ctrl_off >= 0x10000) continue;
+        const uint8_t *q2 = rbx_memmem(q + 7, 16, movups_rbx, sizeof(movups_rbx));
+        if (!q2) continue;
+        uint32_t d = 0;
+        memcpy(&d, q2 + 3, sizeof(d));
+        if (d + 8 == ctrl_off) { dm_off = d; break; }
+    }
+    if (!dm_off) return 0;
+
+    rbx_ui.get_ui = (rbx_get_ui_fn)get_ui;
+    rbx_ui.ui_set_dm = (rbx_set_dm_fn)fn1;
+    rbx_ui.get_in2 = (rbx_get_ui_fn)cands[best].fn2;
+    rbx_ui.in2_set_dm = (rbx_set_dm_fn)cands[best].fn3;
+    rbx_ui.dm_off = dm_off;
+    rbx_ui.ok = 1;
+    const uint8_t *base = (const uint8_t *)game->base;
+    droid_log("roblox: UserInput resolved dynamically (get_ui +%#zx, ui_set_dm +%#zx, get_in2 +%#zx, in2_set_dm +%#zx, dm_off %#x, votes %d)",
+              (size_t)(get_ui - base), (size_t)(fn1 - base), (size_t)(cands[best].fn2 - base),
+              (size_t)(cands[best].fn3 - base), dm_off, cands[best].votes);
+    return 1;
+}
+
 static void rbx_capture_lua_dm(void) {
-    if (rbx_lua_dm) return;
-    char *base = rbx_x86_2749_base();
-    if (!base) return;
-    char *ui4 = base + 0x74e8520;
-    void *dm4 = *(void **)(ui4 + 0x1370);
-    void *c4 = *(void **)(ui4 + 0x1378);
+    if (rbx_lua_dm || !rbx_resolve_user_input()) return;
+    char *ui4 = (char *)rbx_ui.get_ui(4);
+    if (!ui4) return;
+    void *dm4 = *(void **)(ui4 + rbx_ui.dm_off);
+    void *c4 = *(void **)(ui4 + rbx_ui.dm_off + 8);
     if (dm4 && c4 && *(int64_t *)((char *)c4 + 8) >= 0) {
         rbx_lua_dm = dm4;
         rbx_lua_ctrl = c4;
@@ -1091,26 +1234,23 @@ static void rbx_home_rebind_tick(void) {
     if (!at) return;
     const int64_t t = now_ms_i();
     if (t - at < 300) return; // let onLuaAppDidReturn finish switching stage
-    char *base = rbx_x86_2749_base();
-    if (!base || !rbx_lua_dm || !rbx_lua_ctrl) { rbx_home_return_at = 0; return; }
-    char *ui4 = base + 0x74e8520;
-    void *dm4 = *(void **)(ui4 + 0x1370);
-    void *c4 = *(void **)(ui4 + 0x1378);
+    if (!rbx_resolve_user_input() || !rbx_lua_dm || !rbx_lua_ctrl) { rbx_home_return_at = 0; return; }
+    char *ui4 = (char *)rbx_ui.get_ui(4);
+    if (!ui4) { rbx_home_return_at = 0; return; }
+    void *dm4 = *(void **)(ui4 + rbx_ui.dm_off);
+    void *c4 = *(void **)(ui4 + rbx_ui.dm_off + 8);
     int64_t s4 = c4 ? *(int64_t *)((char *)c4 + 8) : -1;
     // Wait until the exited game DataModel has actually expired (s4 < 0), or up to 5 s safety fallback.
     if (dm4 == rbx_lua_dm && s4 >= 0) { rbx_home_return_at = 0; return; }
     if (s4 >= 0 && t - at < 5000) return;
     rbx_home_return_at = 0;
     if (*(int64_t *)((char *)rbx_lua_ctrl + 8) < 0) return;
-    typedef void (*set_dm_fn)(void *, void *);
-    typedef void *(*get_in2_fn)(int);
-    typedef void (*set_dm2_fn)(void *, void *);
-    ((set_dm_fn)(base + 0x22f16c2))(ui4, rbx_lua_dm);
-    void *in2 = ((get_in2_fn)(base + 0x212d380))(4);
+    rbx_ui.ui_set_dm(ui4, rbx_lua_dm);
+    void *in2 = rbx_ui.get_in2(4);
     if (in2) {
         void *sp[2] = { rbx_lua_dm, rbx_lua_ctrl };
         __atomic_add_fetch((int64_t *)((char *)rbx_lua_ctrl + 8), 1, __ATOMIC_RELAXED);
-        ((set_dm2_fn)(base + 0x22f3608))(in2, sp);
+        rbx_ui.in2_set_dm(in2, sp);
         __atomic_sub_fetch((int64_t *)((char *)rbx_lua_ctrl + 8), 1, __ATOMIC_ACQ_REL);
     }
     droid_log("roblox: UserInput rebound to Home LuaApp DataModel %p (was %p, strong %lld)",

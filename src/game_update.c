@@ -50,8 +50,8 @@ int update_split_wanted(const char *name) {
     c += 7;
     char part[32];
     size_t n = strcspn(c, ".-_");
-    // arm64_v8a / armeabi_v7a / x86_64 have an underscore in them
-    if (!strncmp(c, "arm64_v8a", 9)) return 1;
+    // arm64_v8a / x86_64 (X86Native on PS5) / armeabi_v7a have an underscore in them
+    if (!strncmp(c, "arm64_v8a", 9) || !strncmp(c, "x86_64", 6)) return 1;
     if (!strncmp(c, "armeabi", 7) || !strncmp(c, "x86", 3)) return 0;
     if (n == 0 || n >= sizeof(part)) return 0;
     memcpy(part, c, n);

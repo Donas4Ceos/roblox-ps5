@@ -79,7 +79,8 @@ int main(int argc, char **argv) {
     CHECK(update_split_wanted("split_config.xxhdpi.apk"));
     CHECK(update_split_wanted("config.en.apk"));
     CHECK(!update_split_wanted("com.roblox.client-config.armeabi_v7a-24086.apk"));
-    CHECK(!update_split_wanted("com.roblox.client-config.x86_64-24086.apk"));
+    CHECK(!update_split_wanted("com.roblox.client-config.x86-24086.apk"));
+    CHECK(update_split_wanted("com.roblox.client-config.x86_64-24086.apk"));
     CHECK(!update_split_wanted("config.fr.apk"));
     update_release rel;
     const char *roblox = "{\"tag_name\":\"24086\",\"name\":\"2.749.1427 (24086)\",\"assets\":["
@@ -89,9 +90,10 @@ int main(int argc, char **argv) {
         "{\"name\":\"com.roblox.client-config.x86_64-24086.apk\",\"browser_download_url\":\"https://github.com/R/a/releases/download/24086/com.roblox.client-config.x86_64-24086.apk\"},"
         "{\"name\":\"manifest.json\",\"browser_download_url\":\"https://github.com/R/a/releases/download/24086/manifest.json\"}]}";
     CHECK(update_parse_release(roblox, &rel) == 0);
-    CHECK(rel.version == 24086 && rel.n == 2);
+    CHECK(rel.version == 24086 && rel.n == 3);
     CHECK(!strcmp(rel.name[0], "com.roblox.client-24086.apk"));
     CHECK(!strcmp(rel.name[1], "com.roblox.client-config.arm64_v8a-24086.apk"));
+    CHECK(!strcmp(rel.name[2], "com.roblox.client-config.x86_64-24086.apk"));
     CHECK(update_parse_release("{\"tag_name\":\"v2.1\"}", &rel) == -1);  // not a versionCode
     CHECK(update_parse_release("{\"tag_name\":\"5\",\"assets\":[]}", &rel) == -1); // no base
     unsigned char certs[4][32];
@@ -122,18 +124,18 @@ int main(int argc, char **argv) {
     CHECK(exists(games, "com.example.game-100.apk"));
     CHECK(!exists(games, "com.example.game-200.apk"));
 
-    // the good release: in, the old version to old/, the x86_64 split left out
+    // the good release: in (including x86_64 split for X86Native), the old version to old/
     snprintf(latest_file, sizeof latest_file, "latest.json");
     CHECK(game_update_check("com.example.game", games, cfg, shown) == 1);
     CHECK(exists(games, "com.example.game-200.apk"));
     CHECK(exists(games, "com.example.game-config.arm64_v8a-200.apk"));
-    CHECK(!exists(games, "com.example.game-config.x86_64-200.apk"));
+    CHECK(exists(games, "com.example.game-config.x86_64-200.apk"));
     CHECK(!exists(games, "com.example.game-100.apk"));
     CHECK(exists(old, "com.example.game-100.apk"));
-    // and the base takes its split as before (game_file.c)
+    // and the base takes its splits as before (game_file.c)
     char base[600], paths[4][256], names[4][64];
     snprintf(base, sizeof base, "%s/com.example.game-200.apk", games);
-    CHECK(library_loose_splits(base, paths, names, 4) == 1 && !strcmp(names[0], "config.arm64_v8a"));
+    CHECK(library_loose_splits(base, paths, names, 4) == 2);
 
     // the same release again: nothing to do
     CHECK(game_update_check("com.example.game", games, cfg, shown) == 0);

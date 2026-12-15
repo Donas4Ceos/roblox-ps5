@@ -233,6 +233,78 @@ int apk_extract_stream(const char *name, const char *dest) {
     return rc;
 }
 
+int apk_extract_from(const char *apk_path, const char *entry_name, const char *dest, int force) {
+    int fd = open(apk_path, O_RDONLY);
+    if (fd < 0) return -1;
+    off_t size = lseek(fd, 0, SEEK_END);
+    size_t tail = size < 65557 ? (size_t)size : 65557;
+    uint8_t *buf = malloc(tail ? tail : 1);
+    if (!buf || read_at(fd, buf, tail, size - (off_t)tail) != 0) { free(buf); close(fd); return -2; }
+    long eocd = -1;
+    for (long i = (long)tail - 22; i >= 0; i--)
+        if (u32(buf + i) == 0x06054b50) { eocd = i; break; }
+    if (eocd < 0) { free(buf); close(fd); return -3; }
+    uint16_t count = u16(buf + eocd + 10);
+    uint32_t cd_size = u32(buf + eocd + 12), cd_off = u32(buf + eocd + 16);
+    free(buf);
+    uint8_t *cd = malloc(cd_size ? cd_size : 1);
+    if (!cd || read_at(fd, cd, cd_size, cd_off) != 0) { free(cd); close(fd); return -4; }
+    entry e;
+    memset(&e, 0, sizeof(e));
+    int found = 0;
+    const size_t want_len = strlen(entry_name);
+    const uint8_t *p = cd;
+    for (int i = 0; i < count && p + 46 <= cd + cd_size && u32(p) == 0x02014b50; i++) {
+        uint16_t nlen = u16(p + 28), xlen = u16(p + 30), clen = u16(p + 32);
+        if (nlen == want_len && memcmp(p + 46, entry_name, nlen) == 0) {
+            e.fd = fd;
+            e.method = u16(p + 10);
+            e.csize = u32(p + 20);
+            e.usize = u32(p + 24);
+            e.local = u32(p + 42);
+            e.name = (char *)entry_name;
+            found = 1;
+            break;
+        }
+        p += 46 + nlen + xlen + clen;
+    }
+    free(cd);
+    if (!found) { close(fd); return -5; }
+    struct stat st;
+    if (!force && stat(dest, &st) == 0 && (uint64_t)st.st_size == e.usize) { close(fd); return 0; }
+    off_t off = data_offset(&e);
+    if (off < 0) { close(fd); return -6; }
+    char part[320];
+    snprintf(part, sizeof(part), "%s.part", dest);
+    int out = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) { close(fd); return -7; }
+    int rc = 0;
+    if (e.method == 0) {
+        const size_t CH = 4u << 20;
+        unsigned char *chunk = malloc(CH);
+        if (!chunk) rc = -8;
+        for (off_t pos = 0; rc == 0 && pos < (off_t)e.usize;) {
+            size_t n = (size_t)((off_t)e.usize - pos < (off_t)CH ? (off_t)e.usize - pos : (off_t)CH);
+            if (read_at(fd, chunk, n, off + pos) != 0 || write(out, chunk, n) != (ssize_t)n) rc = -9;
+            pos += (off_t)n;
+        }
+        free(chunk);
+    } else {
+        void *data = load(&e);
+        if (!data) rc = -10;
+        else {
+            if (write(out, data, e.usize) != (ssize_t)e.usize) rc = -11;
+            free(data);
+        }
+    }
+    close(out);
+    close(fd);
+    if (rc == 0 && rename(part, dest) != 0) rc = -12;
+    if (rc != 0) unlink(part);
+    droid_log("apk: extracted %s from %s (%u MB) rc=%d", entry_name, apk_path, e.usize >> 20, rc);
+    return rc;
+}
+
 void *apk_load(const char *name, size_t *size) {
     const entry *e = find(name);
     void *data = e ? load(e) : NULL;
