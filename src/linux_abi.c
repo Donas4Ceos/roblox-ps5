@@ -2548,7 +2548,7 @@ static int ramdb_slot_for(const char *path) {
         int droid_game_in(const char *list); // game_settings.c
         // Opt-in (tools.txt "RamDb"): its snapshots rewrite the .db, then the -wal, in place - a
         // close in the middle of one (the PS button, a crash) can leave a pair SQLite can't read
-        on = droid_game_in("com.roblox.") && droid_tool("RamDb");
+        on = droid_game_in("com.roblox.") && !droid_tool("NoRamDb");
     }
     if (!on) return -1;
     if (ramdb_ends_with(path, "/files/appData/rbx-storage.db")) return 0;

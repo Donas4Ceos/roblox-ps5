@@ -1805,7 +1805,7 @@ static void run_apk(const char *file) {
         arm_set_exact_atomics(1);
         say(0, "arm: exact atomics (the exclusive monitor) for this game");
     }
-    if (droid_tool("X86Native") && !droid_tool("ForceArm64") && droid_game_in("com.roblox.")) {
+    if (!droid_tool("NoX86Native") && !droid_tool("ForceArm64") && droid_game_in("com.roblox.")) {
         // Opt-in only (tools.txt "X86Native [path] [trace]"): Roblox's native x86_64 library, taken
         // from a config.x86_64 split or /data/hydroid/x86/libroblox.so. Its raw system call sites are
         // known for one Roblox build only (x86_imports.c: rbx_syscall_sites), so it is never chosen
@@ -2339,7 +2339,7 @@ static int single_game_pick(lib_game *g) {
     // (android_shim.c) or the player asked in the Quick menu - a request in UPDATE_MARKER. Without one:
     // nothing, no network. Each APK checked (signed by the game's own certificate); anything wrong and
     // the game stays as it was (game_update.h).
-    update_want_x86 = droid_tool("X86Native") != 0;
+    update_want_x86 = !droid_tool("NoX86Native") && !droid_tool("ForceArm64");
     if (update_with_screen(pkg)) say(1, "New version of the game in");
     for (int k = 0; k < 2; k++) {
         const int n = library_scan_in(folders[k], games, LIB_MAX);
