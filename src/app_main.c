@@ -1804,28 +1804,30 @@ static void run_apk(const char *file) {
         arm_set_exact_atomics(1);
         say(0, "arm: exact atomics (the exclusive monitor) for this game");
     }
-    if (droid_tool("X86Native") && droid_game_in("com.roblox.")) {
-        // tools.txt "X86Native": Roblox from its x86_64 library, natively (x86_probe.c, x86_imports.c) -
-        // no ARM translation at all; the same GameActivity host as the ARM library's below. Off (the
-        // line gone), the ARM path as always.
+    if (!droid_tool("NoX86Native") && !droid_tool("ForceArm64") && droid_game_in("com.roblox.")) {
+        // Prefer Roblox's native x86_64 library when present (extracted automatically from a
+        // config.x86_64 split or placed at /data/hydroid/x86/libroblox.so). If unavailable (e.g.
+        // ARM64-only XAPK or offline without x86_64), fall back cleanly to ARM64 dynarmic below.
+        // tools.txt "NoX86Native" (or "ForceArm64") forces ARM64; "X86Native [path] [trace]" overrides.
         so_module *x86_native_load(void);
+        const int prev_arm = droid_arm_game;
         droid_arm_game = 0;
         so_module *m = x86_native_load();
-        if (!m) {
-            say(1, "Android: X86Native: the x86_64 library did not load (see android.log); remove X86Native from tools.txt");
+        if (m) {
+            note_engine("GameActivity x86-64");
+            pad_open();
+            say(1, "Android: Roblox natively (x86-64)");
+            pad_touch_events = 1;
+            extern int droid_angle_auto;
+            droid_angle_auto = 1;
+            pthread_t wd;
+            if (droid_tool("ThreadScope") && pthread_create(&wd, NULL, native_watchdog, NULL) == 0) pthread_detach(wd);
+            gameactivity_run(m, pad_poll);
+            say(1, "Android: GameActivity game: its start failed");
             halt();
         }
-        note_engine("GameActivity x86-64");
-        pad_open();
-        say(1, "Android: Roblox natively (x86-64)");
-        pad_touch_events = 1;
-        extern int droid_angle_auto;
-        droid_angle_auto = 1;
-        pthread_t wd;
-        if (droid_tool("ThreadScope") && pthread_create(&wd, NULL, native_watchdog, NULL) == 0) pthread_detach(wd);
-        gameactivity_run(m, pad_poll);
-        say(1, "Android: GameActivity game: its start failed");
-        halt();
+        droid_arm_game = prev_arm;
+        say(0, "X86Native: x86_64 library unavailable, falling back to ARM64 (dynarmic)");
     }
     if (has_entry("lib/arm64-v8a/libunity.so")) {
         note_engine("Unity");

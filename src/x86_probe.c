@@ -212,11 +212,18 @@ so_module *x86_native_load(void) {
     const char *a = droid_tool_args("X86Native");
     if (a) snprintf(args, sizeof args, "%s", a);
     extern int x86_imports_trace;
+    x86_imports_trace = 0; // direct imports by default (fast); tools.txt "X86Native trace" enables trace
     for (char *t = strtok(args, " \t"); t; t = strtok(NULL, " \t")) {
         if (!strcmp(t, "notrace")) x86_imports_trace = 0;
+        else if (!strcmp(t, "trace")) x86_imports_trace = 1;
         else { snprintf(path, sizeof path, "%s", t); custom_path = 1; }
     }
     if (!custom_path) x86_sync_from_split("/data/hydroid/games", "com.roblox.client", path);
+    struct stat xst;
+    if (stat(path, &xst) != 0 || xst.st_size < (10 << 20)) {
+        droid_log("X86Native: %s not present; will fall back to ARM64", path);
+        return NULL;
+    }
     droid_log("X86Native: %s, imports %s", path, x86_imports_trace ? "traced (CRASH x86 lines)" : "direct");
     droid_notice("X86Native: Roblox's x86_64 library, natively...");
     extern int droid_x86_game;
