@@ -34,7 +34,7 @@ Pon el juego en `/data/hydroid/games/` y no dentro de la carpeta de la app: actu
 - **Por defecto:** `X86Native` y `RamDb` (atómico 100 % a prueba de cortes) están **activados automáticamente**.
 - **Comparativa medida en PS5 (Roblox `2.750.2046`, mismo hardware y datos):**
   - Carga del menú Home: **~0,9 s** en x86-64 nativo vs **~11 s** en ARM64 (dynarmic).
-  - Juegos pesados (p. ej. *Rivals* `17625359962`, *Steal a Brainrot* `107778070777162`): **55–60 fps estables** en x86-64 vs **7–30 fps** con pausas JIT de hasta 20 s en ARM64.
+  - Juegos pesados (p. ej. *Rivals* `17625359962` / 5vs5 `117398147513099`, *Roba un huevo* `107778070777162`): **55–60 fps estables** en x86-64 vs **7–30 fps** con pausas JIT de hasta 20 s en ARM64.
 - **Opciones en `/data/homebrew/PPSA26384/data/tools.txt`** (o en `data/games/com.roblox.client/tools.txt`, una por línea):
   - `NoX86Native` (o `ForceArm64`): fuerza el modo ARM64 (dynarmic).
   - `NoRamDb`: desactiva el respaldo en RAM de `rbx-storage.db`.
@@ -135,7 +135,7 @@ Runs the **Android** Roblox client **natively in x86-64** on a homebrew PS5 (no 
 **New in 01.003.000 (Donas4Ceos native x86-64 fork)**
 
 - **Version-independent native x86-64 (`X86Native` on by default):** dynamic Linux syscall scanner for `libroblox.so` (no hardcoded version offsets; verified 16/16 with 0 false positives on both `2.749.1427` and `2.750.2046`) and dynamic `UserInput` resolver so the gamepad keeps working after returning to Home across Roblox updates.
-  - Measured on PS5 (`2.750.2046`): Home loads in **~0.9 s** (vs **~11 s** ARM64) and heavy experiences (*Rivals* `17625359962`, *Steal a Brainrot* `107778070777162`) run at **55–60 fps** (vs **7–30 fps** with up to 20 s dynarmic JIT stalls on ARM64).
+  - Measured on PS5 (`2.750.2046`): Home loads in **~0.9 s** (vs **~11 s** ARM64) and heavy experiences (*Rivals* `17625359962` / 5v5 `117398147513099`, `107778070777162`) run at **55–60 fps** (vs **7–30 fps** with up to 20 s dynarmic JIT stalls on ARM64).
 - **Automatic ARM64 migration & cleanup** on first boot or upgrade from `01.001`/`01.002`.
 - **100% crash-safe atomic in-RAM database (`RamDb` on by default):** 2-phase ping-pong staging (`.ramA`/`.ramB` + FNV-1a checksummed `.ramdb` manifest) that never overwrites `rbx-storage.db` in place and recovers cleanly after power loss or forced kills.
 - **Clean PS5 exit from Quick menu:** uses `sceSystemServiceLoadExec("exit", NULL)` instead of `_exit(0)`, avoiding the PS5 `CE-108255-1` crash dialog.
