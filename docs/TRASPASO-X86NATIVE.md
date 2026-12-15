@@ -73,12 +73,13 @@ Detalle de cada prueba y arreglo, en orden: `docs/CAMBIOS-FORK.md` (secciones "E
 
 ## 5. Estado actual (al escribir esto)
 
-**Funciona (confirmado en PS5 hasta `pid 135`–`139`, empaquetado en `536221c`):**
+**Funciona (confirmado en PS5 hasta `pid 165`–`166`, commit `34565c6`):**
 - **Home rápido (`35ca8f3` + `dfa473d` + `32487be`):** `APP_READY (Home)` en **1,23 s** (primer cuadro Vulkan en **2,6 s**) con `ClientAppSettings.json` (`FFlagSlowDownRendering=False`, `FLogUserInputProfile=0`, `FFlagEnableSeamlessForceOTAUpdate2=False`).
 - **Rivals y Home a 58–60 fps sostenidos:** `280–299/300` cuadros por 5 s en Rivals (`placeId:17625359962`) y `300/300` (60,0 fps) en el Home tras salir.
 - **Control y clics al volver al Home (`32487be`, verificado `pid 503`–`504`):** `rbx_home_rebind_tick()` re-enlaza `UserInput`/`Input2` al `LuaApp` DataModel en `onLuaAppDidReturn` cuando expira el DM del juego (`strong < 0`).
 - **Sin congelamiento de 38 s en teletransporte 5vs5 ni tirones de `.log` (`32487be`, verificado `pid 504`):** `bionic_sink` descarta `files/appData/logs/*.log`; el 5vs5 de Rivals (`placeId:117398147513099`) pasó de 38,2 s + error 279 a **0,43 s** (`Connection accepted`) y carga completa en **6,5 s**.
 - **Sin crash al desmontar partidas (`32487be`):** sonda GPU de `x86_frame_watch` restringida a `X86Diag`.
+- **Auto-actualización x86-64 completa en PS5 y hooks dinámicos (`34565c6`, verificado `pid 165`–`166`):** `game_update.c` baja y verifica por firma los 3 APKs (`base`, `arm64_v8a`, `x86_64`) desde `android-runner`; `x86_probe.c` extrae automáticamente `/data/hydroid/x86/libroblox.so` (BLAKE3 bit-a-bit idéntico, `version.txt`); y `rbx_idle_throttle_off()` + `rbx_resolve_user_input()` localizan sus direcciones dinámicamente en RAM sin offsets fijos de `2.749.1427`.
 - **Caché SQLite en RAM (`ramdb`, `536221c`, verificado `pid 135`–`139`):** `rbx-storage.db` y `-wal` en RAM con snapshots secuenciales de 1 MB cada 60 s y al cerrar (`Close Game`: **117 ms** para 22 MB, `wal 0 KB` al reabrir). Elimina el congelamiento de **82,3 s** por `pwrite()` en `walWriteToLog` y la demora al recargar assets del Home tras juegos pesados (`107778070777162` → Home en **~20 ms** → `115862955981341` → Home a **60 fps** `300/300`, 0 volcados `trace.txt`).
 - **Sin picos de `fopen` ni freezes de Hyperion (`ca730e4` + `dfa473d` + `32487be` + `536221c`):** todo `/proc`, `/sys/*` y `build.prop` en RAM (`256 fopen`: **1,5–1,6 ms**, barrido de Hyperion en **1,6 ms** sin freeze Vulkan) + `IxpSettings.json`, `cache/videos/stats`, `cache/http/RBX*`, `frm.cfg` y `shadercachevk-*.bin` en `mc_scope` con ventana de silencio de 12 s en transiciones.
 - **Audio sin fuga de puertos (`ca730e4`)** y **vibración DualSense (`ca730e4`, solo fork)** activos.
@@ -136,6 +137,7 @@ En orden (los detalles están en CAMBIOS-FORK.md):
 - Override `ClientAppSettings.json` (Home en 1,35 s), `UpdateSurfaceApp` al volver al Home (60 fps sin caída a 5 fps), `/proc/self/oom_score` en memoria (`256 fopen`: 4,4–10,5 ms) y limpieza de `RbxInputTrace`: `dfa473d`.
 - Re-enlace de `UserInput` al volver al Home (mando + clics), sonda GPU `x86_frame_watch` solo en `X86Diag`, `bionic_sink` para `.log` de Roblox (5vs5 en 0,43 s sin error 279) y 2.º juego sin destruir `RenderView` (`FFlagEnableSeamlessForceOTAUpdate2=False` + `frm.cfg`/`shadercachevk` en `mc_scope`): `32487be`.
 - Caché SQLite en RAM (`ramdb` para `rbx-storage.db`/`-wal`, elimina freeze de 82,3 s y recarga lenta del Home), todo `/proc` y `/sys` en RAM (`256 fopen`: 1,5–1,6 ms), `IxpSettings.json`/`videos/stats`/`http/RBX*` en `mc_scope`, ventana de silencio 12 s y `rbx_idle_throttle_off()`: `536221c`.
+- Auto-descarga y extracción automática de `config.x86_64` (`libroblox.so`) + resolución dinámica en RAM de `RenderingThrottleDelayInMS` y `UserInput`/`Input2` sin offsets fijos (verificado `pid 165`–`166`): `34565c6`.
 
 ## 8. Cómo documentar
 

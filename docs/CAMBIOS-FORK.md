@@ -547,3 +547,16 @@ el toolchain de PS5_Vulkan): la descarga real, el menú rápido y el idioma.
   - `256 fopen` bajó a **1,5–1,6 ms** (`proc 0,7–0,8 ms`, 0 freezes con Hyperion).
   - Ciclo completo probado: juego pesado (`107778070777162`) → salida al Home (**~20 ms** hasta `placeId:0`, assets cargando rápido y **60 fps** `300/300`) → 2.º juego (`115862955981341`) → salida al Home limpia, **0 volcados** en `trace.txt`.
   - Nota observada al probar *Roba un Brainrot* (`pid 136` y `pid 139`): el servidor de Roblox devolvió `HTTP 403 challengedByGcs` en `gamejoin.roblox.com/v1/join-game` (reto anti-bot/WebView/Play Integrity del lado servidor de Roblox, no un bloqueo local).
+
+### Arreglos (`34565c6`): auto-actualización x86-64 completa en PS5 (`config.x86_64` + extracción `libroblox.so`) y hooks dinámicos sin offsets fijos
+
+- **1) Descarga y regeneración automática de `libroblox.so` x86-64 en la PS5 (`src/game_update.c`, `src/apk.h`, `src/apk.c`, `src/x86_probe.c`, `tests/test_game_update.c`):**
+  - *Problema:* `game_update.c` descargaba `base` + `config.arm64_v8a` pero descartaba `config.x86_64`, y `x86_probe.c` solo cargaba un `/data/hydroid/x86/libroblox.so` extraído a mano.
+  - *Arreglo:* `update_split_wanted()` ahora acepta `config.x86_64` (manteniendo fuera `armeabi` y `x86` 32-bit); `apk_extract_from()` extrae entradas de un `.apk` concreto con escritura atómica `.part` + `rename`; y `x86_sync_from_split()` en `x86_native_load()` detecta la versión de `config.x86_64-*.apk` en `/data/hydroid/games/` frente a `/data/hydroid/x86/version.txt` y regenera `/data/hydroid/x86/libroblox.so` automáticamente en la consola.
+- **2) Resolución dinámica sin offsets fijos de `2.749.1427` (`src/gameactivity_host.c`):**
+  - `rbx_idle_throttle_off()`: localiza en memoria la cadena `"RenderingThrottleDelayInMS"` en `PT_LOAD` (`PF_X`) y su entrada `FInt` en segmentos escribibles (`len == 26`, entero inicializado).
+  - `rbx_resolve_user_input()`: parte del símbolo JNI exportado `nativeGamepadConnectEventWithGamepadType` → resuelve `get_user_input(4)` → escanea `.text` para localizar `(UserInput::setDataModel, get_in2, Input2::setDataModel)` por patrón de llamada → extrae el desplazamiento `ui4->dataModel` del código máquina de `UserInput::setDataModel`.
+- **Verificado en PS5 (`pid 165` y `pid 166`):**
+  - *Prueba 1 (`pid 165`, descarga desde cero tras respaldar `.apks` y `libroblox.so`):* `game_update_check` bajó los 3 APKs (`213 MB`: base `107 MB`, `arm64_v8a` `50.5 MB`, `x86_64` `55.3 MB`) desde `Roblox-DeployHistory-Updates/android-runner`, verificó las 3 firmas con el certificado oficial de Roblox (`44932ea3...ba1477`), extrajo `lib/x86_64/libroblox.so` (`119,325,568` bytes, BLAKE3 idéntico bit-a-bit `0235dacb...e39f` al original) y escribió `version.txt` (`24086`).
+  - Resolución dinámica exacta en RAM: `UserInput resolved dynamically (get_ui +0x20e18b2, ui_set_dm +0x22f16c2, get_in2 +0x212d380, in2_set_dm +0x22f3608, dm_off 0x1370, votes 3)` y `idle throttle off (RenderingThrottleDelayInMS at +0x715ee60, was 0, now 2147483647)`.
+  - *Prueba 2 (`pid 166`, segundo arranque):* `release 24086, here 24086` (sin re-descarga ni re-extracción), Home en **0,803 s**, `256 fopen: 1,5–1,6 ms`, Vulkan **300/300** (60,0 fps) y `ramdb` intacto (`47,4 MB`, `wal 0 KB`).
