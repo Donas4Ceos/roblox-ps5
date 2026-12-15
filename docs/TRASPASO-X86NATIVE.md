@@ -73,20 +73,19 @@ Detalle de cada prueba y arreglo, en orden: `docs/CAMBIOS-FORK.md` (secciones "E
 
 ## 5. Estado actual (al escribir esto)
 
-**Funciona (confirmado en PS5 hasta `pid 504`, ahora empaquetado en `32487be`):**
+**Funciona (confirmado en PS5 hasta `pid 135`–`139`, empaquetado en `536221c`):**
 - **Home rápido (`35ca8f3` + `dfa473d` + `32487be`):** `APP_READY (Home)` en **1,23 s** (primer cuadro Vulkan en **2,6 s**) con `ClientAppSettings.json` (`FFlagSlowDownRendering=False`, `FLogUserInputProfile=0`, `FFlagEnableSeamlessForceOTAUpdate2=False`).
 - **Rivals y Home a 58–60 fps sostenidos:** `280–299/300` cuadros por 5 s en Rivals (`placeId:17625359962`) y `300/300` (60,0 fps) en el Home tras salir.
 - **Control y clics al volver al Home (`32487be`, verificado `pid 503`–`504`):** `rbx_home_rebind_tick()` re-enlaza `UserInput`/`Input2` al `LuaApp` DataModel en `onLuaAppDidReturn` cuando expira el DM del juego (`strong < 0`).
 - **Sin congelamiento de 38 s en teletransporte 5vs5 ni tirones de `.log` (`32487be`, verificado `pid 504`):** `bionic_sink` descarta `files/appData/logs/*.log`; el 5vs5 de Rivals (`placeId:117398147513099`) pasó de 38,2 s + error 279 a **0,43 s** (`Connection accepted`) y carga completa en **6,5 s**.
 - **Sin crash al desmontar partidas (`32487be`):** sonda GPU de `x86_frame_watch` restringida a `X86Diag`.
-- **Sin picos de `fopen` (`ca730e4` + `dfa473d` + `32487be`):** `/proc` en memoria (`256 fopen`: **4,4–10,5 ms**, `0,0 ms` libc) + `frm.cfg` y `shadercachevk-*.bin` en `mc_scope` en segundo plano.
+- **Caché SQLite en RAM (`ramdb`, `536221c`, verificado `pid 135`–`139`):** `rbx-storage.db` y `-wal` en RAM con snapshots secuenciales de 1 MB cada 60 s y al cerrar (`Close Game`: **117 ms** para 22 MB, `wal 0 KB` al reabrir). Elimina el congelamiento de **82,3 s** por `pwrite()` en `walWriteToLog` y la demora al recargar assets del Home tras juegos pesados (`107778070777162` → Home en **~20 ms** → `115862955981341` → Home a **60 fps** `300/300`, 0 volcados `trace.txt`).
+- **Sin picos de `fopen` ni freezes de Hyperion (`ca730e4` + `dfa473d` + `32487be` + `536221c`):** todo `/proc`, `/sys/*` y `build.prop` en RAM (`256 fopen`: **1,5–1,6 ms**, barrido de Hyperion en **1,6 ms** sin freeze Vulkan) + `IxpSettings.json`, `cache/videos/stats`, `cache/http/RBX*`, `frm.cfg` y `shadercachevk-*.bin` en `mc_scope` con ventana de silencio de 12 s en transiciones.
 - **Audio sin fuga de puertos (`ca730e4`)** y **vibración DualSense (`ca730e4`, solo fork)** activos.
 - **Caché de pipelines Vulkan persistente** (`cc7862e` + `3db0a17`) y sin kicks por "corrupted files" (`e35f958`).
 
-**En prueba ahora en PS5 (`32487be`):**
-1. **Entrada y salida de un 2.º juego consecutivo sin trabarse:** `FFlagEnableSeamlessForceOTAUpdate2=False` evita `pauseLuaAppAndDestroyIfNeeded(destroySurfaceView:true)` (que destruía `RenderView[1]`, tardaba 76,6 s escribiendo `shadercachevk-*.bin` y dejaba `RenderView[2]` sin presentar frames).
-
 **Problemas abiertos, por prioridad:**
+1. **Experiencias con reto `403 challengedByGcs` (p. ej. *Roba un Brainrot*):** en `join-game`, Roblox exige un reto de Generic Challenge Service (WebView / captcha / Play Integrity). Sin Android WebView ni Google Play Services en Hydroid, el cliente no puede mostrar/completar ese reto y queda en pantalla de carga a 60 fps.
 2. **Atasco intermitente al arrancar** (pasa en ~1 de cada 2–3 arranques; reabrir lo esquiva).
    - Login y Home bien (APP_READY ~2 s). Después de `[_UniversalAppPatch] … Stop otaPollingTimer` (~17 s), la app de Lua no avanza a `APP_READY(ExperienceDetail)` y el juego dibuja 0 frames.
    - El hilo que presenta duerme en `libroblox+0x2c38a26` (futex `WAIT_BITSET|PRIVATE`, op 137) sobre una palabra que solo sube 1 vez por segundo, despertado por un único worker (`…4f6c0`) a ritmo de reloj.
@@ -136,6 +135,7 @@ En orden (los detalles están en CAMBIOS-FORK.md):
 - Sonido en segundas partidas (`sceAudioOutClose` en `AAudioStream_close`), `/proc` en memoria + `mc_writer`/`log_fd` POSIX contra tirones de `fopen`, y vibración DualSense en Roblox (`HapticProtocol` + `nativeUpdateMobileHapticsState`, solo fork): `ca730e4`.
 - Override `ClientAppSettings.json` (Home en 1,35 s), `UpdateSurfaceApp` al volver al Home (60 fps sin caída a 5 fps), `/proc/self/oom_score` en memoria (`256 fopen`: 4,4–10,5 ms) y limpieza de `RbxInputTrace`: `dfa473d`.
 - Re-enlace de `UserInput` al volver al Home (mando + clics), sonda GPU `x86_frame_watch` solo en `X86Diag`, `bionic_sink` para `.log` de Roblox (5vs5 en 0,43 s sin error 279) y 2.º juego sin destruir `RenderView` (`FFlagEnableSeamlessForceOTAUpdate2=False` + `frm.cfg`/`shadercachevk` en `mc_scope`): `32487be`.
+- Caché SQLite en RAM (`ramdb` para `rbx-storage.db`/`-wal`, elimina freeze de 82,3 s y recarga lenta del Home), todo `/proc` y `/sys` en RAM (`256 fopen`: 1,5–1,6 ms), `IxpSettings.json`/`videos/stats`/`http/RBX*` en `mc_scope`, ventana de silencio 12 s y `rbx_idle_throttle_off()`: `536221c`.
 
 ## 8. Cómo documentar
 
@@ -143,8 +143,7 @@ Seguir `docs/PAUTA-DOCUMENTACION.md` (dónde, con qué formato y qué decirle al
 
 ## 9. Siguientes pasos sugeridos
 
-1. Confirmar en PS5 (`32487be`) el ciclo completo: Rivals 5vs5 → salir al Home (mando + clics) → entrar a un 2.º juego sin trabarse → salir de nuevo al Home sin crash.
-2. Revisar si en algún juego específico queda demora al descargar miniaturas/botones en Home o `ExperienceDetail`.
+1. Subir el binario recompilado con la corrección menor de unidad `fs_now()` y guardado temprano en `Close Game` (`536221c`) y verificar que el flush en segundo plano baja de ~2,2 s a ~150 ms.
 2. Atasco intermitente del arranque: buscar qué espera la parte Lua (ver sección 5, punto 2).
 3. Teclado (`sceImeDialog`) y estabilidad en partidas largas (15–30 min, varios cambios de juego).
 4. Opcional: evaluar esperas nativas del kernel (`_umtx_op`) en lugar del futex con mutex/cond si siguen apareciendo caídas de CPU/futex en juegos muy pesados.
