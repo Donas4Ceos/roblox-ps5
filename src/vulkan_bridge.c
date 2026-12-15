@@ -280,9 +280,12 @@ static VkResult VKAPI_CALL b_vkEnumeratePhysicalDevices(VkInstance i, uint32_t *
 #define CURA_W 96 // the cursor's, at 4K
 #define CURA_H 112
 #define MK_W 112 // a mapper marker's block (its square and border, at 4K)
-#define OVL_BYTES ((OVL_W * OVL_H + CURA_W * CURA_H + DROID_MARKERS * MK_W * MK_W) * 4)
+#define QR_OVL_W 420 // QR square (border + quiet zone + modules)
+#define OVL_BYTES ((OVL_W * OVL_H + CURA_W * CURA_H + DROID_MARKERS * MK_W * MK_W + QR_OVL_W * QR_OVL_W) * 4)
 extern float droid_cursor_x, droid_cursor_y; // unity_host.c
 extern volatile int droid_cursor_shown;
+extern const unsigned char *droid_check_qr(int *size); // web_check.c
+extern unsigned droid_check_qr_ver(void);              // web_check.c
 
 typedef struct {
     VkSwapchainKHR real;
@@ -565,6 +568,62 @@ static void draw_overlay(scaled_chain *c, uint32_t i, VkCommandBuffer cb) {
             };
         }
         if (m) vkCmdCopyBufferToImage(cb, c->ovl[i], c->screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, m, mk);
+    }
+    // QR code on screen (web_check.c), placed at right edge before the cursor
+    int qr_n = 0;
+    const unsigned char *qr = droid_check_qr(&qr_n);
+    if (qr && qr_n > 0) {
+        int border = (int)(6 * sc);
+        if (border < 4) border = 4;
+        const int quiet = 4;
+        int px = (int)(8 * sc);
+        if (px < 4) px = 4;
+        while ((qr_n + quiet * 2) * px + 2 * border > QR_OVL_W && px > 2) px--;
+        const int inner = (qr_n + quiet * 2) * px;
+        int side = inner + 2 * border;
+        if (side > QR_OVL_W) side = QR_OVL_W;
+        const VkDeviceSize qr_at = (VkDeviceSize)(OVL_W * OVL_H + CURA_W * CURA_H + DROID_MARKERS * MK_W * MK_W) * 4;
+        uint8_t *qbuf = c->ovl_map[i] + qr_at;
+
+        static unsigned qr_buf_ver[16];
+        static const void *qr_buf_chain;
+        if (qr_buf_chain != c) {
+            memset(qr_buf_ver, 0, sizeof(qr_buf_ver));
+            qr_buf_chain = c;
+        }
+        unsigned qv = droid_check_qr_ver();
+        if (!qv) qv = 1;
+        if (i >= 16 || qr_buf_ver[i] != qv) {
+            for (int y = 0; y < side; y++) {
+                for (int x = 0; x < side; x++) {
+                    int on_border = (x < border || y < border || x >= side - border || y >= side - border);
+                    if (on_border) {
+                        ovl_px(c, qbuf + (y * QR_OVL_W + x) * 4, 0.1f, 0.5f, 0.9f);
+                    } else {
+                        int mx = (x - border) / px - quiet;
+                        int my = (y - border) / px - quiet;
+                        int dark = (mx >= 0 && my >= 0 && mx < qr_n && my < qr_n && qr[my * qr_n + mx] != 0);
+                        ovl_px(c, qbuf + (y * QR_OVL_W + x) * 4, dark ? 0.0f : 1.0f, dark ? 0.0f : 1.0f, dark ? 0.0f : 1.0f);
+                    }
+                }
+            }
+            if (i < 16) qr_buf_ver[i] = qv;
+        }
+        int x0 = (int)c->screen_size.width - side - (int)(48 * sc);
+        int y0 = (int)(48 * sc);
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        int w = side, h = side;
+        if (x0 + w > (int)c->screen_size.width) w = (int)c->screen_size.width - x0;
+        if (y0 + h > (int)c->screen_size.height) h = (int)c->screen_size.height - y0;
+        if (w > 0 && h > 0) {
+            VkBufferImageCopy qr_reg = {
+                .bufferOffset = qr_at, .bufferRowLength = QR_OVL_W, .bufferImageHeight = QR_OVL_W,
+                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                .imageOffset = { x0, y0, 0 }, .imageExtent = { (uint32_t)w, (uint32_t)h, 1 },
+            };
+            vkCmdCopyBufferToImage(cb, c->ovl[i], c->screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &qr_reg);
+        }
     }
     // the cursor: Ruffle's arrow at this scale, its solid pixels (a span a row)
     if (droid_cursor_shown) {

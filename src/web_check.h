@@ -25,6 +25,7 @@ int droid_geetest(const geetest_ask *q, char *answer, size_t room, char *why, si
 // The QR code (its size x size modules, 1 = dark) of the puzzle's short address while one waits,
 // else NULL: for the overlay to draw
 const unsigned char *droid_check_qr(int *size);
+unsigned droid_check_qr_ver(void);
 
 // A page of ours was open in a browser in the last seconds (it asks the console what comes next)
 int droid_page_active(int seconds);
@@ -37,3 +38,7 @@ int droid_page_ask(const char *prompt, char *out, size_t room, int seconds);
 // posted back here. Waits up to seconds. 1 with *out (what was pasted, as it was); 0 none.
 int droid_web_code(const char *who, const char *link, const char *link_text, const char *prompt, char *out, size_t room,
                    int seconds);
+
+// Serve a short http://<ps5>:9026/ redirect + QR code for an external HTTPS URL (e.g. Roblox challenge).
+int droid_web_redirect_set(const char *target_url, char *short_url, size_t room);
+void droid_web_redirect_clear(void);

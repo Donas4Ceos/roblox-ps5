@@ -28,6 +28,8 @@
 #include "java_layer.h"
 #include "jni_impl.h"
 #include "native_activity.h"
+#include "rbx_webview.h"
+#include "web_check.h"
 
 #define GAMEACTIVITY_GAMES "com.king.candycrushsaga"
 #define GA "Java_com_google_androidgamesdk_GameActivity_"
@@ -343,6 +345,10 @@ static float rbx_mx = -1, rbx_my = -1;
 static void rbx_call(uint64_t fn, const uint64_t *x, int nx, const float *f, int nf) {
     int ok = 0;
     arm_call_full(fn, x, nx, f, nf, NULL, 0, &ok);
+}
+static uint64_t rbx_call_ret(uint64_t fn, const uint64_t *x, int nx) {
+    int ok = 0;
+    return arm_call_full(fn, x, nx, NULL, 0, NULL, 0, &ok);
 }
 // nativePassInput(int pointerId, float x, float y, int state (0 began, 1 moved, 2 ended), int viewW, int viewH):
 // uk/f.onTouch's call, with the screen's density 1 (x, y, w, h all in pixels)
@@ -834,6 +840,331 @@ static void rbx_haptics_tick(void) {
     pthread_mutex_unlock(&rbx_hap_lock);
 }
 
+// ---- WebViewProtocol + AccountProtocol + openNativeOverlay PS5 visible browser bridge ------------
+static uint64_t rbx_wv_init_fn, rbx_wv_sig_fn, rbx_wv_mid_fn, rbx_wv_sub_raw_fn, rbx_wv_req_h_fn, rbx_wv_pub_raw_fn;
+static void *rbx_wv_bus_cls, *rbx_wv_cls;
+static jobject rbx_wv_jproto, rbx_wv_javail, rbx_wv_jclose_ev, rbx_wv_jclose_mid, rbx_wv_jempty;
+static jobject rbx_wv_jparsed, rbx_wv_jinitialized, rbx_wv_jdisplayed, rbx_wv_jabandoned;
+static int rbx_wv_inited, rbx_wv_bad;
+static volatile int rbx_wv_pending_open, rbx_wv_pending_action, rbx_wv_active;
+static pthread_mutex_t rbx_wv_lock = PTHREAD_MUTEX_INITIALIZER;
+static rbx_wv_challenge_info rbx_wv_cur;
+static int64_t rbx_wv_last_launch_ms;
+static int rbx_wv_challenge_seq = 0;
+
+static void rbx_webview_reset_ui(void) {
+    droid_web_redirect_clear();
+    pthread_mutex_lock(&rbx_wv_lock);
+    rbx_wv_active = 0;
+    rbx_wv_pending_open = 0;
+    rbx_wv_challenge_seq = 0;
+    pthread_mutex_unlock(&rbx_wv_lock);
+}
+
+static void *rbx_wv_browser_thread(void *arg) {
+    char *url = (char *)arg;
+#ifndef DROID_PC
+    int sceSystemServiceLaunchWebBrowser(const char *uri, void *param);
+    extern int droid_import_missing(const char *name); // app_main.c
+    if (!droid_import_missing("sceSystemServiceLaunchWebBrowser")) {
+        const int rc = sceSystemServiceLaunchWebBrowser(url, NULL);
+        droid_log("roblox: WebView -> launched PS5 browser -> %#x", (unsigned)rc);
+    } else {
+        droid_log("roblox: WebView -> sceSystemServiceLaunchWebBrowser missing");
+        droid_show("El navegador PS5 no esta disponible; usa el QR en tu celular.");
+    }
+#endif
+    free(url);
+    return NULL;
+}
+
+static void rbx_wv_launch_browser_url(const char *url, int force) {
+    if (!rbx_wv_is_allowed_url(url)) {
+        droid_log("roblox: WebView -> blocked disallowed URL (%.96s)", url ? url : "");
+        return;
+    }
+    const int64_t now = now_ms_i();
+    if (!force && rbx_wv_last_launch_ms && now - rbx_wv_last_launch_ms < 2000) return;
+    rbx_wv_last_launch_ms = now;
+    char *copy = strdup(url);
+    if (!copy) return;
+    pthread_t th;
+    if (pthread_create(&th, NULL, rbx_wv_browser_thread, copy) == 0) pthread_detach(th);
+    else free(copy);
+}
+
+static void rbx_webview_init(void) {
+    if (rbx_wv_inited || rbx_wv_bad || !game || !env) return;
+    extern int droid_tool(const char *name);
+    if (droid_tool("NoRbxWebView")) {
+        rbx_wv_bad = 1;
+        return;
+    }
+    rbx_wv_init_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_protocols_webview_WebViewProtocol_initializeAndroidWebViewProtocol");
+    rbx_wv_sig_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_protocols_webview_WebViewProtocol_signalJavascriptCallback");
+    rbx_wv_mid_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_universalapp_messagebus_MessageBus_getMessageId");
+    rbx_wv_sub_raw_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_universalapp_messagebus_MessageBus_doSubscribeRaw");
+    rbx_wv_req_h_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_universalapp_messagebus_MessageBus_setRequestHandlerRaw");
+    rbx_wv_pub_raw_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_universalapp_messagebus_MessageBus_publishRaw");
+    if (!rbx_wv_mid_fn || !rbx_wv_sub_raw_fn || !rbx_wv_req_h_fn) {
+        droid_log("roblox: WebViewProtocol skipped (missing MessageBus symbols)");
+        rbx_wv_bad = 1;
+        return;
+    }
+    rbx_wv_bus_cls = strdup("com/roblox/universalapp/messagebus/MessageBus");
+    rbx_wv_cls = strdup("com/roblox/protocols/webview/WebViewProtocol");
+    rbx_wv_jproto = java_new_string("WebView");
+    rbx_wv_javail = java_new_string("isAvailable");
+    rbx_wv_jclose_ev = java_new_string("handleWindowClose");
+    rbx_wv_jempty = java_new_string("{}");
+
+    char jbuf[512];
+    rbx_wv_build_parsed_json(jbuf, sizeof(jbuf));
+    rbx_wv_jparsed = java_new_string(jbuf);
+    rbx_wv_build_initialized_json(jbuf, sizeof(jbuf));
+    rbx_wv_jinitialized = java_new_string(jbuf);
+    rbx_wv_build_displayed_json(jbuf, sizeof(jbuf));
+    rbx_wv_jdisplayed = java_new_string(jbuf);
+    rbx_wv_build_abandoned_json(jbuf, sizeof(jbuf));
+    rbx_wv_jabandoned = java_new_string(jbuf);
+
+    // Register synchronous RequestHandlerRaw for ("WebView", "isAvailable") matching WebViewProtocol.<init>()
+    jobject avail_cb = java_new_object("com/roblox/ps5/WebViewAvailCb");
+    const uint64_t xr_avail[5] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_wv_bus_cls,
+                                   (uint64_t)(uintptr_t)rbx_wv_jproto, (uint64_t)(uintptr_t)rbx_wv_javail,
+                                   (uint64_t)(uintptr_t)avail_cb };
+    rbx_call(rbx_wv_req_h_fn, xr_avail, 5, NULL, 0);
+
+    // Subscribe to MessageBus message IDs for openWindow, mutateWindow, closeWindow
+    static const struct { const char *method; const char *cb_cls; } subs[3] = {
+        { "openWindow", "com/roblox/ps5/WebViewOpenCb" },
+        { "mutateWindow", "com/roblox/ps5/WebViewMutateCb" },
+        { "closeWindow", "com/roblox/ps5/WebViewCloseCb" },
+    };
+    char mid_log[192] = "";
+    size_t mid_pos = 0;
+    for (int i = 0; i < 3; i++) {
+        jobject jmeth = java_new_string(subs[i].method);
+        const uint64_t xr_mid[4] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_wv_bus_cls,
+                                     (uint64_t)(uintptr_t)rbx_wv_jproto, (uint64_t)(uintptr_t)jmeth };
+        jobject mid = (jobject)(uintptr_t)rbx_call_ret(rbx_wv_mid_fn, xr_mid, 4);
+        const char *mid_s = mid ? java_text(mid) : "";
+        mid_pos += (size_t)snprintf(mid_log + mid_pos, mid_pos < sizeof(mid_log) ? sizeof(mid_log) - mid_pos : 0,
+                                    "%s%s", i ? ", " : "", mid_s && mid_s[0] ? mid_s : "(null)");
+        if (mid) {
+            jobject cb = java_new_object(subs[i].cb_cls);
+            const uint64_t xr_sub[5] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_wv_bus_cls,
+                                         (uint64_t)(uintptr_t)mid, (uint64_t)(uintptr_t)cb, 0 };
+            rbx_call(rbx_wv_sub_raw_fn, xr_sub, 5, NULL, 0);
+        }
+    }
+    const uint64_t xr_cmid[4] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_wv_bus_cls,
+                                  (uint64_t)(uintptr_t)rbx_wv_jproto, (uint64_t)(uintptr_t)rbx_wv_jclose_ev };
+    rbx_wv_jclose_mid = (jobject)(uintptr_t)rbx_call_ret(rbx_wv_mid_fn, xr_cmid, 4);
+
+    if (rbx_wv_init_fn) {
+        const uint64_t xr[2] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_wv_cls };
+        rbx_call(rbx_wv_init_fn, xr, 2, NULL, 0);
+    }
+
+    // Register AccountProtocol DeviceIntegrity handlers (captures Play Integrity / DeviceIntegrity queries)
+    uint64_t acc_proto_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_universalapp_account_JNIAccountProtocol_getProtocolName");
+    uint64_t acc_avail_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_universalapp_account_JNIAccountProtocol_getDeviceIntegrityAvailableMethodName");
+    uint64_t acc_tok_fn = (uint64_t)(uintptr_t)so_sym(game, "Java_com_roblox_universalapp_account_JNIAccountProtocol_getGetIntegrityTokenMethodName");
+    if (acc_proto_fn && acc_avail_fn && acc_tok_fn) {
+        void *acc_cls = strdup("com/roblox/universalapp/account/JNIAccountProtocol");
+        const uint64_t xr_get[2] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)acc_cls };
+        jobject jacc_p = (jobject)(uintptr_t)rbx_call_ret(acc_proto_fn, xr_get, 2);
+        jobject jacc_a = (jobject)(uintptr_t)rbx_call_ret(acc_avail_fn, xr_get, 2);
+        jobject jacc_t = (jobject)(uintptr_t)rbx_call_ret(acc_tok_fn, xr_get, 2);
+        if (jacc_p && jacc_a && jacc_t) {
+            jobject cb_a = java_new_object("com/roblox/ps5/AccountDevIntAvailCb");
+            jobject cb_t = java_new_object("com/roblox/ps5/AccountDevIntTokCb");
+            const uint64_t xr_a[5] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_wv_bus_cls,
+                                       (uint64_t)(uintptr_t)jacc_p, (uint64_t)(uintptr_t)jacc_a,
+                                       (uint64_t)(uintptr_t)cb_a };
+            rbx_call(rbx_wv_req_h_fn, xr_a, 5, NULL, 0);
+            const uint64_t xr_t[5] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_wv_bus_cls,
+                                       (uint64_t)(uintptr_t)jacc_p, (uint64_t)(uintptr_t)jacc_t,
+                                       (uint64_t)(uintptr_t)cb_t };
+            rbx_call(rbx_wv_req_h_fn, xr_t, 5, NULL, 0);
+            droid_log("roblox: AccountProtocol DeviceIntegrity handlers ready (%s.%s, %s.%s)",
+                      java_text(jacc_p), java_text(jacc_a), java_text(jacc_p), java_text(jacc_t));
+        }
+    }
+
+    rbx_wv_inited = 1;
+    droid_log("roblox: WebViewProtocol bridge ready (PS5 browser challenge bridge; subs=[%s], closeMid=%s)",
+              mid_log, rbx_wv_jclose_mid ? java_text(rbx_wv_jclose_mid) : "(null)");
+}
+
+static void rbx_wv_log_summary(const char *src, const rbx_wv_challenge_info *info) {
+    const char *host = strncmp(info->url, "https://", 8) == 0 ? info->url + 8 : info->url;
+    const char *q = strchr(host, '?');
+    int path_len = q ? (int)(q - host) : (int)strlen(host);
+    if (path_len > 96) path_len = 96;
+    droid_log("roblox: %s url=https://%.*s is_challenge=%d type='%s' id='%s' meta='%.256s' title='%.64s'",
+              src, path_len, host, info->is_challenge,
+              info->challenge_type[0] ? info->challenge_type : "(none)",
+              info->challenge_id[0] ? info->challenge_id : "(none)",
+              info->metadata_json, info->title);
+}
+
+void rbx_webview_on_message(int kind, const char *json) {
+    if (!json) json = "";
+    if (kind == 1) {
+        rbx_wv_challenge_info info;
+        if (!rbx_wv_parse_open_window(json, &info)) {
+            droid_log("roblox: WebView openWindow without url: %.160s", json);
+            return;
+        }
+        rbx_wv_log_summary("WebView openWindow", &info);
+        if (!rbx_wv_is_allowed_url(info.url)) {
+            droid_log("roblox: WebView openWindow ignored non-Roblox url");
+            return;
+        }
+        pthread_mutex_lock(&rbx_wv_lock);
+        rbx_wv_cur = info;
+        rbx_wv_pending_open = 1;
+        pthread_mutex_unlock(&rbx_wv_lock);
+        return;
+    }
+    if (kind == 2) {
+        droid_log("roblox: WebView mutateWindow: %.160s", json);
+        return;
+    }
+    if (kind == 3) {
+        droid_log("roblox: WebView closeWindow: %.160s", json);
+        droid_web_redirect_clear();
+        pthread_mutex_lock(&rbx_wv_lock);
+        rbx_wv_active = 0;
+        rbx_wv_pending_open = 0;
+        pthread_mutex_unlock(&rbx_wv_lock);
+    }
+}
+
+void rbx_webview_on_overlay(const char *arg0, const char *arg1) {
+    const char *a0 = arg0 ? arg0 : "", *a1 = arg1 ? arg1 : "";
+    const char *url = NULL, *title = NULL;
+    if (strncmp(a1, "https://", 8) == 0 || strncmp(a1, "http://", 7) == 0) {
+        url = a1; title = a0;
+    } else if (strncmp(a0, "https://", 8) == 0 || strncmp(a0, "http://", 7) == 0) {
+        url = a0; title = a1;
+    }
+    if (!url) {
+        droid_log("roblox: openNativeOverlay(%.64s, %.128s)", a0, a1);
+        return;
+    }
+    rbx_wv_challenge_info info;
+    if (!rbx_wv_parse_direct_url(title, url, &info)) return;
+    rbx_wv_log_summary("openNativeOverlay", &info);
+    if (!rbx_wv_is_allowed_url(info.url)) {
+        droid_log("roblox: openNativeOverlay ignored non-Roblox url");
+        return;
+    }
+    pthread_mutex_lock(&rbx_wv_lock);
+    rbx_wv_cur = info;
+    rbx_wv_pending_open = 1;
+    pthread_mutex_unlock(&rbx_wv_lock);
+}
+
+static void rbx_wv_handle_open(void) {
+    rbx_wv_challenge_info info;
+    int seq = 0;
+    pthread_mutex_lock(&rbx_wv_lock);
+    rbx_wv_pending_open = 0;
+    info = rbx_wv_cur;
+    rbx_wv_active = 1;
+    if (info.is_challenge) rbx_wv_challenge_seq++;
+    seq = rbx_wv_challenge_seq;
+    pthread_mutex_unlock(&rbx_wv_lock);
+
+    if (info.is_challenge && rbx_wv_sig_fn && rbx_wv_cls) {
+        if (rbx_wv_jparsed) {
+            const uint64_t xr[3] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_wv_cls,
+                                     (uint64_t)(uintptr_t)rbx_wv_jparsed };
+            rbx_call(rbx_wv_sig_fn, xr, 3, NULL, 0);
+        }
+        if (rbx_wv_jinitialized) {
+            const uint64_t xr[3] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_wv_cls,
+                                     (uint64_t)(uintptr_t)rbx_wv_jinitialized };
+            rbx_call(rbx_wv_sig_fn, xr, 3, NULL, 0);
+        }
+        if (rbx_wv_jdisplayed) {
+            const uint64_t xr[3] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_wv_cls,
+                                     (uint64_t)(uintptr_t)rbx_wv_jdisplayed };
+            rbx_call(rbx_wv_sig_fn, xr, 3, NULL, 0);
+        }
+    }
+    char short_url[128] = "";
+    int has_qr = droid_web_redirect_set(info.url, short_url, sizeof(short_url));
+    droid_log("roblox: WebView -> QR + redirect ready at %s (ok=%d, seq=%d)", short_url[0] ? short_url : "(none)", has_qr, seq);
+    if (has_qr) {
+        char msg[320];
+        if (seq > 1) {
+            snprintf(msg, sizeof(msg),
+                     "Nuevo reto Roblox #%d (%s): recarga %s en tu celular (o escanea el QR). Al quedar en blanco pulsa TRIANGULO (CIRCULO = cancelar).",
+                     seq, info.challenge_type[0] ? info.challenge_type : "web", short_url);
+        } else {
+            snprintf(msg, sizeof(msg),
+                     "Reto Roblox (%s): escanea el QR o abre %s en tu celular. Al quedar en blanco pulsa TRIANGULO (CUADRADO = navegador PS5, CIRCULO = cancelar).",
+                     info.challenge_type[0] ? info.challenge_type : "web", short_url);
+        }
+        droid_show(msg);
+    } else {
+        rbx_wv_launch_browser_url(info.url, 0);
+        droid_show("Reto de Roblox abierto en el navegador PS5. Completalo ahi, vuelve al juego (boton PS) y pulsa TRIANGULO para continuar, CUADRADO para reabrir o CIRCULO para cancelar.");
+    }
+}
+
+static void rbx_wv_handle_action(int action) {
+    rbx_wv_challenge_info info;
+    droid_web_redirect_clear();
+    pthread_mutex_lock(&rbx_wv_lock);
+    info = rbx_wv_cur;
+    rbx_wv_active = 0;
+    pthread_mutex_unlock(&rbx_wv_lock);
+
+    if (action == 1) {
+        if (rbx_wv_sig_fn && rbx_wv_cls) {
+            char buf[3584];
+            rbx_wv_build_completed_json(&info, buf, sizeof(buf));
+            jobject jstr = java_new_string(buf);
+            const uint64_t xr[3] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_wv_cls,
+                                     (uint64_t)(uintptr_t)jstr };
+            rbx_call(rbx_wv_sig_fn, xr, 3, NULL, 0);
+        }
+        droid_log("roblox: WebView -> signaled challengeCompleted (type=%s, id=%s)",
+                  info.challenge_type[0] ? info.challenge_type : "none",
+                  info.challenge_id[0] ? info.challenge_id : "none");
+        droid_show("Continuando con Roblox...");
+    } else if (action == 2) {
+        if (rbx_wv_sig_fn && rbx_wv_cls && rbx_wv_jabandoned) {
+            const uint64_t xr[3] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_wv_cls,
+                                     (uint64_t)(uintptr_t)rbx_wv_jabandoned };
+            rbx_call(rbx_wv_sig_fn, xr, 3, NULL, 0);
+        }
+        if (rbx_wv_pub_raw_fn && rbx_wv_bus_cls && rbx_wv_jclose_mid) {
+            const uint64_t xr[4] = { (uint64_t)(uintptr_t)env, (uint64_t)(uintptr_t)rbx_wv_bus_cls,
+                                     (uint64_t)(uintptr_t)rbx_wv_jclose_mid, (uint64_t)(uintptr_t)rbx_wv_jempty };
+            rbx_call(rbx_wv_pub_raw_fn, xr, 4, NULL, 0);
+        }
+        droid_log("roblox: WebView -> user cancelled challenge (abandoned + handleWindowClose)");
+        droid_show("Reto cancelado.");
+    }
+}
+
+static void rbx_webview_tick(void) {
+    if (!rbx_wv_inited && !rbx_wv_bad && game && env) rbx_webview_init();
+    if (!rbx_wv_inited) return;
+    if (rbx_wv_pending_open) rbx_wv_handle_open();
+    if (rbx_wv_pending_action) {
+        const int action = rbx_wv_pending_action;
+        rbx_wv_pending_action = 0;
+        rbx_wv_handle_action(action);
+    }
+}
+
 static void rbx_gp_connect(void) {
     if (rbx_gp_up || rbx_gp_bad) return;
     static const char *names[6] = { "nativeGamepadConnectEventWithGamepadType", "nativeSetGamepadSupportedKeyWithGamepadType",
@@ -866,6 +1197,7 @@ static void rbx_gp_connect(void) {
     rbx_gp_up = 1;
     droid_log("roblox: gamepad connected (id %d, type %d): 14 keys, 8 axes", RBX_GP_DEV, RBX_GP_TYPE);
     rbx_haptics_init();
+    rbx_webview_init();
     rbx_x86_capture_lua_dm();
 }
 static volatile int rbx_gp_post_home_log; // log a few events after returning to Home
@@ -1085,6 +1417,7 @@ static void rbx_remote_tick(void) {
 
 static void rbx_gp_tick(void) {
     rbx_haptics_tick();
+    rbx_webview_tick();
     if (rbx_home_return_at) rbx_home_rebind_tick();
     if (rbx_gp_reconn_at) rbx_gp_resync();
     static int off = -1;
@@ -1346,6 +1679,26 @@ static int rbx_gp_input(const droid_input_event *e) {
 }
 static void rbx_open_signin_browser(void);
 static void ga_input(const droid_input_event *e) {
+    if (rbx_in_touch_fn && rbx_wv_active && e->type == 1) {
+        if (e->keycode == 100) { // Triangle: user completed WebView challenge -> continue
+            if (e->action == 0) rbx_wv_pending_action = 1;
+            return;
+        }
+        if (e->keycode == 99) { // Square: reopen PS5 browser on challenge URL
+            if (e->action == 0) {
+                char url[4096];
+                pthread_mutex_lock(&rbx_wv_lock);
+                snprintf(url, sizeof(url), "%s", rbx_wv_cur.url);
+                pthread_mutex_unlock(&rbx_wv_lock);
+                rbx_wv_launch_browser_url(url, 1);
+            }
+            return;
+        }
+        if (e->keycode == 97) { // Circle: cancel / abandon WebView challenge
+            if (e->action == 0) rbx_wv_pending_action = 2;
+            return;
+        }
+    }
     if (rbx_in_touch_fn) {
         if (rbx_gp_mode) {
             if (e->type == 1 && e->keycode == 109) { // the touchpad's click: the mouse cursor
@@ -2131,6 +2484,7 @@ void rbx_on_game_did_leave(void) {
     __atomic_store_n(&rbx_leave_stage, 1, __ATOMIC_RELEASE);
     rbx_diag_post_leave_btns = 0;
     rbx_diag_post_leave_touches = 0;
+    rbx_webview_reset_ui();
     droid_log("roblox: gameDidLeave -> scheduling NativeInputInterface DataModel rebind");
 }
 void rbx_on_experience_start(void) {

@@ -56,11 +56,14 @@ static long mono_s(void) {
 static uint8_t qr_mod[QR_MAX_SIZE * QR_MAX_SIZE];
 static int qr_n;
 static volatile int qr_on;
+static volatile unsigned qr_ver;
+static char redirect_url[4096];
 const uint8_t *droid_check_qr(int *n) {
     if (!qr_on) return NULL;
     *n = qr_n;
     return qr_mod;
 }
+unsigned droid_check_qr_ver(void) { return qr_ver; }
 
 // the pages' shared script: say(), and follow(): poll the console for what comes next
 #define FOLLOW_JS                                                                                                    \
@@ -243,7 +246,10 @@ static void *server(void *arg) {
                 pthread_cond_broadcast(&cond);
                 reply(c, "200 OK", "text/plain", "ok");
             } else reply(c, "409 Conflict", "text/plain", "nothing asked now");
-        } else if (!strcmp(method, "GET") && !strcmp(path, "/")) { // the short address: to the puzzle there is now
+        } else if (!strcmp(method, "GET") && !strcmp(path, "/url")) {
+            if (redirect_url[0]) reply(c, "200 OK", "text/plain; charset=utf-8", redirect_url);
+            else reply(c, "404 Not Found", "text/plain", "no redirect url active");
+        } else if (!strcmp(method, "GET") && (!strcmp(path, "/") || !strcmp(path, "/r"))) { // the short address: to the puzzle or challenge
             if (page_path[0]) {
                 char head[260];
                 const int n = snprintf(head, sizeof(head),
@@ -251,6 +257,14 @@ static void *server(void *arg) {
                                        "Referrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
                                        page_path);
                 send_all(c, head, (size_t)n);
+            } else if (redirect_url[0]) {
+                static char rhead[4400];
+                droid_log("web check: phone/PC opened challenge redirect (/url has raw link)");
+                const int n = snprintf(rhead, sizeof(rhead),
+                                       "HTTP/1.0 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nCache-Control: no-store\r\n"
+                                       "Referrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+                                       redirect_url);
+                send_all(c, rhead, (size_t)n);
             } else {
                 reply(c, "200 OK", "text/html; charset=utf-8", idle_page);
             }
@@ -425,6 +439,7 @@ int droid_geetest(const geetest_ask *q, char *answer, size_t room, char *why, si
     result[0] = expired_why[0] = 0;
     pthread_mutex_unlock(&lock);
     qr_on = qr_ok;
+    qr_ver++;
     // Where it is solved: on a phone first (the QR code on the game's screen: the game stays in
     // front, nothing to switch back from), or on a page already open (it follows to this puzzle by
     // itself). The console's browser only when no page has opened the puzzle after 45 s: it puts
@@ -473,6 +488,7 @@ int droid_geetest(const geetest_ask *q, char *answer, size_t room, char *why, si
     if (got) memcpy(answer, result, strlen(result) + 1);
     page_path[0] = 0; // (the page is gone)
     qr_on = 0;
+    qr_ver++;
     pthread_mutex_unlock(&lock);
     if (gone) {
         struct timespec now;
@@ -547,6 +563,7 @@ int droid_web_code(const char *who, const char *link, const char *link_text, con
     code_mode = 1;
     pthread_mutex_unlock(&lock);
     qr_on = qr_ok;
+    qr_ver++;
     snprintf(msg, sizeof(msg), "%s sign-in: scan the QR code on the screen with your phone (or open %s on it)", who, short_url);
     droid_show(msg);
     droid_log("web check: a %s sign-in code asked on the page (%s)", who, qr_ok ? "QR code on screen" : "no QR code");
@@ -570,6 +587,7 @@ int droid_web_code(const char *who, const char *link, const char *link_text, con
     page_path[0] = 0;
     code_mode = 0;
     qr_on = 0;
+    qr_ver++;
     pthread_mutex_unlock(&lock);
     droid_log("web check: the %s sign-in code: %s", who, got ? "given on the page" : "none in time");
     return got;
@@ -603,4 +621,38 @@ int droid_page_ask(const char *prompt, char *out, size_t room, int seconds) {
     pthread_mutex_unlock(&lock);
     droid_log("web check: a text asked on the page: %s", got ? "answered (its length only is logged)" : gone ? "the page closed" : "no answer in time");
     return got ? 1 : gone ? -1 : 0;
+}
+
+int droid_web_redirect_set(const char *target_url, char *short_url, size_t room) {
+    if (!target_url || strncmp(target_url, "https://", 8) != 0 || strlen(target_url) >= sizeof(redirect_url)) return 0;
+    if (!server_start()) return 0;
+    char lan[64] = "";
+    lan_address(lan, sizeof(lan));
+    char tmp[96];
+    snprintf(tmp, sizeof(tmp), "http://%s:%d/", lan[0] ? lan : "127.0.0.1", CHECK_PORT);
+    if (short_url && room) snprintf(short_url, room, "%s", tmp);
+
+    uint8_t mods[QR_MAX_SIZE * QR_MAX_SIZE];
+    int n = 0;
+    int qr_ok = qr_encode(tmp, mods, &n);
+    pthread_mutex_lock(&lock);
+    snprintf(redirect_url, sizeof(redirect_url), "%s", target_url);
+    if (qr_ok && n > 0 && n <= QR_MAX_SIZE) {
+        memcpy(qr_mod, mods, sizeof(qr_mod));
+        qr_n = n;
+        qr_on = 1;
+    } else {
+        qr_on = 0;
+    }
+    qr_ver++;
+    pthread_mutex_unlock(&lock);
+    return 1;
+}
+
+void droid_web_redirect_clear(void) {
+    pthread_mutex_lock(&lock);
+    redirect_url[0] = 0;
+    qr_on = 0;
+    qr_ver++;
+    pthread_mutex_unlock(&lock);
 }

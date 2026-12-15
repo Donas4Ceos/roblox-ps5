@@ -640,8 +640,13 @@ int __android_log_write(int prio, const char *tag, const char *text) {
     }
     // Rate-limit noisy per-frame Lua / Roblox log floods (some experiences emit 500+ lines/s of
     // script errors, growing android.log past 50 MB in minutes). Debug log (/app0/data/debug-log)
-    // keeps every line.
-    if (!settings.debug_log && prio <= 5 && tag && tag[0] == 'R' && !strcmp(tag, "Roblox")) {
+    // keeps every line. Always exempt challenge / gamejoin / WebView diagnostic lines.
+    int keep_diag = text && (strstr(text, "challengedByGcs") || strstr(text, "gamejoin") ||
+                             strstr(text, "GenericChallenge") || strstr(text, "Challenge") ||
+                             strstr(text, "WebView") || strstr(text, "BrowserService") ||
+                             strstr(text, "DeviceIntegrity") || strstr(text, "status:403") ||
+                             strstr(text, "HttpTraceError"));
+    if (!settings.debug_log && !keep_diag && prio <= 5 && tag && tag[0] == 'R' && !strcmp(tag, "Roblox")) {
         static time_t win_sec;
         static unsigned win_cnt, dropped;
         const time_t now = time(NULL);

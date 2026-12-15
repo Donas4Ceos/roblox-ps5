@@ -1,6 +1,6 @@
 # Traspaso: Roblox x86-64 nativo en PS5 (X86Native)
 
-Documento para que otra persona o IA continúe el trabajo. Fecha: 2026-12-14. Idioma del usuario: español.
+Documento para que otra persona o IA continúe el trabajo. Fecha: 2026-12-15. Idioma del usuario: español.
 Detalle de cada prueba y arreglo, en orden: `docs/CAMBIOS-FORK.md` (secciones "Etapa 6" en adelante).
 
 ## 1. Qué es esto
@@ -45,7 +45,7 @@ Detalle de cada prueba y arreglo, en orden: `docs/CAMBIOS-FORK.md` (secciones "E
 
 1. **Compilar** en el WSL del usuario: `cd <repo> && git pull && PS5_OPENGL_PREFIX=/home/ceos/ps5/ps5-opengl-sdk/sdk-1.0.2/ps5-opengl-sdk-1.0.2/sdk bash title/build-title.sh`. Sale `dist/PPSA00000/eboot.bin` (y `/home/ceos/ps5/ps5droid/build-title/llvm-pie.elf`) y su última línea dice `==> PPSA00000 … (eboot.bin N bytes, M imports)`. Las dependencias y rutas están en `BUILD.md`; el build ya está montado en `~/ps5/` de ese WSL.
 2. **Respaldar** en la PS5 (ps5upload o FTP): renombrar `/data/homebrew/PPSA26384/eboot.bin` a `eboot.bin.<commit anterior>`, y lo mismo con `imports.txt` y `trace.txt` si existen.
-3. **Subir** el `eboot.bin` nuevo a `/data/homebrew/PPSA26384/`. También sirve `PS5=192.168.1.25 bash tools/upload.sh PPSA26384`, que manda solo lo que cambió.
+3. **Subir** el `eboot.bin` **y su `imports.txt` nuevo** (`dist/PPSA00000/imports.txt`) a `/data/homebrew/PPSA26384/` (si `imports.txt` queda desfasado, `droid_import_missing()` puede dar falsos positivos). También sirve `PS5=<IP-PS5> bash tools/upload.sh PPSA26384`, que manda solo lo que cambió.
 4. **Configurar** `tools.txt` (sección 3) si la prueba lo pide. Guardar una copia del original al lado, por ejemplo `tools.txt.synclog`.
 5. **Abrir** Roblox con ps5upload (lanzar `PPSA26384`). Si ya estaba abierto, cerrarlo antes (`games_stop`). El eboot nuevo entra al reabrir.
 6. **Esperar** 2–4 min. La ruta de prueba habitual es login → Home → place 17625359962 → teleport a 117398147513099. Si el usuario juega, no cerrar.
@@ -84,9 +84,10 @@ Detalle de cada prueba y arreglo, en orden: `docs/CAMBIOS-FORK.md` (secciones "E
 - **Sin picos de `fopen` ni freezes de Hyperion (`ca730e4` + `dfa473d` + `32487be` + `536221c`):** todo `/proc`, `/sys/*` y `build.prop` en RAM (`256 fopen`: **1,5–1,6 ms**, barrido de Hyperion en **1,6 ms** sin freeze Vulkan) + `IxpSettings.json`, `cache/videos/stats`, `cache/http/RBX*`, `frm.cfg` y `shadercachevk-*.bin` en `mc_scope` con ventana de silencio de 12 s en transiciones.
 - **Audio sin fuga de puertos (`ca730e4`)** y **vibración DualSense (`ca730e4`, solo fork)** activos.
 - **Caché de pipelines Vulkan persistente** (`cc7862e` + `3db0a17`) y sin kicks por "corrupted files" (`e35f958`).
+- **Puente `WebViewProtocol` + `AccountProtocol` (`src/rbx_webview.c`, fork main, verificado `pid 254`..`269`):** cableado real sobre `MessageBus` (`WebView.isAvailable`, `openWindow`, `mutateWindow`, `closeWindow`, `handleWindowClose` + `Account.deviceIntegrityAvailable`/`getIntegrityToken`), doble anidación `params.params` en `Navigation.navigateToFeature`, decodificación Base64 de `challenge-metadata-json`, overlay QR compacto + HTTP `:9026` y limpieza en `gameDidLeave`. Entró a *Robar un Brainrot* (`placeId: 109983668079237`) vía QR móvil + Triángulo sin errores Lua y pasó pruebas automatizadas por Remote Play (regresión `[Rivales]` + ciclo QR/cancelación en `pid 269`).
 
 **Problemas abiertos, por prioridad:**
-1. **Experiencias con reto `403 challengedByGcs` (p. ej. *Roba un Brainrot*):** en `join-game`, Roblox exige un reto de Generic Challenge Service (WebView / captcha / Play Integrity). Sin Android WebView ni Google Play Services en Hydroid, el cliente no puede mostrar/completar ese reto y queda en pantalla de carga a 60 fps.
+1. **Retos `403 challengedByGcs` 100% en PS5 sin celular (p. ej. *Roba un Brainrot*):** ya se diagnosticó que es `captchav2` (PerimeterX `PXbf8PROpW`, no Play Integrity) y el puente `WebViewProtocol` entra al juego al resolverlo con QR en celular, **pero el usuario quiere resolverlo directo en la PS5 sin usar teléfono**. En la PS5 (FW 13.20) `libSceWebBrowserDialog.sprx` no existe y el navegador nativo (`sceSystemServiceLaunchWebBrowser`, botón Cuadrado) fue rechazado en bucle por PerimeterX. Próxima evaluación: probar `rikleigh/parallax-browser` (`PPSA99207`, WPE WebKit moderno con JIT/GPU sobre RADV) para ver si pasa PerimeterX antes de decidir integrarlo.
 2. **Atasco intermitente al arrancar** (pasa en ~1 de cada 2–3 arranques; reabrir lo esquiva).
    - Login y Home bien (APP_READY ~2 s). Después de `[_UniversalAppPatch] … Stop otaPollingTimer` (~17 s), la app de Lua no avanza a `APP_READY(ExperienceDetail)` y el juego dibuja 0 frames.
    - El hilo que presenta duerme en `libroblox+0x2c38a26` (futex `WAIT_BITSET|PRIVATE`, op 137) sobre una palabra que solo sube 1 vez por segundo, despertado por un único worker (`…4f6c0`) a ritmo de reloj.
@@ -157,3 +158,8 @@ Seguir `docs/PAUTA-DOCUMENTACION.md` (dónde, con qué formato y qué decirle al
 - `rbx_idle_throttle_off()` ahora re-clampa automáticamente tras el reload de `DynamicFastVariableReloader` (~120 s).
 - `X86Native` ahora es automático (imports directos por defecto) con fallback limpio a ARM64 (`NoX86Native`/`ForceArm64`).
 - Documentado en `README.md` y enviado en https://github.com/OdobGames/roblox-ps5/pull/4.
+
+### Actualización 2026-12-15 (fork main) — Puente `WebViewProtocol` (`403 challengedByGcs`) y análisis 100% en PS5
+- **Resuelto en local:** cableado de `WebViewProtocol` + `AccountProtocol` en `MessageBus`, esquema exacto `params.params` de `RobloxHybrid` (elimina error Lua `attempt to index nil with 'urlPath'`), Base64 `challenge-metadata-json`, QR compacto esquina superior derecha + redirección `:9026`, limpieza automática en `gameDidLeave` y sincronía obligatoria de `imports.txt` (`sceSystemServiceLaunchWebBrowser` resuelto).
+- **Pruebas verificadas:** 8/8 suites ASan+UBSan en host; entrada real a *Robar un Brainrot* (`109983668079237`) vía QR móvil + Triángulo; regresión `[Rivales]` (`17625359962`) y ciclo completo QR/cancelación en *Robar un Brainrot* por Remote Play en la PS5 de pruebas (`pid 269`).
+- **Siguiente prioridad #1 (petición explícita del usuario — sin usar celular):** probar en la PS5 `rikleigh/parallax-browser` (`PPSA99207`, WPE WebKit moderno con JIT y GPU RADV) frente al captcha `PXbf8PROpW` de *Robar un Brainrot* (y opcionalmente re-probar el botón **Cuadrado** ahora que `sceSystemServiceLaunchWebBrowser` ya resuelve). Si `Parallax Browser` lo pasa con DualSense/touchpad, evaluar su integración en `roblox-ps5`.

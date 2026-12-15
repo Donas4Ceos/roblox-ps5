@@ -2589,6 +2589,56 @@ static jvalue rbx_hap_cb_state(jobject self, const jvalue *a) {
     (void)self; rbx_haptic_on_message(3, cstr(a[0].l)); return V();
 }
 
+// Roblox WebViewProtocol MessageBus RawCallback handlers & NativeGLJavaInterface overlay hooks
+extern void rbx_webview_on_message(int kind, const char *json);
+extern void rbx_webview_on_overlay(const char *arg0, const char *arg1);
+static jvalue rbx_wv_cb_avail(jobject self, const jvalue *a) {
+    (void)self;
+    (void)a;
+    static int n_logged;
+    if (n_logged < 8) {
+        n_logged++;
+        droid_log("roblox: WebView isAvailable queried -> true");
+    }
+    return L(jstr("{\"available\":true}"));
+}
+static jvalue rbx_acc_cb_devint_avail(jobject self, const jvalue *a) {
+    (void)self;
+    droid_log("roblox: AccountProtocol DeviceIntegrityAvailable queried (%.96s) -> support:false", cstr(a[0].l));
+    return L(jstr("{\"support\":false}"));
+}
+static jvalue rbx_acc_cb_devint_tok(jobject self, const jvalue *a) {
+    (void)self;
+    droid_log("roblox: AccountProtocol GetDeviceIntegrityToken queried (%.128s)", cstr(a[0].l));
+    return L(jstr("{}"));
+}
+static jvalue rbx_wv_cb_open(jobject self, const jvalue *a) {
+    (void)self; rbx_webview_on_message(1, cstr(a[0].l)); return V();
+}
+static jvalue rbx_wv_cb_mutate(jobject self, const jvalue *a) {
+    (void)self; rbx_webview_on_message(2, cstr(a[0].l)); return V();
+}
+static jvalue rbx_wv_cb_close(jobject self, const jvalue *a) {
+    (void)self; rbx_webview_on_message(3, cstr(a[0].l)); return V();
+}
+static jvalue rbx_open_native_overlay(jobject self, const jvalue *a) {
+    (void)self; rbx_webview_on_overlay(cstr(a[0].l), cstr(a[1].l)); return V();
+}
+static jvalue rbx_app_bridge_notif(jobject self, const jvalue *a) {
+    (void)self;
+    const char *k = cstr(a[0].l), *v = cstr(a[1].l);
+    static int n_logged;
+    int relevant = (strstr(k, "challenge") || strstr(k, "Challenge") ||
+                    strstr(k, "captcha") || strstr(k, "Captcha") ||
+                    strstr(k, "webview") || strstr(k, "WebView") ||
+                    strstr(k, "overlay") || strstr(k, "Overlay"));
+    if (relevant || n_logged < 16) {
+        n_logged++;
+        droid_log("roblox: onAppBridgeNotification(%.64s, %.160s)", k, v);
+    }
+    return V();
+}
+
 // ---- the trusted root certificates (HTTPS): Android's Java trust store ----------------
 // Unity's TLS asks Java for them: TrustManagerFactory -> getTrustManagers -> an
 // X509TrustManager -> getAcceptedIssuers -> each X509Certificate's getEncoded (DER).
@@ -7193,8 +7243,8 @@ static const jmeth methods[] = {
     { NULL, "getWebViewUserAgent", "()V", rb_void },
     { "com/roblox/engine/jni/NativeGLJavaInterface", "listenToMotionEvents", "(Ljava/lang/String;)V", rb_void },
     { NULL, "listenToMotionEvents", "(Ljava/lang/String;)V", rb_void },
-    { "com/roblox/engine/jni/NativeGLJavaInterface", "onAppBridgeNotification", "(Ljava/lang/String;Ljava/lang/String;)V", rb_void },
-    { NULL, "onAppBridgeNotification", "(Ljava/lang/String;Ljava/lang/String;)V", rb_void },
+    { "com/roblox/engine/jni/NativeGLJavaInterface", "onAppBridgeNotification", "(Ljava/lang/String;Ljava/lang/String;)V", rbx_app_bridge_notif },
+    { NULL, "onAppBridgeNotification", "(Ljava/lang/String;Ljava/lang/String;)V", rbx_app_bridge_notif },
     { "com/roblox/engine/jni/NativeGLJavaInterface", "onAppShellReloadNeeded", "()V", rb_void },
     { NULL, "onAppShellReloadNeeded", "()V", rb_void },
     { "com/roblox/engine/jni/NativeGLJavaInterface", "onDataModelNotificationCallback", "(Ljava/lang/String;Ljava/lang/String;)V", rb_void },
@@ -7203,8 +7253,8 @@ static const jmeth methods[] = {
     { NULL, "onExtendedAnalyticsRecvCallback", "([BI)V", rb_void },
     { "com/roblox/engine/jni/NativeGLJavaInterface", "onVrSessionStateUpdate", "(I)V", rb_void },
     { NULL, "onVrSessionStateUpdate", "(I)V", rb_void },
-    { "com/roblox/engine/jni/NativeGLJavaInterface", "openNativeOverlay", "(Ljava/lang/String;Ljava/lang/String;)V", rb_void },
-    { NULL, "openNativeOverlay", "(Ljava/lang/String;Ljava/lang/String;)V", rb_void },
+    { "com/roblox/engine/jni/NativeGLJavaInterface", "openNativeOverlay", "(Ljava/lang/String;Ljava/lang/String;)V", rbx_open_native_overlay },
+    { NULL, "openNativeOverlay", "(Ljava/lang/String;Ljava/lang/String;)V", rbx_open_native_overlay },
     { "com/roblox/engine/jni/NativeGLJavaInterface", "promptNativePurchase", "(JLjava/lang/String;)V", rb_void },
     { NULL, "promptNativePurchase", "(JLjava/lang/String;)V", rb_void },
     { "com/roblox/engine/jni/NativeGLJavaInterface", "promptNativePurchase", "(JLjava/lang/String;Ljava/lang/String;)V", rb_void },
@@ -7707,6 +7757,12 @@ static const jmeth methods[] = {
     { "com/roblox/ps5/HapticMotorsCb", "run", "(Ljava/lang/String;)V", rbx_hap_cb_motors },
     { "com/roblox/ps5/HapticSingletonCb", "run", "(Ljava/lang/String;)V", rbx_hap_cb_singleton },
     { "com/roblox/ps5/HapticStateCb", "run", "(Ljava/lang/String;)V", rbx_hap_cb_state },
+    { "com/roblox/ps5/WebViewAvailCb", "run", "(Ljava/lang/String;)Ljava/lang/String;", rbx_wv_cb_avail },
+    { "com/roblox/ps5/WebViewOpenCb", "run", "(Ljava/lang/String;)V", rbx_wv_cb_open },
+    { "com/roblox/ps5/WebViewMutateCb", "run", "(Ljava/lang/String;)V", rbx_wv_cb_mutate },
+    { "com/roblox/ps5/WebViewCloseCb", "run", "(Ljava/lang/String;)V", rbx_wv_cb_close },
+    { "com/roblox/ps5/AccountDevIntAvailCb", "run", "(Ljava/lang/String;)Ljava/lang/String;", rbx_acc_cb_devint_avail },
+    { "com/roblox/ps5/AccountDevIntTokCb", "run", "(Ljava/lang/String;)Ljava/lang/String;", rbx_acc_cb_devint_tok },
     // C#'s AndroidJavaObject calls these on "java/lang/Object" with Object signatures: any class
     { NULL, "getInstallSourceInfo", "(Ljava/lang/String;)Ljava/lang/Object;", install_source },
     { NULL, "getApkContentsSigners", "()[Landroid/content/pm/Signature;", signers },

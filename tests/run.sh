@@ -45,6 +45,9 @@ build test_guest_sort "$repo/tests/test_guest_sort.c"
 build test_ramdb_atomic "$repo/tests/test_ramdb_atomic.c" "$repo/src/ramdb_atomic.c"
 "$work/test_ramdb_atomic"
 
+build test_rbx_webview "$repo/tests/test_rbx_webview.c" "$repo/src/rbx_webview.c"
+"$work/test_rbx_webview"
+
 if [ "$(uname -m)" = x86_64 ]; then
     build test_x86_imports -pthread "$repo/tests/test_x86_imports.c"
     "$work/test_x86_imports"
