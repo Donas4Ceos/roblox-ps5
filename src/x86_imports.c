@@ -157,18 +157,30 @@ static void *x_signal(int sig, void *handler) {
 static so_module *x86_mod; // the x86-64 library being loaded / run (X86Probe)
 
 // ---- the library's other system calls: each "syscall" a trap, served here -------------------------
-// Besides the gettid / getpid above, libroblox (2.749.1427 x86_64) has 16 syscall instructions of its
-// own, found with a disassembler: its futex (wait / wake), and an obfuscated check whose numbers are
-// computed (openat, read, close...). They went straight to the console's kernel, where Linux's numbers
-// are other calls (202 futex = __sysctl, 0 read = the indirect syscall, so read(1) = exit(1)): the
-// render thread waited on our futex forever while the wake went to the kernel (stage 17's STALL dump),
-// and the silent ends of stages 12-16. Each one (checked: 0f 05 there) becomes ud2 (0f 0b); SIGILL there
-// takes rax as x86-64's number, rdi rsi rdx r10 r8 r9 as its arguments, serves it as the ARM side's raw
-// calls are (arm_linux_syscall, Linux's -errno back in rax) and goes on after it.
-static const uint32_t rbx_syscall_sites[] = {
-    0x2bc48bb, 0x2bc48de, 0x2bc4aad, 0x2bc4afc, 0x2bc4b26, 0x2bc4bab, 0x2bc5039, 0x64468c5,
-    0x6446940, 0x64469ea, 0x64478d6, 0x64479c1, 0x6447a98, 0x6447b38, 0x64486a3, 0x644905b,
-};
+// Besides the gettid / getpid above, libroblox x86_64 has raw syscall instructions of its own:
+// futex (wait / wake), and an obfuscated check whose numbers are computed (openat, read, close...).
+// Left unpatched, they go straight to the PS5 FreeBSD kernel where Linux's numbers are different
+// calls (202 futex = __sysctl, 0 read = indirect syscall -> read(1) = exit(1), causing a silent
+// exit ~60 s in). Find them dynamically across Roblox builds: each of these sites sets Linux
+// x86-64 syscall args 4, 5, 6 (r10, r8, r9) with three 3-byte instructions (xor r8d/r9d/r10d or
+// mov r64, r8/r9/r10 in any order) immediately before `syscall` (0f 05). Replacing 0f 05 with
+// ud2 (0f 0b) traps into SIGILL, which serves rax/rdi..r9 via arm_linux_syscall and resumes at rip+2.
+static int x86_is_sysarg_setup(const uint8_t *ins) {
+    // 45 31 c0/c9/d2: xor r8d/r9d/r10d, r8d/r9d/r10d
+    if (ins[0] == 0x45 && ins[1] == 0x31) {
+        if (ins[2] == 0xc0) return 1; // r8
+        if (ins[2] == 0xc9) return 2; // r9
+        if (ins[2] == 0xd2) return 4; // r10
+    }
+    // (49|4d) 89 (c0..ff): mov r64, r8/r9/r10 (low 3 bits of modrm select dst: 0=r8, 1=r9, 2=r10)
+    if ((ins[0] == 0x49 || ins[0] == 0x4d) && ins[1] == 0x89 && (ins[2] & 0xc0) == 0xc0) {
+        const uint8_t dst = ins[2] & 0x07;
+        if (dst == 0) return 1; // r8
+        if (dst == 1) return 2; // r9
+        if (dst == 2) return 4; // r10
+    }
+    return 0;
+}
 #define X86_TRAPS 64
 static uint64_t x86_traps[X86_TRAPS];
 static int x86_trap_n;
@@ -835,14 +847,21 @@ static void x86_fixup(uint8_t *base, uint64_t lo, const void *phdrs, int phnum, 
             fs0 += fs0_fix(base + (ph[i].vaddr - lo), ph[i].filesz, slack, slack_len, &used);
     droid_log("x86: %d reads of %%fs:0 (bionic's thread pointer, the allocator's thread id) turned into calls", fs0);
     int traps = 0;
-    for (size_t i = 0; i < sizeof rbx_syscall_sites / sizeof rbx_syscall_sites[0]; i++) {
-        const uint64_t v = rbx_syscall_sites[i];
-        for (int j = 0; j < phnum; j++)
-            if (ph[j].type == 1 && (ph[j].flags & 1) && v >= ph[j].vaddr && v + 2 <= ph[j].vaddr + ph[j].filesz)
-                traps += x86_trap_syscall(base + (v - lo));
+    for (int i = 0; i < phnum; i++) {
+        if (ph[i].type != 1 || !(ph[i].flags & 1)) continue; // PT_LOAD, executable
+        uint8_t *c = base + (ph[i].vaddr - lo);
+        for (uint64_t k = 9; k + 2 <= ph[i].filesz; k++) {
+            if (c[k] != 0x0f || c[k + 1] != 0x05) continue;
+            const int mask = x86_is_sysarg_setup(c + k - 9) |
+                             x86_is_sysarg_setup(c + k - 6) |
+                             x86_is_sysarg_setup(c + k - 3);
+            if (mask == 7) { // all three of r8, r9, r10 set immediately before syscall
+                traps += x86_trap_syscall(c + k);
+                k += 1;
+            }
+        }
     }
-    droid_log("x86: %d of its other syscall instructions made traps served here (of %zu known sites; 0 = another build)", traps,
-              sizeof rbx_syscall_sites / sizeof rbx_syscall_sites[0]);
+    droid_log("x86: %d of its other syscall instructions made traps served here (scanned dynamically)", traps);
 }
 
 // ---- crash diagnosis: every function import through a stub that notes it in a ring -------------
