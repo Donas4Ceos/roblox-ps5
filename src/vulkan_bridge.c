@@ -216,6 +216,17 @@ static void show_device(VkPhysicalDeviceProperties *p) {
                   p->vendorID, VK_API_VERSION_MAJOR(p->apiVersion), VK_API_VERSION_MINOR(p->apiVersion),
                   VK_API_VERSION_PATCH(p->apiVersion));
     if (p->deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) p->deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    static int is_rbx = -1;
+    if (is_rbx < 0) {
+        int droid_game_in(const char *list); // game_settings.c
+        is_rbx = droid_game_in("com.roblox.") != 0;
+    }
+    if (is_rbx) {
+        // Keep PS5's real AMD GPU identity for Roblox (no EAC) so it doesn't apply Mali's
+        // 160 MiB varying/vertex buffer limits (0x13B5) or low-end mobile caps.
+        p->apiVersion = (uint32_t)((1u << 22) | (1u << 12)); // 1.1.0 (tested Vulkan path)
+        return;
+    }
     // The GPU the rest of the identity names: ro.hardware.vulkan=mali, ro.soc.manufacturer=
     // Mediatek, ro.product.model=24049RN28L (a Redmi). ARM's Mali vendor id, not Qualcomm's.
     p->vendorID = 0x13B5;                              // ARM
@@ -1491,6 +1502,16 @@ static VkResult VKAPI_CALL b_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR
         // settings.txt cores=1 (Roblox renders and steps its game on a thread no name tells apart)
         void thread_place_role_if_free(int role, const char *why); // thread_place.c
         thread_place_role_if_free(1, "the thread presenting the game's frames (Vulkan)");
+    }
+    { // a freeze, measured: the game presenting again after half a second or more without a frame
+        static double last_present;
+        static int gaps_told;
+        const double now = pace_now();
+        if (last_present > 0 && now - last_present > 0.5 && gaps_told < 400) {
+            gaps_told++;
+            droid_log("vulkan: the game presented again after %.2f s without a frame", now - last_present);
+        }
+        last_present = now;
     }
     pace_frame();
     VkResult r;

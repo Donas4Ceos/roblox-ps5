@@ -22,6 +22,7 @@
 #include <wchar.h>
 
 #include "game_settings.h"
+#include "rbx_cache.h"
 #include "unity_patch.h"
 #include "arm_cpu.h"
 #include "android_shim.h"
@@ -210,7 +211,7 @@ static int vfile_stat(const char *abs_path, struct stat *s) { // 1: one of them 
 int mc_stat(const char *path, int64_t *size); // bionic_shim.c
 static int mc_stat_linux(const char *path, struct stat *s) {
     int64_t size = 0;
-    if (!mc_stat(path, &size)) return 0;
+    if (!mc_stat(path, &size)) return rbx_cache_stat(path, s);
     memset(s, 0, sizeof(*s));
     s->st_mode = S_IFREG | 0644;
     s->st_nlink = 1;
@@ -226,6 +227,7 @@ static void dict_note(const char *what, const char *path, int r, long long size)
     static int told;
     if (path && (strstr(path, ".dict") || strstr(path, "shared_compression")) && told++ < 40) droid_log("dict: %s(%s) -> %d (errno %d, size %lld)", what, path, r, r ? errno : 0, size);
 }
+static int ul_pending(const char *p);
 static int l_stat(const char *path, linux_stat *out) {
     int p = proc_stat(path, out);
     if (p) return p > 0 ? 0 : -1;
@@ -238,6 +240,7 @@ static int l_stat(const char *path, linux_stat *out) {
         to_linux_stat(&s, out);
         return 0;
     }
+    if (ul_pending(path)) { errno = ENOENT; return -1; }
     double t0 = fs_now();
     int ct = cache_fs_begin("stat", path);
     int r = stat(path, &s);
@@ -272,6 +275,7 @@ static int l_lstat(const char *path, linux_stat *out) {
         to_linux_stat(&s, out);
         return 0;
     }
+    if (ul_pending(path)) { errno = ENOENT; return -1; }
     double t0 = fs_now();
     int ct = cache_fs_begin("lstat", path);
     int r = lstat(path, &s);
@@ -632,11 +636,22 @@ static int mem_live(void) { // Unreal's and miHoYo's games: the console's real n
     return (droid_quirks & (QUIRK_UNREAL | QUIRK_MIHOYO)) != 0;
 }
 static size_t proc_meminfo(char *out, size_t cap) {
-    if (!mem_live())
+    if (!mem_live()) {
+        static int is_rbx = -1;
+        if (is_rbx < 0) {
+            int droid_game_in(const char *list); // game_settings.c
+            is_rbx = droid_game_in("com.roblox.") != 0;
+        }
+        if (is_rbx)
+            return (size_t)snprintf(out, cap,
+                                    "MemTotal:       12582912 kB\nMemFree:         8388608 kB\nMemAvailable:    9437184 kB\n"
+                                    "Buffers:               0 kB\nCached:          1048576 kB\nSwapCached:            0 kB\n"
+                                    "SwapTotal:             0 kB\nSwapFree:              0 kB\n");
         return (size_t)snprintf(out, cap,
                                 "MemTotal:        8388608 kB\nMemFree:         4194304 kB\nMemAvailable:    6291456 kB\n"
                                 "Buffers:               0 kB\nCached:          1048576 kB\nSwapCached:            0 kB\n"
                                 "SwapTotal:             0 kB\nSwapFree:              0 kB\n");
+    }
     void droid_mem_totals(size_t *total, size_t *avail); // guest_heap.c
     size_t total = 0, avail = 0;
     droid_mem_totals(&total, &avail);
@@ -1280,7 +1295,11 @@ int droid_proc_open(const char *path) {
                 if (!pc[slot].key) {
                     pc[slot].key = strdup(path);
                     pc[slot].path = malloc(256);
-                    snprintf(pc[slot].path, 256, APP0 "/data/p%dn%d", getpid(), __atomic_add_fetch(&seq, 1, 0));
+                    // Keep the same seekable files and independent offsets. On external
+                    // installs avoid reopening /app0 hundreds of times per second.
+                    const char *dir = droid_game_in("com.roblox.") && !strncmp(game_data_dir, "/data/android-fast/", 19)
+                                      ? game_data_dir : APP0 "/data";
+                    snprintf(pc[slot].path, 256, "%s/p%dn%d", dir, getpid(), __atomic_add_fetch(&seq, 1, 0));
                 }
                 if (pc[slot].last && pc[slot].last_n == n && !memcmp(pc[slot].last, text, n)) {
                     if (pc[slot].pool_n > 0) {
@@ -1392,6 +1411,7 @@ static int l_open(const char *path, int flags, int mode) {
     dict_note("open (asked)", path, 0, flags);
     clock_gettime(CLOCK_MONOTONIC, &t0);
     path = droid_abs(path, ab, sizeof(ab));
+    if (flags & (3 | 0100 | 01000)) rbx_cache_forget(path);
     if (flags & 0100) { // O_CREAT (Linux): a cache entry made again - its queued delete off
         void droid_unlink_later_cancel(const char *p);
         droid_unlink_later_cancel(path);
@@ -1465,7 +1485,12 @@ static int l_open(const char *path, int flags, int mode) {
         const char *disk = droid_real_path(path, real, sizeof(real));
         char fastp[600];
         if ((flags & 3) == 0 && !(flags & 0100 /* O_CREAT */)) disk = droid_fast_read_path(disk, fastp, sizeof(fastp));
-        fd = open(disk, hflags, mode | 0666); // (0666: hydroid-apps' write service, another process, writes it too)
+        uint64_t ticket = 0;
+        fd = (flags & (3 | 0100 | 01000 | 0200000)) ? -1 : rbx_cache_fd(disk, &ticket);
+        if (fd < 0) {
+            fd = open(disk, hflags, mode | 0666);
+            if (fd >= 0 && ticket) rbx_cache_fill(disk, fd, ticket);
+        }
         const size_t own = !strncmp(disk, "/data/homebrew/HYDROID-", 23) ? 23 : !strncmp(disk, APP0 "/data/", sizeof(APP0 "/data/") - 1) ? sizeof(APP0 "/data/") - 1 : 0;
         if (fd < 0 && errno == ENOENT && (hflags & O_CREAT) && own) {
             // a new file in a folder not there (yet): its folders made, as the game's own folder
@@ -1545,8 +1570,16 @@ static long l_sysconf(int name) {
     case 0x06: return 100;                            // _SC_CLK_TCK
     case 0x27: case 0x28: return droid_page_size();   // _SC_PAGESIZE, _SC_PAGE_SIZE
     case 0x60: case 0x61: return droid_game_cpus();    // _SC_NPROCESSORS_CONF / _ONLN
-    case 0x62: return (7866312LL * 1024) / 4096;       // _SC_PHYS_PAGES: the Redmi's MemTotal, 7866312 kB
-    case 0x63: return (3613176LL * 1024) / 4096;       // _SC_AVPHYS_PAGES: the Redmi's MemAvailable, 3613176 kB
+    case 0x62: {
+        static int is_rbx = -1;
+        if (is_rbx < 0) { int droid_game_in(const char *); is_rbx = droid_game_in("com.roblox.") != 0; }
+        return is_rbx ? (12582912LL * 1024) / 4096 : (7866312LL * 1024) / 4096; // _SC_PHYS_PAGES
+    }
+    case 0x63: {
+        static int is_rbx = -1;
+        if (is_rbx < 0) { int droid_game_in(const char *); is_rbx = droid_game_in("com.roblox.") != 0; }
+        return is_rbx ? (9437184LL * 1024) / 4096 : (3613176LL * 1024) / 4096;  // _SC_AVPHYS_PAGES
+    }
     }
     static unsigned char warned[256];
     if (name >= 0 && name < 256 && !warned[name]++) droid_log("sysconf(%#x) not known", name);
@@ -2176,6 +2209,17 @@ static int unlink_later(const char *p) {
     if (k == 1 || k % 500 == 0) droid_log("files: %ld of the game's cache entries deleted off its threads (queue %d)", k, ul_n);
     return 1;
 }
+// 1: path is already queued for background unlink (so stat/lstat see ENOENT immediately)
+static int ul_pending(const char *p) {
+    if (!__atomic_load_n(&ul_started, __ATOMIC_ACQUIRE) || !p || !strstr(p, "/cache/")) return 0;
+    int hit = 0;
+    pthread_mutex_lock(&ul_lock);
+    if (ul_busy && !strcmp(ul_busy, p)) hit = 1;
+    for (int i = 0; !hit && i < ul_n; i++)
+        if (!strcmp(ul_q[i], p)) hit = 1;
+    pthread_mutex_unlock(&ul_lock);
+    return hit;
+}
 // the path is being made again: no queued delete may touch it from now on
 void droid_unlink_later_cancel(const char *p) {
     if (!ul_started || !p) return;
@@ -2194,6 +2238,7 @@ void droid_unlink_later_cancel(const char *p) {
 
 static int l_unlink(const char *p) {
     DATA_ABS(p, b1);
+    rbx_cache_forget(p);
     int mc = mc_forget(b1); // (su cache de ruido: los bytes estaban en memoria, no en el disco)
     if (mc) return 0;
     if (unlink_later(p)) return 0;
@@ -2207,6 +2252,7 @@ static int l_unlink(const char *p) {
 }
 static int l_remove(const char *p) {
     DATA_ABS(p, b1);
+    rbx_cache_forget(p);
     if (mc_forget(b1)) return 0; // (su cache de ruido: en memoria)
     if (unlink_later(p)) return 0; // (a cache entry: deleted off the game's thread, above)
     int r = remove(p);
@@ -2229,7 +2275,7 @@ static int l_access(const char *p, int m) {
     return r;
 }
 static int l_chmod(const char *p, int m) { ABS(p, b1); return chmod(p, (mode_t)m); }
-static int l_truncate(const char *p, long len) { ABS(p, b1); return truncate(p, len); }
+static int l_truncate(const char *p, long len) { ABS(p, b1); rbx_cache_forget(p); return truncate(p, len); }
 // a move the console refused: a folder made again, its files moved one by one (copied when
 // even that is refused), the old one removed
 static int copy_file(const char *a, const char *b) {
@@ -2279,6 +2325,8 @@ static int l_rename_data(const char *a, const char *b);
 static int l_rename(const char *a, const char *b) { // the big files' copies follow (big_files.c)
     DATA_ABS(a, b1);
     DATA_ABS(b, b2);
+    rbx_cache_forget(a);
+    rbx_cache_forget(b);
     droid_unlink_later_cancel(b); // (a cache entry made again: its queued delete off)
     { // a download file in memory: renamed there, to the disk behind the game (bionic_shim.c)
         int mc_rename(const char *from, const char *to);

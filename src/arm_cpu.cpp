@@ -2422,6 +2422,7 @@ extern "C" int arm_depth(void) { return ts.depth; }
 
 // One line per ARM thread: inside which PS5 function (blocked?) or running ARM
 // code, called from where, and how many calls it made since the last report.
+extern "C" volatile int arm_report_deep = 0; // android_shim.c: longer stacks while a leave is sampled
 extern "C" void arm_threads_report(void) {
     static std::uint64_t last_calls[MAX_THREAD_INFO];
     const int n = std::min(thread_info_count.load(), MAX_THREAD_INFO);
@@ -2491,7 +2492,7 @@ extern "C" void arm_threads_report(void) {
              !std::strcmp(call, "pthread_cond_timedwait") || !std::strcmp(call, "futex") || !std::strcmp(call, "read") ||
              !std::strcmp(call, "syscall"))) {
             int shown = 0;
-            const int main_thread = role && !std::strcmp(role, "UnityMain");
+            const int main_thread = (role && !std::strcmp(role, "UnityMain")) || arm_report_deep;
             const int most = main_thread ? 24 : 8, span = main_thread ? 16384 : 4096;
             for (int off = 0; off < span && shown < most; off += 8) {
                 std::uint64_t v = *reinterpret_cast<const std::uint64_t *>(t.sp.load() + off);
@@ -3445,11 +3446,22 @@ static void warm_start_save() {
 }
 extern "C" void arm_warm_flush(void) { if (warm_start_on()) warm_start_save(); if (warm_on() == 1) warm_save(); }
 static void *warm_save_thread(void *) {
-    // Unreal never calls arm_translate_report (that saved these); write them every 10 s instead
+    // Unreal never calls arm_translate_report (that saved these); write them every 10 s instead.
+    // On Roblox (external /app0 install), avoid writing warm_blocks.txt every 10 s for tiny counts.
+    const bool rbx = droid_game_in("com.roblox.") != 0;
+    int ticks = 0;
     for (;;) {
         struct timespec ts = { 10, 0 };
         nanosleep(&ts, nullptr);
-        if (warm_start_on()) warm_start_save();
+        ticks++;
+        if (warm_start_on()) {
+            bool do_save = !rbx || (ticks % 6 == 0);
+            if (!do_save) {
+                std::lock_guard<std::mutex> g(ws_m);
+                do_save = ws_new.size() >= 256;
+            }
+            if (do_save) warm_start_save();
+        }
         if (warm_on() == 1) warm_save();
     }
     return nullptr;

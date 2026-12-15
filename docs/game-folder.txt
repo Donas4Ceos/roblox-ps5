@@ -1,5 +1,5 @@
-Pon tu XAPK (o APK) de Roblox para Android, arm64, en /data/hydroid/games/ - no aqui:
-esta carpeta se reemplaza cuando la app se actualiza.
+Al abrir la app, si falta Roblox, se descarga la version 2.748.1527 de APKPure.
+Para instalar o actualizar a mano, pon tu XAPK o APK arm64 en /data/hydroid/games/.
 
-Put your Android Roblox XAPK (or APK), arm64, in /data/hydroid/games/ - not here:
-this folder is replaced when the app is updated.
+When Roblox is missing, the app downloads version 2.748.1527 from APKPure at launch.
+For manual installs or updates, put your arm64 XAPK or APK in /data/hydroid/games/.
