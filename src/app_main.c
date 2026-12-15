@@ -1554,8 +1554,14 @@ static int prepare_apk(const char *file) {
         }
     }
     // the libraries out now (arm_module_load finds them there, same size: not again)
+    // Skip upfront ARM64 extraction when Roblox will run natively via X86Native (saves ~118 MB
+    // of disk writes; arm_modules_init still extracts on-demand if x86-64 ever falls back).
+    int x86_has_roblox_lib(const char *games_dir, const char *pkg);
+    const int skip_arm_extract = !strcmp(package, "com.roblox.client") &&
+                                 !droid_tool("NoX86Native") && !droid_tool("ForceArm64") &&
+                                 x86_has_roblox_lib("/data/hydroid/games", "com.roblox.client");
     name_list libs = { .n = 0 };
-    apk_each("lib/arm64-v8a/", collect_lib, &libs);
+    if (!skip_arm_extract) apk_each("lib/arm64-v8a/", collect_lib, &libs);
     // cocos2d-x games draw with OpenGL ES: on ANGLE when the renderer setting is Auto (decided
     // here, before their libraries load and look their GL functions up)
     extern int droid_angle_auto; // gles_bridge.c
@@ -1806,15 +1812,16 @@ static void run_apk(const char *file) {
         say(0, "arm: exact atomics (the exclusive monitor) for this game");
     }
     if (!droid_tool("NoX86Native") && !droid_tool("ForceArm64") && droid_game_in("com.roblox.")) {
-        // Opt-in only (tools.txt "X86Native [path] [trace]"): Roblox's native x86_64 library, taken
-        // from a config.x86_64 split or /data/hydroid/x86/libroblox.so. Its raw system call sites are
-        // known for one Roblox build only (x86_imports.c: rbx_syscall_sites), so it is never chosen
-        // by itself; the ARM64 path (dynarmic) below is the default. Without the library: ARM64.
+        // Default on PS5 for Roblox: native x86_64 libroblox.so from config.x86_64 split (with
+        // version-independent dynamic syscall scanning in x86_imports.c). Falls back to ARM64
+        // (dynarmic) automatically if the x86_64 library is unavailable or NoX86Native is set.
         so_module *x86_native_load(void);
         const int prev_arm = droid_arm_game;
         droid_arm_game = 0;
         so_module *m = x86_native_load();
         if (m) {
+            void x86_cleanup_arm64(const char *games_dir, const char *pkg, const char *game_dir, const char *active_base);
+            x86_cleanup_arm64("/data/hydroid/games", package, game_dir, base_path);
             note_engine("GameActivity x86-64");
             pad_open();
             say(1, "Android: Roblox natively (x86-64)");
@@ -2333,13 +2340,24 @@ static int single_game_pick(lib_game *g) {
     // its folder) leaves alone: /data/hydroid/games - where a user puts the APK / XAPK they own
     static const char *const folders[2] = { APP0 "/game", "/data/hydroid/games" };
     mkdir("/data/hydroid", 0777);
+    mkdir("/data/hydroid/games", 0777);
     const int roblox = !strcmp(pkg, "com.roblox.client");
     int attempted = 0;
-    // A new version of the game only when the one here stopped working: the game said so in its log
-    // (android_shim.c) or the player asked in the Quick menu - a request in UPDATE_MARKER. Without one:
-    // nothing, no network. Each APK checked (signed by the game's own certificate); anything wrong and
-    // the game stays as it was (game_update.h).
+    // A new version of the game when the one here stopped working, when the player asked in the
+    // Quick menu, or on first boot / upgrade from an ARM64-only install without config.x86_64.
+    // Each APK is checked against Roblox's signing certificate; if anything fails, the current
+    // version stays as it was (game_update.h).
     update_want_x86 = !droid_tool("NoX86Native") && !droid_tool("ForceArm64");
+    if (roblox && update_want_x86) {
+        int x86_has_roblox_lib(const char *games_dir, const char *pkg);
+        char upd_repo[200];
+        if (!x86_has_roblox_lib("/data/hydroid/games", pkg) &&
+            update_state("/data/hydroid/update.txt", upd_repo, sizeof(upd_repo)) != 0 &&
+            !update_requested(UPDATE_MARKER)) {
+            say(0, "X86Native: no x86_64 Roblox library yet -> requesting verified x86_64 download");
+            update_request(UPDATE_MARKER, "x86native-migrate");
+        }
+    }
     if (update_with_screen(pkg)) say(1, "New version of the game in");
     for (int k = 0; k < 2; k++) {
         const int n = library_scan_in(folders[k], games, LIB_MAX);
