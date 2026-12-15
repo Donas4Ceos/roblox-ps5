@@ -1563,6 +1563,8 @@ static void *x86_frame_watch(void *arg) {
         }
         extern volatile int droid_fx_diag; // arm_imports.c: global futex-stat mutex only during a real stall (>=3 s)
         droid_fx_diag = gap >= heavy_gap;
+        static int dumped;
+        if (gap < 0.5) dumped = 0; // frames resumed: allow a fresh trace.txt dump on a later real stall
         if (gap < warn_gap || now - told_at < 2.0) continue;
         told_at = now;
         const uint32_t l = vk_last_cmd;
@@ -1578,12 +1580,16 @@ static void *x86_frame_watch(void *arg) {
                 droid_futex_report();
             }
         }
-        static int dumped;
-        if (!dumped++) { // where each x86 thread is, to trace.txt (STALL lines)
+        const double dump_at = diag_all ? heavy_gap : (dumped == 0 ? 10.0 : 20.0);
+        if (dumped < 2 && gap >= dump_at) { // real stall (>=10 s, then >=20 s): dump live stacks to trace.txt
+            dumped++;
             void x86_dump_threads(pthread_t mark, void (*out)(const char *line, int n)); // x86_imports.c
             void droid_trace_write(const char *line, int n);                            // arm_cpu.cpp
+            char hdr[96];
+            int hn = snprintf(hdr, sizeof hdr, "STALL --- no present for %.1f s (dump #%d) ---\n", gap, dumped);
+            if (hn > 0) droid_trace_write(hdr, hn);
             x86_dump_threads(x86_present_thread, droid_trace_write);
-            droid_log("vulkan: each x86 thread's place written to trace.txt (STALL lines)");
+            droid_log("vulkan: each x86 thread's place written to trace.txt (STALL #%d, %.1f s)", dumped, gap);
         }
         if (probe && idle_queue) {
             VkResult r;

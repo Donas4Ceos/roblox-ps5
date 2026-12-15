@@ -48,6 +48,31 @@ int gameactivity_detect(so_module *mod) {
 
 // Roblox: the APK's assets/ unpacked into a folder (its Activity does: uk.c, getDir("assets")), once
 static char rbx_assets[400];
+static void (*rbx_init_params)(void *, void *, void *); // MainGameActivity.nativeAppBridgeSetInitParams
+static void *rbx_init_cls;
+static volatile int rbx_engine_up;
+void rbx_engine_created(void) { rbx_engine_up = 1; } // android_shim.c: Roblox's "Create a new NativeEngine" line
+// The Lua app turns on RunService's idle throttle (setThrottleFramerateEnabled): RenderingThrottleDelayInMS
+// after the last input, Roblox draws one frame a second. No flag sets that variable (0 ms: throttled from
+// the start), so the Home drew at 1 fps until the pad was touched (2026-12-14). A console on mains power
+// has no battery to save: the delay at its most. shortcut: the variable's place in 2.749.1427's
+// libroblox.so, checked by the name stored next to it (another version: left alone); find it by that
+// name's relocation if the APK changes often.
+static void rbx_idle_throttle_off(void) {
+    static int done;
+    if (done || !rbx_init_params) return;
+    const char *lib = (const char *)rbx_init_params - 0x2cdb410; // nativeAppBridgeSetInitParams' offset
+    const char *const *name = (const char *const *)(lib + 0x715ee68);
+    volatile int *delay = (volatile int *)(lib + 0x715ee60);
+    done = 1;
+    extern const char *droid_version_name; // app_main.c: the APK's versionName
+    if (!droid_version_name || strcmp(droid_version_name, "2.749.1427") != 0 || strcmp(*name, "RenderingThrottleDelayInMS") != 0) {
+        droid_log("roblox: idle throttle left as it is (another libroblox.so)");
+        return;
+    }
+    *delay = 0x7fffffff;
+    droid_log("roblox: idle throttle off (RenderingThrottleDelayInMS was 0, now %d)", *delay);
+}
 // what the app gives the library as its asset path: getDir("assets")/content (uk.c: path.resolve("content").toRealPath()).
 // The library takes its parent as the folder of the whole unpacked assets/ (it looks for <parent>/android)
 static char rbx_content[420];
@@ -230,7 +255,12 @@ void droid_game_going_away(void) {
     droid_log("gameactivity: the game told it goes away (focus lost%s%s): 2 s for it to save", on_pause ? ", paused" : "",
               on_stop ? ", stopped" : "");
     droid_log_flush();
-    usleep(2000000);
+    usleep(250000);
+    { void droid_ramdb_flush(void); droid_ramdb_flush(); }
+    droid_log_flush();
+    usleep(1500000);
+    { void droid_ramdb_flush(void); droid_ramdb_flush(); }
+    droid_log_flush();
 }
 
 // the ARM address behind a registered native (our trampoline: mov r10, <guest>; mov r11, ...)
@@ -1422,7 +1452,15 @@ static char *rbx_client_settings(void) {
             // FFlagEnableSeamlessForceOTAUpdate2 "False" prevents launchUGCGame(stage:LuaApp) from calling
             // pauseLuaAppAndDestroyIfNeeded(destroySurfaceView=true) on the 2nd game, which tore down the
             // Vulkan RenderView/device (76 s shadercachevk write + RenderJob stall after recreating RenderView[2]).
-            const char *over = "{\"FFlagSlowDownRendering\":\"False\",\"FLogUserInputProfile\":\"0\",\"FFlagEnableSeamlessForceOTAUpdate2\":\"False\"}";
+            // tools.txt "RbxSurfaceLog": SurfaceController's own messages (its RenderJob's startup throttle on and off)
+            // tools.txt "RbxCodegenLog": Luau's native codegen messages; "RbxCodegenAll": every script compiled
+            // to native code (tried for the Home at 1 fps, 2026-12-14: no effect, that was the idle throttle)
+            char over[600];
+            snprintf(over, sizeof(over), "{\"FFlagSlowDownRendering\":\"False\",\"FLogUserInputProfile\":\"0\","
+                     "\"FFlagEnableSeamlessForceOTAUpdate2\":\"False\"%s%s%s}",
+                     droid_tool("RbxSurfaceLog") ? ",\"FLogSurfaceController\":\"7\",\"FLogSurfaceControllerDebug\":\"7\",\"FLogNativeEngine\":\"7\"" : "",
+                     droid_tool("RbxCodegenLog") || droid_tool("RbxCodegenAll") ? ",\"FLogLuauRuntimeCodegen\":\"7\"" : "",
+                     droid_tool("RbxCodegenAll") ? ",\"FFlagDebugLuauCodegenAll\":\"True\",\"DFFlagDebugLuauCodegenAll\":\"True\"" : "");
             droid_log("roblox: %s written (%s)", path,
                       rbx_settings_write_atomic(path, over, strlen(over)) == 0 ? "ok" : "FAILED");
         }
@@ -1954,8 +1992,7 @@ void gameactivity_run(so_module *mod, void (*poll)(void (*)(const droid_input_ev
             if (set_device) set_device(env, ncls, java_rbx_device_params());
             droid_log("roblox: nativeSetDeviceInfo done");
         }
-        if (init_params) init_params(env, cls, strdup("com/roblox/engine/jni/autovalue/InitParams"));
-        droid_log("roblox: nativeAppBridgeSetInitParams done");
+        rbx_init_params = init_params, rbx_init_cls = cls; // (sent once its NativeEngine exists: below)
     }
     void *assets = strdup("android/content/res/AssetManager");
     void *options = strdup("com/king/core/GameView$InitializationOptions"); // its fields read as 0: false, false
@@ -2012,6 +2049,15 @@ void gameactivity_run(so_module *mod, void (*poll)(void (*)(const droid_input_ev
     if (on_focus) on_focus(env, activity, handle, 1);
     droid_log("gameactivity: started, resumed, surface %dx%d, focus: the game's thread runs it",
               w ? w->width : 1920, w ? w->height : 1080);
+    if (roblox && rbx_init_params) {
+        // InitParams once android_main has made its NativeEngine (as on a phone, where onCreate sends them after
+        // GameActivity's thread starts). Sent before it, they were dropped ("nativeEngine is not created!"):
+        // setEngineSettings never ran, the engine stayed in state 2 and android_main slept until an event -
+        // the Home at 1 fps until the pad was touched (2026-12-14).
+        for (int i = 0; i < 400 && !rbx_engine_up; i++) sceKernelUsleep(5000);
+        rbx_init_params(env, rbx_init_cls, strdup("com/roblox/engine/jni/autovalue/InitParams"));
+        droid_log("roblox: nativeAppBridgeSetInitParams done (engine %s)", rbx_engine_up ? "made" : "not seen in 2 s");
+    }
     if (roblox) rbx_boot(env, surface, exported);
     ga_activity = activity;
     ga_handle = handle;
@@ -2029,6 +2075,7 @@ void gameactivity_run(so_module *mod, void (*poll)(void (*)(const droid_input_ev
             ph ^= 1;
             rbx_mouse_move(700.0f + 3 * ph, 700.0f, ph ? 3.0f : -3.0f, 0);
         }
+        if (roblox && s % 120 == 0) rbx_idle_throttle_off();
         if (roblox && s == 120 * 14 && droid_tool("RbxCookieTest")) rbx_cookie_test();
         if (roblox && droid_tool("RbxPadTest") && s >= 120 * 20 && s <= 120 * 30 + 1) {
             droid_input_event t;
@@ -2064,7 +2111,8 @@ void gameactivity_run(so_module *mod, void (*poll)(void (*)(const droid_input_ev
             if (on_resume) on_resume(env, activity, handle);
             droid_log("roblox: window events sent again (RbxResend)");
         }
-        if (s % 2400 == 0 && s <= 14400) {
+        extern int droid_x86_game;
+        if (!droid_x86_game && s % 2400 == 0 && s <= 14400) {
             droid_log("gameactivity: %d s in: what every thread is doing:", s / 120);
             arm_threads_report();
         }

@@ -543,9 +543,16 @@ void rbx_gp_rejoin(void);            // gameactivity_host.c: a teleport / new se
 void rbx_gp_home_leave(void);        // gameactivity_host.c: starting to leave a game (stop haptics immediately)
 void rbx_gp_home_return(void);       // gameactivity_host.c: onLuaAppDidReturn (Home active again: rebind UserInput + pad)
 void rbx_haptics_on_game(void);      // gameactivity_host.c: push DualSense haptics state once a game DataModel loads
+void rbx_engine_created(void);       // gameactivity_host.c: android_main made its NativeEngine
+void droid_io_quiet(int ms);         // linux_abi.c: pause background cache flush/unlink during transitions
 int __android_log_write(int prio, const char *tag, const char *text) {
-    if (text && (strstr(text, "returnToLuaApp: (stage:UGCGame)") || strstr(text, "leaveUGCGameInternal")))
+    if (text && strstr(text, "[android_main] Create a new NativeEngine")) rbx_engine_created();
+    if (text && (strstr(text, "returnToLuaApp: (stage:UGCGame)") || strstr(text, "leaveUGCGameInternal"))) {
         rbx_gp_home_leave();
+        droid_io_quiet(12000);
+    }
+    if (text && strstr(text, "launchUGCGame:"))
+        droid_io_quiet(12000);
     if (text && strstr(text, "onLuaAppDidReturn"))
         rbx_gp_home_return();
     if (text && strstr(text, "onGameLoaded: placeId:") && !strstr(text, "placeId:0."))

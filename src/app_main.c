@@ -257,9 +257,22 @@ static void healthy_run_check(void) {
 static int log_sync(void);
 static void *log_writer(void *arg) {
     (void)arg;
+    int ticks = 0;
     for (;;) {
-        usleep(log_sync() ? 50 * 1000 : 250 * 1000);
-        log_flush_now();
+        if (log_sync()) {
+            usleep(50 * 1000);
+            log_flush_now();
+            ticks = 0;
+        } else {
+            usleep(250 * 1000);
+            pthread_mutex_lock(&log_lock);
+            const size_t pending = log_head - log_tail;
+            pthread_mutex_unlock(&log_lock);
+            if (++ticks >= 8 || pending >= 32768) { // flush every 2 s or on 32 KB burst (less /data write pressure)
+                ticks = 0;
+                if (pending) log_flush_now();
+            }
+        }
         healthy_run_check();
     }
     return NULL;

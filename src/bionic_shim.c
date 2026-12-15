@@ -161,13 +161,16 @@ static int mc_owns(const void *f) {
 
 // Pure in-memory FILE* for hot /proc reads (/proc/self/status, stat, statm, /proc/meminfo):
 // zero open(), zero fdopen(), zero close(), zero PS5 libc stdio lock contention.
-int droid_proc_mem(const char *path, char *out, size_t cap, size_t *len); // linux_abi.c
+int droid_proc_mem_alloc(const char *path, char *inline_buf, size_t inline_cap,
+                         char **out_ptr, size_t *out_len, int *out_heap); // linux_abi.c
 int droid_proc_open(const char *path);                                    // linux_abi.c
 #define PROCFILE_MAX 64
 typedef struct {
     int used;
-    char path[64];
+    char path[128];
     char buf[4096];
+    char *data;
+    int heap_buf;
     size_t len, pos;
     int eof, err, ungot;
     int fd1; // real fd + 1 only if fileno() is ever called
@@ -180,7 +183,10 @@ static int pf_owns(const void *f) {
 }
 static FILE *pf_open(const char *path, const char *mode) {
     if (!path || !mode || mode[0] != 'r' || strchr(mode, '+')) return NULL;
-    if (strncmp(path, "/proc/", 6) != 0) return NULL;
+    if (strncmp(path, "/proc/", 6) != 0 && strncmp(path, "/sys/", 5) != 0 &&
+        strcmp(path, "/system/build.prop") != 0 && strcmp(path, "/vendor/build.prop") != 0 &&
+        strcmp(path, "/system/etc/build.prop") != 0)
+        return NULL;
     pthread_mutex_lock(&pf_lock);
     procfile *p = NULL;
     for (int i = 0; i < PROCFILE_MAX; i++)
@@ -188,13 +194,17 @@ static FILE *pf_open(const char *path, const char *mode) {
     pthread_mutex_unlock(&pf_lock);
     if (!p) return NULL;
     size_t n = 0;
-    if (!droid_proc_mem(path, p->buf, sizeof(p->buf), &n)) {
+    char *ptr = p->buf;
+    int is_heap = 0;
+    if (!droid_proc_mem_alloc(path, p->buf, sizeof(p->buf), &ptr, &n, &is_heap)) {
         pthread_mutex_lock(&pf_lock);
         p->used = 0;
         pthread_mutex_unlock(&pf_lock);
         return NULL;
     }
     snprintf(p->path, sizeof(p->path), "%s", path);
+    p->data = ptr;
+    p->heap_buf = is_heap;
     p->len = n;
     p->pos = 0;
     p->eof = p->err = 0;
@@ -212,7 +222,7 @@ static int pf_getc_one(procfile *p) {
         p->eof = 1;
         return EOF;
     }
-    return (unsigned char)p->buf[p->pos++];
+    return (unsigned char)p->data[p->pos++];
 }
 static size_t pf_read_bytes(procfile *p, void *dst, size_t want) {
     size_t got = 0;
@@ -223,7 +233,7 @@ static size_t pf_read_bytes(procfile *p, void *dst, size_t want) {
     }
     if (got < want && p->pos < p->len) {
         size_t take = p->len - p->pos < want - got ? p->len - p->pos : want - got;
-        memcpy(out + got, p->buf + p->pos, take);
+        memcpy(out + got, p->data + p->pos, take);
         p->pos += take;
         got += take;
     }
@@ -235,6 +245,9 @@ static int pf_close(procfile *p) {
         close(p->fd1 - 1);
         p->fd1 = 0;
     }
+    if (p->heap_buf && p->data && p->data != p->buf) free(p->data);
+    p->data = NULL;
+    p->heap_buf = 0;
     pthread_mutex_lock(&pf_lock);
     p->used = 0;
     pthread_mutex_unlock(&pf_lock);
@@ -354,9 +367,13 @@ static int mc_scope(const char *disk) { // 1: cache/wob (as before), 2: a downlo
     const size_t l = strlen(disk);
     if (strstr(disk, "/files/appData/") && l > 4 && !strcmp(disk + l - 4, ".tmp")) return 2;
     if (l > 16 && !strcmp(disk + l - 16, "/appStorage.json") && strstr(disk, "/files/appData/")) return 3;
-    // frm.cfg (787 ms fopen) and shadercachevk-<ptr>-<pid>.bin (952 ms fopen + 76.6 s fwrite on RenderView destroy):
+    // frm.cfg (787 ms), IxpSettings.json (958 ms), cache/videos/stats (487-834 ms),
+    // cache/http/RBX* temp files (507 ms), and shadercachevk-<ptr>-<pid>.bin (952 ms + 76.6 s):
     // buffer in memory and flush to disk off the game's threads via mc_writer.
     if (l > 8 && !strcmp(disk + l - 8, "/frm.cfg") && strstr(disk, "/files/appData/")) return 3;
+    if (l > 17 && !strcmp(disk + l - 17, "/IxpSettings.json") && strstr(disk, "/files/appData/")) return 3;
+    if (l > 19 && !strcmp(disk + l - 19, "/cache/videos/stats")) return 3;
+    if (b && strstr(disk, "/cache/http/") && !strncmp(b + 1, "RBX", 3)) return 2;
     if (strstr(disk, "/cache/shadercachevk-") && l > 4 && !strcmp(disk + l - 4, ".bin")) return 2;
     return 0;
 }
@@ -391,9 +408,12 @@ static void mc_free_locked(memfile *m) {
     m->gen++;
     m->len = m->cap = m->pos = 0;
 }
+int droid_io_is_quiet(void); // linux_abi.c
 static pthread_cond_t mc_wake = PTHREAD_COND_INITIALIZER;
 static int mc_writer_on;
+static volatile int mc_writer_busy;
 static long mc_written;
+int mc_writer_is_busy(void) { return __atomic_load_n(&mc_writer_busy, __ATOMIC_RELAXED); }
 static void mkdirs_for(const char *file) { // every folder of file's path (as mkdir -p)
     char p[600];
     snprintf(p, sizeof(p), "%s", file);
@@ -416,6 +436,12 @@ static void *mc_writer(void *arg) {
             pthread_cond_wait(&mc_wake, &mc_lock);
             continue;
         }
+        if (droid_io_is_quiet() && mc_keep_bytes_locked() < (MC_KEEP_BYTES * 3) / 4) {
+            pthread_mutex_unlock(&mc_lock);
+            usleep(250 * 1000);
+            pthread_mutex_lock(&mc_lock);
+            continue;
+        }
         const unsigned gen = m->gen;
         char *name = strdup(m->name);
         size_t len = m->len;
@@ -430,6 +456,9 @@ static void *mc_writer(void *arg) {
         }
         if (len) memcpy(data, m->buf, len);
         pthread_mutex_unlock(&mc_lock);
+        __atomic_store_n(&mc_writer_busy, 1, __ATOMIC_RELAXED);
+        struct timespec wt0, wt1;
+        clock_gettime(CLOCK_MONOTONIC, &wt0);
         int wfd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0666);
         if (wfd < 0 && errno == ENOENT) {
             mkdirs_for(name);
@@ -446,11 +475,21 @@ static void *mc_writer(void *arg) {
             ok = (off == len);
             ok = (close(wfd) == 0) && ok;
         }
+        clock_gettime(CLOCK_MONOTONIC, &wt1);
+        const double wms = (wt1.tv_sec - wt0.tv_sec) * 1e3 + (wt1.tv_nsec - wt0.tv_nsec) / 1e6;
+        __atomic_store_n(&mc_writer_busy, 0, __ATOMIC_RELAXED);
         free(data);
         pthread_mutex_lock(&mc_lock);
         if (m->used && m->gen == gen && m->pending) {
             if (ok) {
-                mc_free_locked(m); // on the disk now: read from there
+                if (mc_scope(m->name) == 3) {
+                    // Settings files (appStorage.json, IxpSettings.json, frm.cfg, videos/stats):
+                    // keep evictable in RAM after flushing to disk so subsequent reads never stall on disk.
+                    m->keep = 0;
+                    m->pending = 0;
+                } else {
+                    mc_free_locked(m); // on the disk now: read from there
+                }
                 mc_written++;
             } else {
                 m->pending = 0; // (the disk refused it: it stays in memory for this session)
@@ -468,6 +507,11 @@ static void *mc_writer(void *arg) {
             droid_log("mc: %ld download file(s) put on the disk off the game's threads (%d waiting)", mc_written, left);
         }
         free(name);
+        if (wms >= 200.0) { // PS5 /data write throttle active: yield briefly so Roblox's own I/O isn't starved
+            pthread_mutex_unlock(&mc_lock);
+            usleep(200 * 1000);
+            pthread_mutex_lock(&mc_lock);
+        }
     }
     return NULL;
 }
@@ -583,7 +627,7 @@ static FILE *mc_open(const char *disk, const char *mode) {
     }
     if (wr && m->pending) m->pending = 0; // (written again: the memory's bytes are the good ones)
     if (wr) m->gen++;
-    if (sc >= 2) m->keep = 1;
+    if (sc >= 2 && wr) m->keep = 1;
     m->used = 1;
     m->last = ++mc_clock;
     if (m->fd1 && (wr || !m->name || strcmp(m->name, disk))) mc_fd_close_locked(m); // (sus bytes cambian)
@@ -614,18 +658,19 @@ int mc_forget(const char *path) {
     const char *s = path ? strrchr(path, '/') : NULL;
     if (!s) return 0;
     pthread_mutex_lock(&mc_lock);
-    int n = 0;
+    int n = 0, mem_only = 0;
     for (int i = 0; mc_block && i < MC_MAX; i++) {
         memfile *m = &mc_block[i];
         const char *mn = m->name ? strrchr(m->name, '/') : NULL;
         if (m->used && mn && !strcmp(mn, s)) {
+            if (m->keep || mc_scope(m->name) == 1) mem_only++;
             mc_free_locked(m); // (gen moves on: a write of it to the disk under way is undone)
             n++;
         }
     }
     pthread_mutex_unlock(&mc_lock);
     if (n) droid_log("mc: %s borrado de la memoria (%d entrada%s)", path, n, n == 1 ? "" : "s");
-    return n;
+    return mem_only;
 }
 // its descriptor, opened again if it had given it up (the least recently used one closed first);
 // with v->lock held
@@ -1261,7 +1306,16 @@ static int b_fclose(FILE *f) {
     }
     if (vf_owns(f)) return vf_close((vfile_ro *)f);
     file_closed(f);
-    return fclose(f);
+    struct timespec ca, cb;
+    clock_gettime(CLOCK_MONOTONIC, &ca);
+    const int r = fclose(f);
+    clock_gettime(CLOCK_MONOTONIC, &cb);
+    const double cms = (cb.tv_sec - ca.tv_sec) * 1e3 + (cb.tv_nsec - ca.tv_nsec) / 1e6;
+    if (cms >= 200.0) {
+        static int slow_close;
+        if (slow_close++ < 20) droid_log("files: fclose(%p) took %.0f ms (the console's)", (void *)f, cms);
+    }
+    return r;
 }
 
 static int b_fscanf(FILE *f, const char *fmt, ...) {
@@ -1271,10 +1325,10 @@ static int b_fscanf(FILE *f, const char *fmt, ...) {
         if (p->pos >= p->len) { p->eof = 1; return EOF; }
         va_list ap;
         va_start(ap, fmt);
-        int n = vsscanf(p->buf + p->pos, fmt, ap);
+        int n = vsscanf(p->data + p->pos, fmt, ap);
         va_end(ap);
-        const char *nl = strchr(p->buf + p->pos, '\n');
-        p->pos = nl ? (size_t)(nl - p->buf) + 1 : p->len;
+        const char *nl = strchr(p->data + p->pos, '\n');
+        p->pos = nl ? (size_t)(nl - p->data) + 1 : p->len;
         if (p->pos >= p->len) p->eof = 1;
         return n;
     }
@@ -1362,7 +1416,14 @@ static FILE *b_fopen_timed(const char *path, const char *mode) {
     }
     int proc = droid_proc_open(path); // the PS5 has no /proc: made by us (linux_abi.c)
     tb = fo_now(), fo_ms[1] += tb - ta, ta = tb;
-    if (proc != -2) return proc >= 0 ? fdopen(proc, "r") : NULL;
+    if (proc != -2) {
+        if (proc >= 0) {
+            static int fb_told;
+            if (fb_told++ < 8) droid_log("proc: fopen fallback to fdopen(%s)", path);
+            return fdopen(proc, "r");
+        }
+        return NULL;
+    }
     char fast[512];
     void ib2_sixty(const char *path, int flags); // linux_abi.c: IB2's startup commands at 60 fps
     if (mode && mode[0] == 'r' && !strchr(mode, '+')) ib2_sixty(real, 0);
@@ -1972,6 +2033,8 @@ int droid_ctor_stdin(int fd); // arm_modules.c
 int droid_served_owns(int fd);                         // net_shim.c: a local server answered here
 ssize_t droid_served_read(int fd, void *buf, size_t n);
 void droid_served_close(int fd);
+int ramdb_read(int fd, void *buf, size_t n, ssize_t *out); // linux_abi.c: Roblox rbx-storage.db in RAM
+void ramdb_close_fd(int fd);
 static ssize_t b_read(int fd, void *buf, size_t n) {
     if (droid_ctor_stdin(fd)) return 0; // (a library's start reading its orders: there are none)
     if (droid_served_owns(fd)) return droid_served_read(fd, buf, n);
@@ -1983,9 +2046,16 @@ static ssize_t b_read(int fd, void *buf, size_t n) {
     size_t done = 0;
     for (;;) { // (one pass unless buf is lazy memory: then a megabyte a pass)
         const size_t step = droid_lazy_step((char *)buf + done, n - done);
+        ssize_t r;
+        if (ramdb_read(fd, (char *)buf + done, step, &r)) {
+            if (r < 0) return done ? (ssize_t)done : r;
+            done += (size_t)r;
+            if ((size_t)r < step || done >= n) return (ssize_t)done;
+            continue;
+        }
         ssize_t droid_read_stdin_check(int fd, ssize_t r); // linux_abi.c: fd 0 as /dev/null
-        const ssize_t r = vfile_owns(fd) ? vfile_read(fd, (char *)buf + done, step)
-                                         : droid_read_stdin_check(fd, read(fd, (char *)buf + done, step));
+        r = vfile_owns(fd) ? vfile_read(fd, (char *)buf + done, step)
+                           : droid_read_stdin_check(fd, read(fd, (char *)buf + done, step));
         if (r < 0) return done ? (ssize_t)done : r;
         done += (size_t)r;
         if ((size_t)r < step || done >= n) return (ssize_t)done;
@@ -1995,6 +2065,7 @@ static int b_close(int fd) {
     if (vfile_owns(fd)) return vfile_close(fd);
     if (droid_served_owns(fd)) droid_served_close(fd); // (its socket closed below)
     { void droid_timerfd_close(int fd); droid_timerfd_close(fd); } // timerfd: retire its thread
+    ramdb_close_fd(fd);
     if (wb_close(fd)) return 0;
     netspy_closed(fd);
     return close(fd);
@@ -2062,7 +2133,33 @@ static int b_clock_gettime(int id, struct timespec *ts) {
     case 3: real = CLOCK_THREAD_CPUTIME_ID; break;
     default: real = CLOCK_MONOTONIC; break; // MONOTONIC, RAW, COARSE, BOOTTIME
     }
-    return clock_gettime(real, ts);
+    const int r = clock_gettime(real, ts);
+    // tools.txt ClockLog: which clocks the game reads, how often, and whether the CPU-time ones
+    // move (Roblox's 2nd game: a Lua script ran 26 s, past its timeout, where a phone takes ~1 s)
+    static int on = -1;
+    if (on < 0) { int droid_tool(const char *); on = droid_tool("ClockLog") != 0; }
+    if (on) {
+        static unsigned long n[18];
+        static int first[18];
+        const int k = id >= 0 && id < 16 ? id : id < 0 ? 16 : 17;
+        __atomic_add_fetch(&n[k], 1, __ATOMIC_RELAXED);
+        if (!__atomic_exchange_n(&first[k], 1, __ATOMIC_RELAXED))
+            droid_log("clock: first read of id %d -> %d, %lld.%09ld (errno %d)", id, r, (long long)ts->tv_sec, ts->tv_nsec, r ? errno : 0);
+        static unsigned long calls;
+        if ((__atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED) & 4095) == 0) {
+            static long long last;
+            struct timespec m, p, t;
+            clock_gettime(CLOCK_MONOTONIC, &m);
+            if (m.tv_sec - last >= 10) {
+                last = m.tv_sec;
+                const int rp = clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &p), rt = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+                droid_log("clock: 0:%lu 1:%lu 2:%lu 3:%lu 4:%lu 5:%lu 6:%lu 7:%lu neg:%lu other:%lu; process cpu %d %lld.%03ld s, thread cpu %d %lld.%03ld s, monotonic %lld s",
+                          n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[16], n[17], rp, (long long)p.tv_sec, p.tv_nsec / 1000000,
+                          rt, (long long)t.tv_sec, t.tv_nsec / 1000000, (long long)m.tv_sec);
+            }
+        }
+    }
+    return r;
 }
 
 // ---- dynamic linking: the game asks for libraries by name ----------------
