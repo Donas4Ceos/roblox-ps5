@@ -15,6 +15,7 @@
 #include <time.h>
 
 #include "FalsoJNI.h"
+#include "droid_locale.h"
 #include "java_layer.h"
 
 #include "android_shim.h"
@@ -755,6 +756,7 @@ static int arm_scandir(const char *path, void ***out, uint64_t keep, uint64_t or
 // Call*MethodV get an ARM va_list: the method's signature (seen at GetMethodID)
 // says which argument is which class, so it becomes an x86-64 one.
 
+extern int droid_x86_game; // x86_imports.c: X86Native - the game's code is native x86-64
 static struct JNINativeInterface arm_jni_iface;
 static JNIEnv arm_env_obj = &arm_jni_iface;
 static struct JNIInvokeInterface arm_vm_iface;
@@ -1520,6 +1522,115 @@ static jint arm_GetEnv(JavaVM *vm, void **env, jint version) {
     SET(arm_jni_iface, CallStatic##N##MethodV, arm_CallStatic##N##MethodV);           \
     SET(arm_jni_iface, CallStatic##N##MethodA, arm_CallStatic##N##MethodA)
 
+// ---- X86Native: the same Java answers for native x86-64 code -------------------------------------
+// FalsoJNI's own table answers an unknown field / class with its placeholders (0x42424242) and then
+// reads them; the wrappers above don't (the ARM path's "[JNI error] ... Undefined fieldID" and on).
+// The x86 table is the ARM one's functions without the thunks; only the ...V forms differ: their
+// va_list is the host's own here, not an AArch64 one. Per thread, as the ARM env (Roblox hooks it).
+static struct JNINativeInterface x86_jni_iface;
+static JNIEnv x86_env_obj = &x86_jni_iface;
+static struct JNIInvokeInterface x86_vm_iface;
+static JavaVM x86_vm_obj = &x86_vm_iface;
+#define X86_JNI_T(N, T)                                                                              \
+    static T x86_Call##N##MethodV(JNIEnv *e, jobject o, jmethodID m, va_list ap) {                 \
+        if (java_is_ours(m)) {                                                                       \
+            jvalue a[MAX_ARGS];                                                                      \
+            jv_from_host(m, ap, a);                                                                  \
+            return arm_Call##N##MethodA(e, o, m, a);                                                 \
+        }                                                                                            \
+        return HOST->Call##N##MethodV(&jni, o, m, ap);                                               \
+    }                                                                                                \
+    static T x86_CallStatic##N##MethodV(JNIEnv *e, jclass c, jmethodID m, va_list ap) {            \
+        if (java_is_ours(m)) {                                                                       \
+            jvalue a[MAX_ARGS];                                                                      \
+            jv_from_host(m, ap, a);                                                                  \
+            return arm_CallStatic##N##MethodA(e, c, m, a);                                           \
+        }                                                                                            \
+        return HOST->CallStatic##N##MethodV(&jni, c, m, ap);                                         \
+    }                                                                                                \
+    static T x86_CallNonvirtual##N##MethodV(JNIEnv *e, jobject o, jclass c, jmethodID m, va_list ap) { \
+        if (java_is_ours(m)) {                                                                       \
+            jvalue a[MAX_ARGS];                                                                      \
+            jv_from_host(m, ap, a);                                                                  \
+            return arm_CallNonvirtual##N##MethodA(e, o, c, m, a);                                    \
+        }                                                                                            \
+        return HOST->CallNonvirtual##N##MethodV(&jni, o, c, m, ap);                                  \
+    }
+X86_JNI_T(Object, jobject)
+X86_JNI_T(Boolean, jboolean)
+X86_JNI_T(Byte, jbyte)
+X86_JNI_T(Char, jchar)
+X86_JNI_T(Short, jshort)
+X86_JNI_T(Int, jint)
+X86_JNI_T(Long, jlong)
+X86_JNI_T(Float, jfloat)
+X86_JNI_T(Double, jdouble)
+static void x86_CallVoidMethodV(JNIEnv *e, jobject o, jmethodID m, va_list ap) {
+    if (java_is_ours(m)) {
+        jvalue a[MAX_ARGS];
+        jv_from_host(m, ap, a);
+        arm_CallVoidMethodA(e, o, m, a);
+        return;
+    }
+    HOST->CallVoidMethodV(&jni, o, m, ap);
+}
+static void x86_CallStaticVoidMethodV(JNIEnv *e, jclass c, jmethodID m, va_list ap) {
+    if (java_is_ours(m)) {
+        jvalue a[MAX_ARGS];
+        jv_from_host(m, ap, a);
+        arm_CallStaticVoidMethodA(e, c, m, a);
+        return;
+    }
+    HOST->CallStaticVoidMethodV(&jni, c, m, ap);
+}
+static void x86_CallNonvirtualVoidMethodV(JNIEnv *e, jobject o, jclass c, jmethodID m, va_list ap) {
+    if (java_is_ours(m)) {
+        jvalue a[MAX_ARGS];
+        jv_from_host(m, ap, a);
+        arm_CallNonvirtualVoidMethodA(e, o, c, m, a);
+        return;
+    }
+    HOST->CallNonvirtualVoidMethodV(&jni, o, c, m, ap);
+}
+static jobject x86_NewObjectV(JNIEnv *e, jclass c, jmethodID m, va_list ap) {
+    if (java_is_ours(m)) {
+        jvalue a[MAX_ARGS];
+        jv_from_host(m, ap, a);
+        return arm_NewObjectA(e, c, m, a);
+    }
+    return HOST->NewObjectV(&jni, c, m, ap);
+}
+#define SET_XV(N)                                                                       \
+    SET(x86_jni_iface, Call##N##MethodV, x86_Call##N##MethodV);                         \
+    SET(x86_jni_iface, CallNonvirtual##N##MethodV, x86_CallNonvirtual##N##MethodV);     \
+    SET(x86_jni_iface, CallStatic##N##MethodV, x86_CallStatic##N##MethodV)
+static pthread_t x86_env_main;
+static int x86_env_main_set;
+static __thread JNIEnv x86_env_tl;
+void x86_altstack_here(void); // x86_imports.c: a 1 MB signal stack for a thread that runs the library's code
+static JNIEnv *x86_env_of_this_thread(void) {
+    x86_altstack_here();
+    if (!x86_env_main_set || pthread_equal(pthread_self(), x86_env_main)) return &x86_env_obj;
+    if (!x86_env_tl) x86_env_tl = &x86_jni_iface;
+    return &x86_env_tl;
+}
+static jint x86_AttachCurrentThread(JavaVM *vm, JNIEnv **env, void *args) {
+    (void)vm; (void)args;
+    *env = x86_env_of_this_thread();
+    return JNI_OK;
+}
+static jint x86_GetEnv(JavaVM *vm, void **env, jint version) {
+    (void)vm; (void)version;
+    if (!env) return JNI_EINVAL;
+    *env = x86_env_of_this_thread();
+    return JNI_OK;
+}
+static jint x86_GetJavaVM(JNIEnv *e, JavaVM **vm) {
+    (void)e;
+    *vm = &x86_vm_obj;
+    return JNI_OK;
+}
+
 static void thunk_all(void *table, size_t size, size_t skip, const char *tag) {
     void **p = table;
     for (size_t i = skip; i < size / sizeof(void *); i++) {
@@ -1532,9 +1643,8 @@ static void thunk_all(void *table, size_t size, size_t skip, const char *tag) {
 
 #include "arm_jni_art.inc"
 
-static void arm_jni_setup(void) {
-    if (jni_ready) return;
-    jni_ready = 1;
+// the table's functions (host code), before any thunk
+static void arm_jni_fill(void) {
     arm_jni_iface = *HOST;
     SET_V(Object); SET_V(Boolean); SET_V(Byte); SET_V(Char); SET_V(Short); SET_V(Int);
     SET_V(Long); SET_V(Float); SET_V(Double); SET_V(Void);
@@ -1576,6 +1686,30 @@ static void arm_jni_setup(void) {
     SET(arm_jni_iface, GetStaticMethodID, arm_GetStaticMethodID);
     SET(arm_jni_iface, RegisterNatives, arm_RegisterNatives);
     SET(arm_jni_iface, GetJavaVM, arm_GetJavaVM);
+}
+// X86Native's table: the same functions, the ...V ones with a host va_list (once, whatever ran before)
+static void x86_jni_setup(void) {
+    static int ready;
+    if (ready) return;
+    ready = 1;
+    const struct JNINativeInterface kept = arm_jni_iface;
+    arm_jni_fill();
+    x86_jni_iface = arm_jni_iface;
+    arm_jni_iface = kept;
+    SET_XV(Object); SET_XV(Boolean); SET_XV(Byte); SET_XV(Char); SET_XV(Short); SET_XV(Int);
+    SET_XV(Long); SET_XV(Float); SET_XV(Double); SET_XV(Void);
+    SET(x86_jni_iface, NewObjectV, x86_NewObjectV);
+    SET(x86_jni_iface, GetJavaVM, x86_GetJavaVM);
+    x86_vm_iface = *(const struct JNIInvokeInterface *)jvm;
+    SET(x86_vm_iface, AttachCurrentThread, x86_AttachCurrentThread);
+    SET(x86_vm_iface, AttachCurrentThreadAsDaemon, x86_AttachCurrentThread);
+    SET(x86_vm_iface, GetEnv, x86_GetEnv);
+    droid_log("x86: JNI env with the ARM side's checks (unknown fields / classes answered, not read)");
+}
+static void arm_jni_setup(void) {
+    if (jni_ready) return;
+    jni_ready = 1;
+    arm_jni_fill();
     thunk_all(&arm_jni_iface, sizeof(arm_jni_iface), 4, "jni");
     // the jboolean answers, 0 / 1 only (x86 leaves the rest of rax as it was: on the PS5 Unity got
     // IsSameObject's garbage, "the same" every time, and Vector 2 aborted after its logo). The
@@ -1601,6 +1735,15 @@ static void arm_jni_setup(void) {
 }
 
 void *arm_jni_env(void) {
+    if (droid_x86_game) { // X86Native: the x86 table (no thunks)
+        x86_jni_setup();
+        x86_altstack_here();
+        if (!x86_env_main_set) {
+            x86_env_main = pthread_self();
+            x86_env_main_set = 1;
+        }
+        return &x86_env_obj;
+    }
     arm_jni_setup();
     if (!arm_env_main_set) {
         arm_env_main = pthread_self(); // the host's calling thread: the first to ask
@@ -1610,6 +1753,10 @@ void *arm_jni_env(void) {
 }
 
 void *arm_java_vm(void) {
+    if (droid_x86_game) {
+        x86_jni_setup();
+        return &x86_vm_obj;
+    }
     arm_jni_setup();
     return &arm_vm_obj;
 }
@@ -1647,7 +1794,65 @@ static void ts_add(struct timespec *t, const struct timespec *d) {
 
 static unsigned fx_bucket(const int *a) { return (unsigned)(((uintptr_t)a >> 2) % FX_BUCKETS); }
 
+// Who waits on what (X86Native, stage 22: the render thread and the workers asleep in futex waits,
+// no frame for minutes): each untimed wait's word, its value then, its thread. droid_futex_report
+// lists them; one whose word has changed while it still sleeps is a wake that never came.
+static unsigned long fx_wakes; // (the ARM side's wakes)
+static void xfx_report(void); // (below: X86Native's futex)
+// Per thread and word (X86Native): futex calls in the last report's window - waits, waits that came
+// back at once (the word already other: EAGAIN), wakes - so a thread that spins on a word shows it,
+// and who wakes that word.
+#define FX_STAT 1024
+static struct { unsigned long thread; const int *addr; unsigned waits, again, wakes; int word; } fx_stat[FX_STAT];
+static pthread_mutex_t fx_stat_lock = PTHREAD_MUTEX_INITIALIZER;
+static void fx_stat_note(const int *addr, int kind) { // 0 wait, 1 EAGAIN, 2 wake
+    const unsigned long th = (unsigned long)(uintptr_t)pthread_self();
+    unsigned h = (unsigned)((((uintptr_t)addr >> 2) ^ (th >> 6) * 2654435761u) % FX_STAT);
+    pthread_mutex_lock(&fx_stat_lock);
+    for (int probe = 0; probe < 16; probe++, h = (h + 1) % FX_STAT) {
+        if (fx_stat[h].addr && (fx_stat[h].addr != addr || fx_stat[h].thread != th)) continue;
+        fx_stat[h].addr = addr, fx_stat[h].thread = th;
+        if (kind == 0) fx_stat[h].waits++;
+        else if (kind == 1) fx_stat[h].again++;
+        else fx_stat[h].wakes++;
+        break;
+    }
+    pthread_mutex_unlock(&fx_stat_lock);
+}
+static void fx_stat_report(double window) {
+    pthread_mutex_lock(&fx_stat_lock);
+    for (int shown = 0; shown < 16; shown++) { // the busiest 16, then cleared
+        int best = -1;
+        unsigned bn = 0;
+        for (int i = 0; i < FX_STAT; i++) {
+            const unsigned n = fx_stat[i].waits + fx_stat[i].again + fx_stat[i].wakes;
+            if (fx_stat[i].addr && n > bn) bn = n, best = i;
+        }
+        if (best < 0) break;
+        droid_log("futex: in %.1f s thread %#lx on %p (word now %d): %u waits, %u came back at once, %u wakes", window,
+                  fx_stat[best].thread, (void *)fx_stat[best].addr, __atomic_load_n(fx_stat[best].addr, __ATOMIC_SEQ_CST),
+                  fx_stat[best].waits, fx_stat[best].again, fx_stat[best].wakes);
+        fx_stat[best].addr = NULL; // (shown: out of the next pick)
+    }
+    memset(fx_stat, 0, sizeof fx_stat);
+    pthread_mutex_unlock(&fx_stat_lock);
+}
+volatile int droid_fx_diag; // vulkan_bridge.c: on while the frames stop (X86Native)
+void droid_futex_report(void) {
+    {
+        static double last;
+        struct timespec t0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        const double now0 = t0.tv_sec + t0.tv_nsec / 1e9;
+        if (last > 0) fx_stat_report(now0 - last);
+        else { pthread_mutex_lock(&fx_stat_lock); memset(fx_stat, 0, sizeof fx_stat); pthread_mutex_unlock(&fx_stat_lock); }
+        last = now0;
+    }
+    xfx_report();
+}
+
 static int fx_wake(unsigned b) {
+    __atomic_fetch_add(&fx_wakes, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&fx_lock[b]);
     int w = fx_waiters[b];
     if (w) pthread_cond_broadcast(&fx_cond[b]); // waiters re-check their word
@@ -1700,6 +1905,206 @@ static void fx_setup(void) {
     arm_sig_set_futex_waker(fx_kick);
 }
 
+// ---- X86Native's futex: one queue per bucket, each waiter woken on its own --------------------------
+// The ARM side's futex wakes a whole bucket at once (its waiters re-check their word): right for its
+// signal emulation, but Roblox's x86 job system makes ~8000 futex calls a second in a 5v5, and every
+// wake sent all of a bucket's sleepers through the scheduler. Here (no ARM signals in X86Native) a
+// waiter sleeps on a condition of its own, queued under its word's bucket; a wake takes the first
+// `val` waiters of that word only. Linux's semantics, bitsets aside (a wake reaches every mask: a
+// spurious wake, allowed).
+#define XFX_BUCKETS 1024
+typedef struct xfx_node { struct xfx_node *next; const int *addr; int val, woken; unsigned long thread; double since; pthread_cond_t cv; } xfx_node;
+static struct { pthread_mutex_t m; xfx_node *head; } xfx[XFX_BUCKETS];
+static pthread_once_t xfx_once = PTHREAD_ONCE_INIT;
+static void xfx_init(void) {
+    for (int i = 0; i < XFX_BUCKETS; i++) pthread_mutex_init(&xfx[i].m, NULL);
+}
+static __thread xfx_node *xfx_me;
+// Where this thread is in the x86 futex (a stall dump reads it, x86_imports.c): 0 out, 1 taking a
+// bucket's lock, 2 asleep on its condition, 3 waking others, 4 taking the counts' lock
+static __thread volatile int xfx_where;
+static __thread volatile int xfx_last_cmd = -1;
+int droid_xfx_state(char *o, int n) { // (from a signal handler on this thread: plain reads only)
+    const xfx_node *me = xfx_me;
+    return snprintf(o, (size_t)n, "futex place %d, last op %d, node %p: word %p slept on %d (now %d), woken %d",
+                    xfx_where, xfx_last_cmd, (const void *)me, me ? (const void *)me->addr : NULL, me ? me->val : 0,
+                    me && me->addr ? *me->addr : 0, me ? me->woken : 0);
+}
+static xfx_node *xfx_node_here(void) {
+    if (xfx_me) return xfx_me;
+    xfx_node *n = calloc(1, sizeof *n);
+    if (!n) return NULL;
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(&n->cv, &a);
+    pthread_condattr_destroy(&a);
+    return xfx_me = n; // (one per thread, for its life: a thread waits on one word at a time)
+}
+static unsigned xfx_bucket(const int *a) { return (unsigned)((((uintptr_t)a >> 2) * 2654435761u) >> 8) % XFX_BUCKETS; }
+// the last 4096 wakes (word, waker, how many it woke, when): the report names who woke a sleeper's word
+#define XFX_RING 4096
+static struct { const int *addr; unsigned long thread; int woke; double at; } xfx_ring[XFX_RING];
+static volatile unsigned xfx_ring_pos;
+static int xfx_wake(const int *addr, int max) {
+    {
+        struct timespec t;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        const unsigned i = __atomic_fetch_add(&xfx_ring_pos, 1, __ATOMIC_RELAXED) % XFX_RING;
+        xfx_ring[i].addr = addr, xfx_ring[i].thread = (unsigned long)(uintptr_t)pthread_self();
+        xfx_ring[i].at = t.tv_sec + t.tv_nsec / 1e9, xfx_ring[i].woke = -1;
+    }
+    if (max <= 0) return 0;
+    const unsigned b = xfx_bucket(addr);
+    int n = 0;
+    xfx_where = 3;
+    pthread_mutex_lock(&xfx[b].m);
+    for (xfx_node **pp = &xfx[b].head; *pp && n < max;) {
+        xfx_node *w = *pp;
+        if (w->addr != addr) { pp = &w->next; continue; }
+        *pp = w->next; // out of the queue, then told
+        w->woken = 1;
+        pthread_cond_signal(&w->cv);
+        n++;
+    }
+    pthread_mutex_unlock(&xfx[b].m);
+    xfx_where = 0;
+    return n;
+}
+static long xfx_wait(int *uaddr, int op, int cmd, int val, const struct timespec *ts) {
+    xfx_node *me = xfx_node_here();
+    if (!me) { errno = ENOMEM; return -1; }
+    struct timespec abs;
+    if (ts) {
+        clock_gettime(CLOCK_MONOTONIC, &abs);
+        if (cmd == 0) {
+            ts_add(&abs, ts);
+        } else if (op & 256) { // an absolute CLOCK_REALTIME time: as monotonic
+            struct timespec now_real, left;
+            clock_gettime(CLOCK_REALTIME, &now_real);
+            long long ns = (ts->tv_sec - now_real.tv_sec) * 1000000000LL + (ts->tv_nsec - now_real.tv_nsec);
+            if (ns < 0) ns = 0;
+            left.tv_sec = (time_t)(ns / 1000000000LL);
+            left.tv_nsec = (long)(ns % 1000000000LL);
+            ts_add(&abs, &left);
+        } else {
+            abs = *ts;
+        }
+    }
+    const unsigned b = xfx_bucket(uaddr);
+    xfx_where = 1;
+    pthread_mutex_lock(&xfx[b].m);
+    if (__atomic_load_n(uaddr, __ATOMIC_SEQ_CST) != val) {
+        pthread_mutex_unlock(&xfx[b].m);
+        xfx_where = 0;
+        errno = EAGAIN;
+        return -1;
+    }
+    {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        me->since = now.tv_sec + now.tv_nsec / 1e9;
+        me->thread = (unsigned long)(uintptr_t)pthread_self();
+    }
+    me->addr = uaddr, me->val = val, me->woken = 0, me->next = xfx[b].head, xfx[b].head = me;
+    int rc = 0;
+    xfx_where = 2;
+    while (!me->woken && rc != ETIMEDOUT)
+        rc = ts ? pthread_cond_timedwait(&me->cv, &xfx[b].m, &abs) : pthread_cond_wait(&me->cv, &xfx[b].m);
+    if (!me->woken) // timed out: still queued, taken out
+        for (xfx_node **pp = &xfx[b].head; *pp; pp = &(*pp)->next)
+            if (*pp == me) { *pp = me->next; break; }
+    const int woken = me->woken;
+    pthread_mutex_unlock(&xfx[b].m);
+    xfx_where = 0;
+    if (!woken) { errno = ETIMEDOUT; return -1; }
+    return 0;
+}
+static long xfx_wake_op(int *uaddr, int val, int val2, int *uaddr2, int val3) {
+    int op = (val3 >> 28) & 7, cmp = (val3 >> 24) & 15;
+    int oparg = (val3 >> 12) & 0xfff, cmparg = val3 & 0xfff;
+    if (oparg & 0x800) oparg |= ~0xfff;
+    if (cmparg & 0x800) cmparg |= ~0xfff;
+    if ((val3 >> 28) & 8) oparg = 1 << (oparg & 31);
+    int old = __atomic_load_n(uaddr2, __ATOMIC_SEQ_CST), nv;
+    do {
+        switch (op) {
+        case 0: nv = oparg; break;
+        case 1: nv = old + oparg; break;
+        case 2: nv = old | oparg; break;
+        case 3: nv = old & ~oparg; break;
+        default: nv = old ^ oparg; break;
+        }
+    } while (!__atomic_compare_exchange_n(uaddr2, &old, nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    int w = xfx_wake(uaddr, val), pass;
+    switch (cmp) {
+    case 0: pass = old == cmparg; break;
+    case 1: pass = old != cmparg; break;
+    case 2: pass = old < cmparg; break;
+    case 3: pass = old <= cmparg; break;
+    case 4: pass = old > cmparg; break;
+    default: pass = old >= cmparg; break;
+    }
+    if (pass) w += xfx_wake(uaddr2, val2);
+    return w;
+}
+// Each sleeper now (droid_futex_report, while the frames stop): one whose word is no longer what it
+// slept on is a wake that never came
+static void xfx_report(void) {
+    pthread_once(&xfx_once, xfx_init);
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    const double now = t.tv_sec + t.tv_nsec / 1e9;
+    int n = 0, lost = 0, long_told = 0;
+    for (int b = 0; b < XFX_BUCKETS; b++) {
+        pthread_mutex_lock(&xfx[b].m);
+        for (xfx_node *w = xfx[b].head; w; w = w->next) {
+            n++;
+            const int word = __atomic_load_n(w->addr, __ATOMIC_SEQ_CST);
+            extern pthread_t droid_x86_present_thread; // vulkan_bridge.c
+            const int presenting = w->thread == (unsigned long)(uintptr_t)droid_x86_present_thread;
+            if ((now - w->since >= 2.0 || presenting) && long_told++ < 40) { // (each sleeper of 2 s or more: its word and thread)
+                droid_log("futex: thread %#lx%s asleep %.1f s on %p (word %d, slept on %d)", w->thread,
+                          presenting ? " (presenting frames)" : "", now - w->since, (void *)w->addr, word, w->val);
+                int told = 0; // and the last wakes of its word (or within 64 bytes), newest first
+                const unsigned end = xfx_ring_pos;
+                for (unsigned k = 0; k < XFX_RING && k < end && told < 4; k++) {
+                    const unsigned i = (end - 1 - k) % XFX_RING;
+                    const intptr_t d = (const char *)xfx_ring[i].addr - (const char *)w->addr;
+                    if (!xfx_ring[i].addr || d < -64 || d > 64) continue;
+                    droid_log("futex:   woken %.2f s ago on %p by thread %#lx", now - xfx_ring[i].at, (void *)xfx_ring[i].addr,
+                              xfx_ring[i].thread);
+                    told++;
+                }
+                if (!told) droid_log("futex:   no wake on that word among the last %d", XFX_RING);
+            }
+            if (word != w->val && lost++ < 8)
+                droid_log("futex: an x86 wait on %p sleeps on: word %d, was %d - CHANGED, no wake came", (void *)w->addr, word, w->val);
+        }
+        pthread_mutex_unlock(&xfx[b].m);
+    }
+    droid_log("futex: %d x86 waits asleep now (%d lost)", n, lost);
+}
+static long xfx_futex(int *uaddr, int op, int val, const struct timespec *ts, int *uaddr2, int val3) {
+    pthread_once(&xfx_once, xfx_init);
+    const int cmd = op & 0x7f;
+    xfx_last_cmd = op;
+    switch (cmd) {
+    case 0: case 9: return xfx_wait(uaddr, op, cmd, val, ts);             // WAIT / WAIT_BITSET
+    case 1: case 10: return xfx_wake(uaddr, val);                          // WAKE / WAKE_BITSET
+    case 5: return xfx_wake_op(uaddr, val, (int)(intptr_t)ts, uaddr2, val3); // WAKE_OP
+    case 3: case 4: {                                                      // (CMP_)REQUEUE: all woken
+        if (cmd == 4 && __atomic_load_n(uaddr, __ATOMIC_SEQ_CST) != val3) { errno = EAGAIN; return -1; }
+        int w = xfx_wake(uaddr, 0x7fffffff);
+        if (uaddr2) xfx_wake(uaddr2, 0x7fffffff);
+        return w < val ? w : val;
+    }
+    }
+    droid_log("x86: futex op %d not handled", cmd);
+    errno = ENOSYS;
+    return -1;
+}
+
 int arm_in_sig_handler(void), arm_sig_log_on(void), arm_thread_index(void); // arm_cpu.cpp
 static long arm_futex_real(int *uaddr, int op, int val, const struct timespec *ts, int *uaddr2, int val3);
 static long arm_futex(int *uaddr, int op, int val, const struct timespec *ts, int *uaddr2, int val3) {
@@ -1727,6 +2132,14 @@ static long arm_futex(int *uaddr, int op, int val, const struct timespec *ts, in
     return r;
 }
 static long arm_futex_real(int *uaddr, int op, int val, const struct timespec *ts, int *uaddr2, int val3) {
+    extern int droid_x86_game;
+    if (droid_x86_game) { // (X86Native: its own futex, above; counted only while the frames stop)
+        extern volatile int droid_fx_diag;
+        if (droid_fx_diag) fx_stat_note((op & 0x7f) == 5 ? uaddr2 : uaddr, ((op & 0x7f) == 0 || (op & 0x7f) == 9) ? 0 : 2);
+        const long r = xfx_futex(uaddr, op, val, ts, uaddr2, val3);
+        if (droid_fx_diag && r < 0 && errno == EAGAIN) fx_stat_note(uaddr, 1);
+        return r;
+    }
     pthread_once(&fx_once, fx_setup);
     int cmd = op & 0x7f; // without FUTEX_PRIVATE_FLAG (128) / FUTEX_CLOCK_REALTIME (256)
     static unsigned char seen[16];
@@ -1885,6 +2298,10 @@ static long arm_syscall(long n, long a, long b, long c, long d, long e, long f) 
     return -1;
 }
 
+// libc's syscall() by its arm64 number, for x86_imports.c (an x86-64 library's syscall(), its
+// numbers turned into arm64's first)
+long droid_arm64_syscall(long n, long a, long b, long c, long d, long e, long f) { return arm_syscall(n, a, b, c, d, e, f); }
+
 // A raw Linux system call (svc #0 in the game's own code: packers and anti-cheat skip libc):
 // by its arm64 number to the function our layer has for it; Linux's -errno on failure.
 void *linux_abi_resolve(const char *name);
@@ -2015,6 +2432,8 @@ static unsigned long arm_getauxval(unsigned long type) {
 // game that hands it on had its request refused: Among Us's guest account
 // (EOS_Connect_CreateDeviceId with DeviceModel "": EOS_InvalidParameters, then "TempAccountError",
 // 2026-11-27). A name not here is still empty; the first ones asked are in the log.
+static int arm_system_property_get(const char *name, char *value);
+int droid_system_property_get(const char *name, char *value) { return arm_system_property_get(name, value); } // (x86_imports.c)
 static int arm_system_property_get(const char *name, char *value) {
     static const struct { const char *name, *value; } props[] = {
         // Xiaomi 24049RN28L - a real, well-known Android phone. EAC checks the device against known
@@ -2070,6 +2489,8 @@ static int arm_system_property_get(const char *name, char *value) {
     const char *found = NULL;
     for (size_t i = 0; name && i < sizeof(props) / sizeof(props[0]) && !found; i++)
         if (!strcmp(props[i].name, name)) found = props[i].value;
+    // the language: the console's (droid_locale.c), not the table's English
+    if (name && (!strcmp(name, "ro.product.locale") || !strcmp(name, "persist.sys.locale"))) found = droid_locale_tag();
     // Android's own switch for Swappy (Android's frame pacing library) on, for Unreal games: Swappy's
     // pacing on our vsync made Fortnite wait in it each frame - 4 fps; without it 25-30 fps, the game
     // thread at work instead of waiting (2026-11-29). The game swaps by itself, as with Swappy off on a
@@ -2196,6 +2617,23 @@ static void *small_in_guest(const char *name, uint64_t thunk) {
     return &code[copy ? 0 : 20];
 }
 
+// qsort / bsearch as ARM code (tools/guest/sort.c, built by tools/guest/build.sh): the comparison
+// is the game's ARM function, and from the host's qsort each one was a trip into the JIT and back.
+// Roblox's sorting threads (5 of them in a 5v5) spent ~60 % of their time in those trips, ~3
+// cores (ArmProf, 2026-12-11). In ARM code the comparisons are plain calls. tools.txt "HostQsort":
+// the host's again.
+#include "guest_sort_code.h"
+#define ARM_SORT_GAMES "com.roblox."
+static void *sort_in_guest(const char *name, uint64_t thunk) {
+    static uint32_t *code;
+    if (!code && (code = droid_jit_alloc(sizeof(guest_sort_code)))) {
+        memcpy(code, guest_sort_code, sizeof(guest_sort_code));
+        droid_log("arm: qsort / bsearch run as ARM code (each comparison without a host call)");
+    }
+    if (!code) return (void *)thunk;
+    return &code[!strcmp(name, "qsort") ? GUEST_QSORT_WORD : GUEST_BSEARCH_WORD];
+}
+
 // What one call from ARM code into ours costs (once, at the first frame): ARM code calling an
 // empty host function 200 000 times, less the same loop calling an empty ARM function.
 // asm/bench.S: bench(n, fn) calls fn n times; nop at word 10
@@ -2312,5 +2750,7 @@ void *arm_import(const char *name, int is_data) {
                   ((is_setjmp(name) || is_longjmp(name)) && droid_game_in(ARM_JMP_GAMES)) ||
                   (!strcmp(name, "memmove") && droid_game_in(ARM_MEMMOVE_GAMES))))
         return small_in_guest(name, thunk);
+    if (thunk && (!strcmp(name, "qsort") || !strcmp(name, "bsearch")) && droid_game_in(ARM_SORT_GAMES) && !droid_tool("HostQsort"))
+        return sort_in_guest(name, thunk);
     return (void *)thunk;
 }

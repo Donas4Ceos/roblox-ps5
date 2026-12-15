@@ -34,6 +34,9 @@ int sceKernelMprotect(const void *addr, size_t len, int prot);
 
 void *(*so_import_resolver)(const char *name);
 void (*so_missing_import)(const char *name);
+void *(*so_missing_stub)(const char *name);
+int so_import_is_data;
+void (*so_x86_fixup)(uint8_t *base, uint64_t lo, const void *phdr, int phnum, uint8_t *slack, size_t slack_len);
 void *(*so_arm_import_resolver)(const char *name, int is_data);
 int so_arm_import_missed; // set by the resolver: it had nothing real for the last name (arm_imports.c)
 void *(*so_arm_interpose)(const char *name);
@@ -160,6 +163,9 @@ int so_load(const char *path, so_module *mod) {
     hi = (hi + 0xFFF) & ~0xFFFULL;
     uint64_t total = hi - lo;
 
+    // an x86-64 library: room after it for so_x86_fixup's stubs (within a call's reach of its code)
+    const size_t slack = ehdr.e_machine == EM_X86_64 && so_x86_fixup ? DMEM_ALIGN : 0;
+    total += slack;
     total = (total + DMEM_ALIGN - 1) & ~(DMEM_ALIGN - 1);
     int64_t phys = 0;
     if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), total,
@@ -343,10 +349,21 @@ int so_load(const char *path, so_module *mod) {
                     *where = value + (type == R_X86_64_64 ? (uint64_t)r->r_addend : 0);
                     continue;
                 }
+                so_import_is_data = ELF64_ST_TYPE(sym->st_info) == STT_OBJECT || ELF64_ST_TYPE(sym->st_info) == STT_TLS;
                 found = so_import_resolver ? so_import_resolver(name) : NULL;
+                so_import_is_data = 0;
+                if (!found && (sym->st_info >> 4) == 2 /* STB_WEAK */) {
+                    // nobody defines it: 0, as the dynamic linker leaves it (Roblox x86-64 walks
+                    // __start_ls_rbx_dyninit1..__stop_ls_rbx_dyninit1 when they differ - two stubs did)
+                    static int told;
+                    if (told++ < 40) droid_log("weak import %s: not defined here, left 0", name);
+                    *where = 0;
+                    continue;
+                }
                 if (!found) {
                     if (so_missing_import) so_missing_import(name);
-                    found = (void *)missing_import;
+                    found = so_missing_stub ? so_missing_stub(name) : NULL; // (one that says its name when called)
+                    if (!found) found = (void *)missing_import;
                 }
                 value = (uint64_t)found;
             }
@@ -356,6 +373,7 @@ int so_load(const char *path, so_module *mod) {
 
     free(unpacked);
     close(fd);
+    if (!arm && slack) so_x86_fixup((uint8_t *)base, lo, phdr, ehdr.e_phnum, (uint8_t *)base + total - slack, slack);
     if (sceKernelMprotect(base, total, KPROT_RWX) != 0) {
         sceKernelMunmap(base, total);
         sceKernelReleaseDirectMemory(phys, total);

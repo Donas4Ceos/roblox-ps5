@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 
 #include "FalsoJNI.h"
+#include "droid_locale.h"
 #include "FalsoJNI_Impl.h"
 #include "game_settings.h"
 #include "android_shim.h"
@@ -73,7 +74,7 @@ static jobject g_string_empty(jmethodID id, va_list a) { (void)id; (void)a; retu
 static jobject g_object(jmethodID id, va_list a) { (void)id; (void)a; return (jobject)strdup("java/lang/Object"); }
 static jobject g_null(jmethodID id, va_list a) { (void)id; (void)a; return NULL; }
 static jobject g_data_dir(jmethodID id, va_list a) { (void)id; (void)a; char p[300]; return jni->NewStringUTF(&jni, data_path(p, sizeof(p), "godot")); }
-static jobject g_locale(jmethodID id, va_list a) { (void)id; (void)a; return jni->NewStringUTF(&jni, "en_US"); }
+static jobject g_locale(jmethodID id, va_list a) { (void)id; (void)a; return jni->NewStringUTF(&jni, droid_locale_id()); }
 static jobject g_model(jmethodID id, va_list a) { (void)id; (void)a; return jni->NewStringUTF(&jni, "Pixel 5"); }
 static jobject g_unique_id(jmethodID id, va_list a) { (void)id; (void)a; return jni->NewStringUTF(&jni, "pixelap"); }
 static jobject g_system_dir(jmethodID id, va_list a) { (void)id; (void)a; return jni->NewStringUTF(&jni, game_dir); }
@@ -139,8 +140,8 @@ static jobject u_path(jmethodID id, va_list a) {
 }
 static jobject u_package(jmethodID id, va_list a) { (void)id; (void)a; return jni->NewStringUTF(&jni, java_package); }
 static jobject u_apk_path(jmethodID id, va_list a) { (void)id; (void)a; return jni->NewStringUTF(&jni, java_apk_path); }
-static jobject u_language(jmethodID id, va_list a) { (void)id; (void)a; return jni->NewStringUTF(&jni, "en"); }
-static jobject u_country(jmethodID id, va_list a) { (void)id; (void)a; return jni->NewStringUTF(&jni, "US"); }
+static jobject u_language(jmethodID id, va_list a) { (void)id; (void)a; return jni->NewStringUTF(&jni, droid_lang()); }
+static jobject u_country(jmethodID id, va_list a) { (void)id; (void)a; return jni->NewStringUTF(&jni, droid_country()); }
 
 NameToMethodID nameToMethodId[] = {
     { M_GET_DEVICE_NAME, "getDeviceName", METHOD_TYPE_OBJECT },

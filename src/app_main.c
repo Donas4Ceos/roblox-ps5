@@ -23,10 +23,12 @@
 #include <execinfo.h>
 #endif
 #include <time.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
 
 #include "FalsoJNI.h"
+#include "droid_locale.h"
 #include "game_settings.h"
 #include "quick_menu.h"
 #include "version.h"
@@ -45,6 +47,7 @@
 #include "apk_sign.h"
 #include "game_file.h"
 #include "rbx_cache.h"
+#include "game_update.h" 
 #include "arm_modules.h"
 #include "jni_impl.h"
 #include "java_layer.h"
@@ -64,7 +67,9 @@ int scePadSetVibrationMode(int32_t handle, int32_t mode);
 int scePadSetMotionSensorState(int32_t handle, int32_t enable);
 int scePadSetVibration(int32_t handle, const pad_vibration *vibration);
 int droid_import_missing(const char *name); // below: an import the console gave no code
+extern int droid_single_game; // below: a one-game app (single_game.txt)
 int scePadRead(int32_t handle, void *samples, int32_t capacity);
+int scePadClose(int32_t handle);
 
 #define LOG_PATH APP0 "/android.log"
 #define TEST_LIB APP0 "/lib/libdroid_game.so"
@@ -81,7 +86,7 @@ void droid_bench(const char *file);     // linux_abi.c
 void droid_readahead(const char *path); // linux_abi.c
 void droid_log_managed_exceptions(void); // bionic_shim.c
 
-static FILE *log_file;
+static int log_fd = -1;
 
 static void notify(const char *msg) {
     struct notification_request n;
@@ -216,11 +221,16 @@ static void log_flush_now(void) {
         log_tail += n;
         pthread_mutex_unlock(&log_lock);
         if (!n) break;
-        if (log_file) fwrite(out, 1, n, log_file);
+        if (log_fd >= 0) {
+            for (size_t off = 0; off < n;) {
+                ssize_t w = write(log_fd, out + off, n - off);
+                if (w <= 0) break;
+                off += (size_t)w;
+            }
+        }
         fwrite(out, 1, n, stderr);
         net_put(out, n); // the live log's reader (log_server)
     }
-    if (log_file) fflush(log_file);
     fflush(stderr);
     pthread_mutex_unlock(&out_lock);
 }
@@ -232,6 +242,8 @@ static void log_flush_now(void) {
 // behind it and a game stayed on its loading screen (2026-12-09). The marker goes now; a run that
 // dies before this still gets the careful log next time.
 void droid_run_marker_clear(void);
+int droid_tool(const char *name);
+extern int droid_log_detail;
 static volatile int log_sync_healthy; // this run is a healthy one: the log as usual (log_sync)
 static void healthy_run_check(void) {
     static int done;
@@ -240,19 +252,31 @@ static void healthy_run_check(void) {
     done = 1;
     droid_run_marker_clear();
     log_sync_healthy = 1; // (this run too: no more line-by-line writes from now on)
+    if (!droid_tool("SyncLog")) droid_log_detail = 0;
     droid_log("log: 90 s in and running - a close from here on is not a silent end (the log as usual from now on)");
 }
 static int rbx_running;
+static int log_sync(void);
 static void *log_writer(void *arg) {
     (void)arg;
     unsigned ticks = 0;
     for (;;) {
-        int rbx = __atomic_load_n(&rbx_running, __ATOMIC_ACQUIRE);
-        // Batch writes on external installs. Explicit flushes and crashes stay immediate.
-        usleep(rbx ? 500000 : 50000);
-        log_flush_now();
+        const int rbx = __atomic_load_n(&rbx_running, __ATOMIC_ACQUIRE);
+        if (log_sync()) {
+            usleep(50 * 1000);
+            log_flush_now();
+            ticks = 0;
+        } else {
+            usleep(250 * 1000);
+            pthread_mutex_lock(&log_lock);
+            const size_t pending = log_head - log_tail;
+            pthread_mutex_unlock(&log_lock);
+            if (++ticks % 8 == 0 || pending >= 32768) { // flush every 2 s or on 32 KB burst (less /data write pressure)
+                if (pending) log_flush_now();
+            }
+        }
+        if (rbx && ticks % 20 == 0) rbx_cache_tick();
         healthy_run_check();
-        if (rbx && ++ticks % 10 == 0) rbx_cache_tick();
     }
     return NULL;
 }
@@ -523,24 +547,102 @@ static void pad_open(void) {
         pad, rumble_ok ? "on" : "off", mode, motion_rc);
 }
 
+// The pad's watchdog: a controller that drops (its battery, Bluetooth, turned off and on) or a
+// handle that stops reading used to leave the game with no input until it was closed. Now each
+// read goes through pad_read: it logs the drop and the return, and reopens the handle when reads
+// keep failing or the controller stays away. droid_pad_epoch counts the returns, so the game's
+// side (Roblox's gamepad) can announce its pad again.
+int droid_pad_epoch;
+static int pad_was_connected = -1; // -1: not known yet
+static double pad_bad_since;       // since when reads fail or the controller is away (0: fine)
+static double pad_reopened_at;
+static void pad_reopen(const char *why, int rc) {
+    droid_log("pad: %s (%#x): reopening the controller", why, rc);
+#ifndef DROID_PC
+    if (pad >= 0 && !droid_import_missing("scePadClose")) scePadClose(pad);
+#endif
+    pad = -1;
+    rumble_ok = 0;
+    pad_open();
+    pad_reopened_at = pad_now_s();
+}
+// the newest sample (NULL: none this time)
+static const pad_sample *pad_read(pad_sample *samples) {
+    if (pad < 0) {
+        const double t = pad_now_s();
+        if (t - pad_reopened_at >= 2.0) pad_reopen("no handle", pad);
+        if (pad < 0) return NULL;
+    }
+    const int n = scePadRead(pad, samples, 16);
+    const double t = pad_now_s();
+    if (n < 0 || n > 16) {
+        if (!pad_bad_since) pad_bad_since = t;
+        if (t - pad_bad_since >= 1.0 && t - pad_reopened_at >= 2.0) pad_reopen("reads fail", n);
+        return NULL;
+    }
+    if (n == 0) return NULL;
+    const pad_sample *p = &samples[0];
+    for (int i = 1; i < n; i++)
+        if (samples[i].timestamp_us > p->timestamp_us) p = &samples[i];
+    const int c = p->connected != 0;
+    if (c != pad_was_connected) {
+        if (pad_was_connected >= 0) droid_log("pad: controller %s", c ? "back" : "disconnected");
+        if (c && pad_was_connected == 0) droid_pad_epoch++;
+        pad_was_connected = c;
+    }
+    if (c) pad_bad_since = 0;
+    else {
+        if (!pad_bad_since) pad_bad_since = t;
+        if (t - pad_bad_since >= 3.0 && t - pad_reopened_at >= 5.0) pad_reopen("controller away", 0);
+    }
+    return p;
+}
+
+// Independent DualSense motors (large = low-freq left, small = high-freq right), 0-1.
+// ms > 0: timed burst; ms <= 0 with non-zero level: continuous rumble with a 15 s safety stop
+// (refreshed by updates, and stopped immediately when paused or set to 0).
+static int rumble_from_game;
+void droid_pad_rumble_motors(float large, float small, int ms) {
+    if (!rumble_ok || pad < 0) return;
+    if (!app_settings.vibration) large = small = 0.0f;
+    int vl = (int)(large * 255.0f + 0.5f);
+    int vs = (int)(small * 255.0f + 0.5f);
+    vl = vl < 0 ? 0 : vl > 255 ? 255 : vl;
+    vs = vs < 0 ? 0 : vs > 255 ? 255 : vs;
+#ifndef DROID_PC
+    pad_vibration p = { (uint8_t)vl, (uint8_t)vs };
+    scePadSetVibration(pad, &p);
+#endif
+    if (vl == 0 && vs == 0) {
+        rumble_until = 0;
+        rumble_from_game = 0;
+    } else {
+        rumble_until = pad_now_s() + (ms > 0 ? ms / 1000.0 : 15.0);
+        rumble_from_game = 1;
+    }
+}
 // a short rumble (the menus): strength 0-1, for ms; menu_pad stops it
 void droid_pad_rumble(float strength, int ms) {
     if (!rumble_ok || pad < 0 || !app_settings.vibration) return;
-    int v = (int)(strength * 255 + 0.5f);
+    int v = (int)(strength * 255.0f + 0.5f);
     v = v < 0 ? 0 : v > 255 ? 255 : v;
 #ifndef DROID_PC
     pad_vibration p = { (uint8_t)v, (uint8_t)v };
     scePadSetVibration(pad, &p);
 #endif
     rumble_until = pad_now_s() + ms / 1000.0;
+    rumble_from_game = 0;
 }
 static void rumble_tick(void) {
-    if (!rumble_until || pad_now_s() < rumble_until) return;
-    rumble_until = 0;
+    if (!rumble_until) return;
+    if ((rumble_from_game && droid_game_paused) || pad_now_s() >= rumble_until) {
+        rumble_until = 0;
+        rumble_from_game = 0;
 #ifndef DROID_PC
-    pad_vibration p = { 0, 0 };
-    scePadSetVibration(pad, &p);
+        pad_vibration p = { 0, 0 };
+        scePadSetVibration(pad, &p);
 #endif
+    }
 }
 
 // The menus' view of the DualSense (the Quick menu): its newest buttons and left stick.
@@ -552,11 +654,8 @@ static void menu_pad(uint32_t *buttons, uint8_t *lx, uint8_t *ly) {
     if (pad < 0) return;
     rumble_tick();
     pad_sample samples[16];
-    int n = scePadRead(pad, samples, 16);
-    if (n <= 0 || n > 16) return;
-    const pad_sample *p = &samples[0];
-    for (int i = 1; i < n; i++)
-        if (samples[i].timestamp_us > p->timestamp_us) p = &samples[i];
+    const pad_sample *p = pad_read(samples);
+    if (!p) return;
     if (!p->connected || (p->buttons & PAD_INTERCEPTED)) return;
     *buttons = p->buttons;
     *lx = p->lx;
@@ -616,17 +715,13 @@ static void pad_poll(input_sink sink) {
 #ifdef DROID_PC
     pc_input_poll(sink);
 #endif
-    if (pad < 0) return;
+    if (pad < 0 && pad_was_connected < 0) return; // (never opened: not a pad game)
     rumble_tick(); // a game's vibration (droid_pad_rumble) stops on time
     pad_sample samples[16];
-    int n = 0;
     const pad_sample *p = NULL;
     if (!droid_game_paused) { // (paused: the menu reads the pad)
-        n = scePadRead(pad, samples, 16);
-        if (n <= 0 || n > 16) return;
-        p = &samples[0];
-        for (int i = 1; i < n; i++)
-            if (samples[i].timestamp_us > p->timestamp_us) p = &samples[i];
+        p = pad_read(samples);
+        if (!p) return;
     }
     int live = p && p->connected && !(p->buttons & PAD_INTERCEPTED);
     uint32_t buttons = live ? p->buttons : 0;
@@ -673,7 +768,8 @@ static void pad_poll(input_sink sink) {
     } else if (buttons & PAD_OPTIONS) {
         double t = pad_now_s();
         if (!options_state) options_state = 1, options_at = t;
-        if (options_state == 1 && t - options_at >= 0.45) {
+        // (a one-game app: held longer - its game's own Options is never taken by a slow press)
+        if (options_state == 1 && t - options_at >= (droid_single_game ? 1.5 : 0.45)) {
             options_state = 2;
             quick_menu_request();
             droid_log("pad: Options held: the Quick menu");
@@ -1071,7 +1167,8 @@ static void ue_after_create(void) {
         jobject j_ver = java_new_string(apk_vname);
         jobject j_rel = java_new_string("11"), j_man = java_new_string("Google");
         jobject j_model = java_new_string("Pixel 5"), j_disp = java_new_string("RP1A");
-        jobject j_loc = java_new_string("en_US"), j_lang = java_new_string("en"), j_country = java_new_string("US");
+        jobject j_loc = java_new_string(droid_locale_id()), j_lang = java_new_string(droid_lang()),
+                j_country = java_new_string(droid_country());
         struct { const char *name; jfn fn; } table[] = {
             { "nativeSetObbFilePaths", NULL },
             { "nativeSetGlobalActivity", NULL },
@@ -1340,6 +1437,7 @@ static int prepare_apk(const char *file) {
     snprintf(base_path, sizeof(base_path), "%s", file);
     split_count = 0;
     prep_state = -1;
+    if (droid_single_game) game_version_note(library_version_code(file)); // (a new version in the same folder: the old one's unpacked files go)
     game_path(apk_dir, sizeof(apk_dir), "apk");
     game_path(apk_libs, sizeof(apk_libs), "apk-lib");
     mkdir(apk_libs, 0777);
@@ -1403,7 +1501,12 @@ static int prepare_apk(const char *file) {
                 //  l_open, which EAC's raw openat bypasses too - see arm_syscall)
                 if (pass == 0) {
                     snprintf(base_path, sizeof(base_path), "%s", path);
-                    if (strcmp(inner.names[i], "base.apk") != 0) { // xapk: <package>.apk
+                    char own[128];
+                    if (apk_split_info(path, NULL, 0, own, sizeof(own), NULL) == 0 && own[0]) {
+                        // the base's own manifest says it (an .apks with no manifest.json: the package
+                        // was taken from the bundle's file name, "roblox-2.749.1427.apks")
+                        snprintf(package, sizeof(package), "%s", own);
+                    } else if (strcmp(inner.names[i], "base.apk") != 0) { // xapk: <package>.apk
                         snprintf(package, sizeof(package), "%s", inner.names[i]);
                         package[strlen(package) - 4] = 0;
                     }
@@ -1417,6 +1520,25 @@ static int prepare_apk(const char *file) {
     } else if (apk_open(file) != 0) {
         snprintf(prep_error, sizeof(prep_error), "Android: %s open fail", file);
         return -1;
+    } else {
+        // a split install copied file by file: the base .apk with its config.* pieces beside it
+        // (config.arm64_v8a holds the libraries; Roblox's base alone: "no game entry point",
+        // its arm64 piece alone: no assets, abort). They go in as a bundle's splits would.
+        static char loose[APK_MAX][256], loose_names[APK_MAX][64];
+        const int k = library_loose_splits(file, loose, loose_names, APK_MAX);
+        for (int i = 0; i < k && split_count < APK_MAX; i++) {
+            char as_name[80];
+            snprintf(as_name, sizeof(as_name), "%s.apk", loose_names[i]);
+            if (unneeded_split(as_name)) continue; // another language / CPU
+            if (apk_open(loose[i]) != 0) {
+                say(0, "apk: %s beside the game: can't open, left out", loose[i]);
+                continue;
+            }
+            say(0, "apk: %s beside the game: split %s", loose[i], loose_names[i]);
+            snprintf(split_paths[split_count], sizeof(split_paths[0]), "%s", loose[i]);
+            splits[split_count] = split_paths[split_count];
+            split_count++;
+        }
     }
     // splitSourceDirs as a phone lists them: the device's config.* splits first, the asset
     // splits after (Genshin Impact looked for its AssetBundles in the last one: config.arm64_v8a)
@@ -1683,6 +1805,31 @@ static void run_apk(const char *file) {
         arm_set_exact_atomics(1);
         say(0, "arm: exact atomics (the exclusive monitor) for this game");
     }
+    if (droid_tool("X86Native") && !droid_tool("ForceArm64") && droid_game_in("com.roblox.")) {
+        // Opt-in only (tools.txt "X86Native [path] [trace]"): Roblox's native x86_64 library, taken
+        // from a config.x86_64 split or /data/hydroid/x86/libroblox.so. Its raw system call sites are
+        // known for one Roblox build only (x86_imports.c: rbx_syscall_sites), so it is never chosen
+        // by itself; the ARM64 path (dynarmic) below is the default. Without the library: ARM64.
+        so_module *x86_native_load(void);
+        const int prev_arm = droid_arm_game;
+        droid_arm_game = 0;
+        so_module *m = x86_native_load();
+        if (m) {
+            note_engine("GameActivity x86-64");
+            pad_open();
+            say(1, "Android: Roblox natively (x86-64)");
+            pad_touch_events = 1;
+            extern int droid_angle_auto;
+            droid_angle_auto = 1;
+            pthread_t wd;
+            if (droid_tool("ThreadScope") && pthread_create(&wd, NULL, native_watchdog, NULL) == 0) pthread_detach(wd);
+            gameactivity_run(m, pad_poll);
+            say(1, "Android: GameActivity game: its start failed");
+            halt();
+        }
+        droid_arm_game = prev_arm;
+        say(0, "X86Native: x86_64 library unavailable, falling back to ARM64 (dynarmic)");
+    }
     if (has_entry("lib/arm64-v8a/libunity.so")) {
         note_engine("Unity");
         pad_open();
@@ -1860,9 +2007,11 @@ static void run_apk(const char *file) {
 #ifdef __linux__ // the PC test runner
 #define UC_RIP(uc) ((uc)->uc_mcontext.gregs[REG_RIP])
 #define UC_RSP(uc) ((uc)->uc_mcontext.gregs[REG_RSP])
+#define UC_RBP(uc) ((uc)->uc_mcontext.gregs[REG_RBP])
 #else
 #define UC_RIP(uc) ((uc)->uc_mcontext.mc_rip)
 #define UC_RSP(uc) ((uc)->uc_mcontext.mc_rsp)
+#define UC_RBP(uc) ((uc)->uc_mcontext.mc_rbp)
 #endif
 
 int main(void);
@@ -1915,6 +2064,10 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
                              (unsigned long long)t1, (unsigned long long)t2, (unsigned long long)tr);
                 droid_trace_write(l, k);
             }
+        }
+        { // an x86-64 library run natively (X86Probe): its last imports, where rip is, its frames
+            void x86_crash_report(uint64_t rip, const uint64_t *sp, uint64_t rbp, void (*out)(const char *line, int n));
+            x86_crash_report(rip, (const uint64_t *)UC_RSP(uc), (uint64_t)UC_RBP(uc), droid_trace_write);
         }
         // return addresses on the stack: values inside our own code (eboot+...), the JIT's, or the
         // console's libraries (0x8000...); the callers of abort()
@@ -2007,7 +2160,9 @@ static void crash_setup(void) {
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = crash_handler;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    static char alt[64 << 10];
+    // 1 MB: the handler serves lazy memory's first touch too (a file's piece read in) and writes the
+    // crash report; on 64 KB it overflowed and the process ended without a word (X86Native, stage 18)
+    static char alt[1 << 20];
     stack_t ss = { .ss_sp = alt, .ss_size = sizeof(alt), .ss_flags = 0 };
     sigaltstack(&ss, NULL);
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
@@ -2088,6 +2243,79 @@ static void exit_note(void) {
     droid_trace_write(l, k);
 }
 
+// ---- the start screen of an update: the download seen on the screen, then the game starts ----
+// (the menus' drawing, ui_gl / ui_font, on its own EGL window - let go before the game opens the screen)
+#include "ui_font.h"
+static char upd_status[200] = "Checking for the new version...";
+static volatile int upd_done, upd_rc;
+static const char *upd_pkg;
+static void upd_show(const char *text) {
+    snprintf(upd_status, sizeof(upd_status), "%s", text);
+    droid_log("update screen: %s", text);
+}
+static void *upd_thread(void *arg) {
+    (void)arg;
+    upd_rc = game_update_when_needed(upd_pkg, "/data/hydroid/games", "/data/hydroid/update.txt", UPDATE_MARKER, upd_show);
+    __atomic_store_n(&upd_done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+static void upd_frame(const char *title, const char *line, float frac, const char *detail) {
+    ui_frame_begin();
+    ui_rect_gradient(0, 0, UI_W, UI_H, 0, UI_RGBA(14, 20, 38, 1), UI_RGBA(4, 6, 14, 1));
+    ui_text(UI_TEXT_TITLE, UI_W / 2, 360, title, UI_RGBA(255, 255, 255, 1), UI_ALIGN_CENTER);
+    ui_text_fit(UI_TEXT_BODY, UI_W / 2, 450, 1400, line, UI_RGBA(200, 210, 230, 1), UI_ALIGN_CENTER);
+    if (frac >= 0) {
+        if (frac > 1) frac = 1;
+        ui_rect(460, 540, 1000, 26, 13, 1, UI_RGBA(40, 50, 75, 1));
+        if (frac > 0.005f) ui_rect(460, 540, 26 + (1000 - 26) * frac, 26, 13, 1, UI_RGBA(80, 160, 255, 1));
+    }
+    if (detail && detail[0]) ui_text(UI_TEXT_SMALL, UI_W / 2, 590, detail, UI_RGBA(160, 170, 195, 1), UI_ALIGN_CENTER);
+    ui_text(UI_TEXT_SMALL, UI_W / 2, 940, "Your Roblox account and settings stay. If anything fails, the current version starts.",
+            UI_RGBA(120, 130, 155, 1), UI_ALIGN_CENTER);
+    ui_frame_end();
+}
+// 1 when a new version went in. Without a request (update-needed.txt): nothing, at once.
+static int update_with_screen(const char *pkg) {
+    if (!pkg[0] || !update_requested(UPDATE_MARKER)) return 0;
+    upd_pkg = pkg;
+    const int ui = ui_open() == 0 && ui_font_init(APP0 "/assets/fonts") == 0;
+    if (!ui) { // (no screen of our own: as before, the console's notifications)
+        say(0, "update screen: the UI didn't open: notifications instead");
+        ui_close();
+        return game_update_when_needed(pkg, "/data/hydroid/games", "/data/hydroid/update.txt", UPDATE_MARKER, droid_show) > 0;
+    }
+    pthread_t t;
+    pthread_attr_t ta;
+    pthread_attr_init(&ta);
+    pthread_attr_setstacksize(&ta, 4 << 20); // (apk_verify ~66 KB + game_update_from ~30 KB of stack, TLS's own)
+    const int made = pthread_create(&t, &ta, upd_thread, NULL) == 0;
+    pthread_attr_destroy(&ta);
+    if (!made) upd_thread(NULL);
+    else pthread_detach(t);
+    while (!__atomic_load_n(&upd_done, __ATOMIC_ACQUIRE)) {
+        const int at = update_file_at, n = update_file_n;
+        const long long got = update_got, total = update_total;
+        float frac = -1;
+        char detail[120] = "";
+        if (at > 0 && n > 0) {
+            const float part = total > 0 ? (float)got / (float)total : 0;
+            frac = ((float)(at - 1) + part) / (float)n;
+            if (total > 0)
+                snprintf(detail, sizeof(detail), "File %d of %d - %lld of %lld MB", at, n, got >> 20, total >> 20);
+            else
+                snprintf(detail, sizeof(detail), "File %d of %d - %lld MB", at, n, got >> 20);
+        }
+        upd_frame("Updating Roblox", at > 0 ? "Downloading the new version" : upd_status, frac, detail);
+    }
+    const int ok = upd_rc > 0;
+    for (int i = 0; i < 90; i++) // ~1.5 s: the result, then the game
+        upd_frame(ok ? "Roblox updated" : "Roblox", ok ? "Starting the new version..." :
+                  upd_rc < 0 ? "The update didn't finish: starting the current version (it tries again next time)" : "Starting...",
+                  ok ? 1.0f : -1, "");
+    ui_close();
+    return ok;
+}
+
 // A one-game app (the "Subway Surfers" app): /app0/single_game.txt names its package, and that
 // game starts straight away, no launcher. Its file goes in /app0/game.
 // -1: not a one-game app; 0: *g is the game; 1: its file isn't there
@@ -2107,6 +2335,12 @@ static int single_game_pick(lib_game *g) {
     mkdir("/data/hydroid", 0777);
     const int roblox = !strcmp(pkg, "com.roblox.client");
     int attempted = 0;
+    // A new version of the game only when the one here stopped working: the game said so in its log
+    // (android_shim.c) or the player asked in the Quick menu - a request in UPDATE_MARKER. Without one:
+    // nothing, no network. Each APK checked (signed by the game's own certificate); anything wrong and
+    // the game stays as it was (game_update.h).
+    update_want_x86 = droid_tool("X86Native") != 0;
+    if (update_with_screen(pkg)) say(1, "New version of the game in");
     for (int k = 0; k < 2; k++) {
         const int n = library_scan_in(folders[k], games, LIB_MAX);
         int pick = -1;
@@ -2144,6 +2378,36 @@ static int single_game_pick(lib_game *g) {
             snprintf(g->dir, sizeof(g->dir), "%s", by_pkg);
             mkdir(g->dir, 0777);
         }
+        // And the folder used last goes on whatever the file is called now: Roblox for PS5 kept its
+        // data under the file's name (roblox.xapk), a new version comes as com.roblox.client-<versionCode>.apk.
+        // /data/hydroid/<package>.datadir names that folder (outside the app's: a store's update of the
+        // app leaves it); the old version's unpacked files go at its first start (game_version_note).
+        if (pkg[0] && !strchr(pkg, '/')) {
+            char keyf[200], key[200] = "";
+            snprintf(keyf, sizeof(keyf), "/data/hydroid/%s.datadir", pkg);
+            FILE *kf = fopen(keyf, "r");
+            if (kf) {
+                if (!fgets(key, sizeof(key), kf)) key[0] = 0;
+                fclose(kf);
+                key[strcspn(key, "\r\n")] = 0;
+            }
+            if (key[0] && !strchr(key, '/') && strcmp(key, ".") && strcmp(key, "..")) {
+                char kept[300], kept_fast[340];
+                snprintf(kept, sizeof(kept), APP0 "/data/games/%s", key);
+                fast_data_path(kept, kept_fast, sizeof(kept_fast));
+                if (strcmp(kept, g->dir) && (stat(kept_fast, &st) == 0 || stat(kept, &st) == 0)) {
+                    say(0, "one-game app: its data stays where it was (%s)", kept);
+                    snprintf(g->dir, sizeof(g->dir), "%s", kept);
+                    mkdir(g->dir, 0777);
+                }
+            }
+            const char *now = strrchr(g->dir, '/');
+            now = now ? now + 1 : g->dir;
+            if (strcmp(now, key) && (kf = fopen(keyf, "w"))) {
+                fprintf(kf, "%s\n", now);
+                fclose(kf);
+            }
+        }
         say(0, "one-game app: %s, its data in %s", g->path, g->dir);
         return 0;
     }
@@ -2177,7 +2441,7 @@ int main(void) {
         unlink(APP0 "/android-old.log");
         rename(LOG_PATH, APP0 "/android-old.log");
     }
-    log_file = fopen(LOG_PATH, "a");
+    log_fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0666);
     say(0, "==== launch, pid %d (Hydroid " HYDROID_VERSION ") ====", getpid());
     pthread_t log_srv;
     if (pthread_create(&log_srv, NULL, log_server, NULL) == 0) pthread_detach(log_srv);
@@ -2187,6 +2451,7 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN); // a closed connection: an error from send(), not the app's end
     check_imports();
     thread_place_init(); // thread_place.c: the main and render threads' own cores
+    droid_locale_init(); // droid_locale.c: the console's language for every Android answer (after check_imports)
     sceSystemServiceHideSplashScreen();
     int rc;
     if (!native_game) {
@@ -2221,6 +2486,13 @@ int main(void) {
             say(1, "Android: %s", g.name);
             droid_startup_begin();
             game_settings_load(g.dir);
+            { // tools.txt "X86Probe": Roblox's x86_64 library natively (x86_probe.c); with "run" it stops here
+                int x86_probe(void);
+                if (x86_probe()) {
+                    log_flush_now();
+                    halt();
+                }
+            }
             run_marker_set();
             void droid_fd_limits(void); // linux_abi.c: the open-file limit
             droid_fd_limits();
